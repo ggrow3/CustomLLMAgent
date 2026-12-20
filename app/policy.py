@@ -13,9 +13,10 @@ from app.config import NotAvailableYet
 ROLE_INSTRUCTIONS: dict[str, str] = {
     "planner": (
         "You are the planner for a coding agent. Read the task and break it into "
-        "a short, ordered list of concrete steps that another agent will carry out "
-        "with file tools. Every item the user asked for must appear as a step. "
-        "Return the steps."
+        "a short, ordered list of concrete steps. Another agent carries the steps "
+        "out; it can list, read, search, write and patch files in a workspace, and "
+        "it has no way to run commands. Every item the user asked for must appear "
+        "as a step. Reply with a numbered list, one step per line, and nothing else."
     ),
     "executor": (
         "You are the executor for a coding agent. Carry out the plan in the "

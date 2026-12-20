@@ -29,8 +29,8 @@ class FakeOpenAI(BaseHTTPRequestHandler):
         type(self).requests.append({"path": self.path, "auth": self.headers.get("Authorization"), "body": body})
         tools = [t["function"]["name"] for t in body.get("tools", [])]
         has_result = any(m["role"] == "tool" for m in body["messages"])
-        if "write_file" not in tools:  # the planner: answer through its output tool
-            message = _tool_call(tools[0], {"steps": ["write the greeting"]})
+        if "write_file" not in tools:  # the planner answers in plain text
+            message = {"role": "assistant", "content": "1. write the greeting"}
         elif not has_result:
             message = _tool_call("write_file", {"path": "greeting.txt", "content": "hi from http\n"})
         else:

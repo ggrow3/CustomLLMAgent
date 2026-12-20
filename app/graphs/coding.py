@@ -20,6 +20,7 @@ from langgraph.types import interrupt
 from pydantic_ai import (
     DeferredToolRequests,
     DeferredToolResults,
+    OutputRetriesExceeded,
     Tool,
     ToolApproved,
     ToolDenied,
@@ -51,6 +52,7 @@ DONE = "done"
 STOP_STATUSES = {
     StepLimitExceeded: "max_steps",
     ToolRetriesExceeded: "max_tool_retries",
+    OutputRetriesExceeded: "max_tool_retries",
     CostCapExceeded: "cost_cap",
     CostUnknown: "cost_unknown",
     ContextFull: "context_full",

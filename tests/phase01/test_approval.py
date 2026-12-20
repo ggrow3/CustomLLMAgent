@@ -145,3 +145,32 @@ async def test_p01_d14_history_is_stored_as_a_string_and_schema_mismatch_raises(
             await h.resume(approver=approve_all([]))
         assert "0.0.1" in str(caught.value) and HISTORY_SCHEMA in str(caught.value)
         assert not (h.workspace() / "out" / "hello.txt").exists()
+
+
+async def test_several_writes_in_one_reply_are_each_approved_and_all_run(settings):
+    from pydantic_ai import ModelResponse, ToolCallPart
+
+    both = ModelResponse(parts=[
+        ToolCallPart("write_file", {"path": "a.txt", "content": "A"}),
+        ToolCallPart("write_file", {"path": "b.txt", "content": "B"}),
+        ToolCallPart("write_file", {"path": "c.txt", "content": "C"}),
+    ])
+    script = Script(both, text("done"))
+    async with harness(settings, script) as h:
+        seen: list = []
+        values = await h.run(approver=approve_all(seen))
+        assert values["status"] == "done" and len(seen) == 3
+        assert sorted(p.name for p in h.workspace().iterdir()) == ["a.txt", "b.txt", "c.txt"]
+        events = await h.events()
+        assert [e.id for e in events] == list(range(1, len(events) + 1))
+        assert sum(e.type == "approval_request" for e in events) == 3
+
+
+async def test_concurrent_events_get_distinct_increasing_ids(tmp_path):
+    import asyncio
+
+    from app.events import EventBus
+
+    async with EventBus(tmp_path / "e.sqlite") as bus:
+        await asyncio.gather(*(bus.emit("t", "node", {"name": str(i)}) for i in range(50)))
+        assert [e.id for e in await bus.history("t")] == list(range(1, 51))

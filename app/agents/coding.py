@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from typing import Sequence
 
 from pydantic import BaseModel, Field
-from pydantic_ai import Agent, DeferredToolRequests, Tool
+from pydantic_ai import Agent, DeferredToolRequests, ModelRetry, TextOutput, Tool
 from pydantic_ai.models import Model
 
 from app.policy import system_prompt
@@ -18,10 +19,29 @@ class Plan(BaseModel):
     steps: list[str] = Field(description="Ordered, concrete steps that carry out the task.")
 
 
+_LIST_MARK = re.compile(r"^\s*(?:\d+[.)]|[-*\u2022])\s+")
+
+
+def parse_plan(text: str) -> Plan:
+    """Read a plan from plain text: one step per line.
+
+    The planner answers in text rather than through a structured-output tool
+    because small local models often get the nested arguments of such a tool
+    wrong. Lines that carry a list marker are the steps; if no line has one,
+    every non-empty line is a step.
+    """
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    marked = [_LIST_MARK.sub("", line).strip() for line in lines if _LIST_MARK.match(line)]
+    steps = [step for step in (marked or lines) if step]
+    if not steps:
+        raise ModelRetry("Reply with the steps as a numbered list, one step per line.")
+    return Plan(steps=steps)
+
+
 def build_planner(model: Model, policy: str, retries: int) -> Agent[None, Plan]:
     return Agent(
         model,
-        output_type=Plan,
+        output_type=TextOutput(parse_plan),
         system_prompt=system_prompt("planner", policy),
         retries=retries,
     )

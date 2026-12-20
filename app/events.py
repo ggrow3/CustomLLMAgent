@@ -7,6 +7,7 @@ and every consumer (CLI now, UI and API later) reads this one stream.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from dataclasses import dataclass, field
@@ -61,6 +62,8 @@ class EventBus:
         self._db_path = db_path
         self._db: aiosqlite.Connection | None = None
         self._subscribers: list[Subscriber] = []
+        # Tools can run concurrently; IDs and delivery order must not interleave.
+        self._lock = asyncio.Lock()
 
     async def open(self) -> "EventBus":
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -98,6 +101,12 @@ class EventBus:
         LangGraph re-executes after an interrupt uses this so it does not
         report the same thing twice.
         """
+        async with self._lock:
+            return await self._emit(thread_id, type, data, dedup_key)
+
+    async def _emit(
+        self, thread_id: str, type: EventType, data: dict[str, Any] | None, dedup_key: str | None
+    ) -> Event | None:
         assert self._db is not None, "EventBus is not open"
         if dedup_key is not None:
             cur = await self._db.execute(

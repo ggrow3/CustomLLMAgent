@@ -140,3 +140,27 @@ async def test_p01_d15_request_over_the_context_window_is_not_sent(tmp_path):
         assert "exceed the context limit of 2500" in values["result"]
         assert len(script.executor) == 1
         assert any("status=context_full" in line for line in h.lines)
+
+
+def test_plan_is_parsed_from_plain_text():
+    import pytest
+    from pydantic_ai import ModelRetry
+
+    from app.agents.coding import parse_plan
+
+    assert parse_plan("Here is the plan:\n1. Create hello.py\n2) Add hello()\n- check it\n").steps == [
+        "Create hello.py", "Add hello()", "check it"]
+    assert parse_plan("create the file\nadd the function").steps == ["create the file", "add the function"]
+    with pytest.raises(ModelRetry):
+        parse_plan("  \n ")
+
+
+async def test_planner_that_never_gives_a_plan_ends_the_run_with_a_status(tmp_path):
+    from pydantic_ai.models.function import FunctionModel
+
+    from app.main import open_runtime, run_thread
+
+    model = FunctionModel(lambda messages, info: text("   "))
+    async with open_runtime(make_settings(tmp_path, max_tool_retries=2), model=model) as (rt, graph):
+        values = await run_thread(rt, graph, "t1", task="anything")
+    assert values["status"] == "max_tool_retries" and values["step_count"] == 3

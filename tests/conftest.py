@@ -31,7 +31,7 @@ def text(content: str) -> ModelResponse:
 class Script:
     """A scripted model.
 
-    The planner (the agent with an output tool) always gets a two-step plan.
+    The planner (the agent with no tools) always returns a two-step plan.
     The executor gets the scripted responses in order; an entry may be a
     function of the messages so far. `requests` records every request made.
     """
@@ -45,9 +45,9 @@ class Script:
 
     def _respond(self, messages: list[Any], info: AgentInfo) -> ModelResponse:
         self.infos.append(info)
-        if info.output_tools:
+        if not info.function_tools:
             self.requests.append(("planner", list(messages)))
-            return call(info.output_tools[0].name, steps=["do the work", "report"])
+            return text("1. do the work\n2. report")
         self.requests.append(("executor", list(messages)))
         if self.repeat_last and len(self.executor) == 1:
             entry = self.executor[0]
