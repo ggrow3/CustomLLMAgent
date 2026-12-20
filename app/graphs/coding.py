@@ -10,7 +10,9 @@ and Execute then runs the stored call before it makes any further model call.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Sequence
 
 from langchain_core.runnables import RunnableConfig
@@ -35,6 +37,8 @@ from app.costs import CostCapExceeded, CostUnknown
 from app.events import EventBus
 from app.llm_factory import Budget, ContextFull, GuardedModel
 from app.safety import StepLimitExceeded, decide
+from app.sandbox import Sandbox
+from app.snapshots import snapshot
 from app.state import (
     AgentState,
     check_history_schema,
@@ -42,7 +46,8 @@ from app.state import (
     pack_history,
     unpack_history,
 )
-from app.tools.files import ToolDeps, tool_kind
+from app.tools.files import ToolDeps, finish_output, tool_kind
+from app.tools.shell import shell_tools
 from app.workspace import ThreadPaths
 
 # Statuses a run can end or pause with.
@@ -72,9 +77,20 @@ class Runtime:
     # untrusted content); later phases add their tools through the registry.
     extra_tools: Sequence[Tool[ToolDeps]] = ()
     extra_tool_kinds: dict[str, str] = field(default_factory=dict)
+    sandbox: Sandbox | None = None
+    saver: Any = None  # the checkpointer
+    threads: Any = None  # app.threads.ThreadStore
+    # Threads bound to an existing directory with --workspace: id -> path.
+    bindings: dict[str, Path] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.sandbox is None:
+            self.sandbox = Sandbox(self.settings.sandbox_image, self.settings.shell_timeout)
 
     def paths(self, thread_id: str) -> ThreadPaths:
-        return ThreadPaths(self.settings.data_dir, self.settings.user_id, thread_id).ensure()
+        return ThreadPaths(
+            self.settings.data_dir, self.settings.user_id, thread_id, self.bindings.get(thread_id)
+        ).ensure()
 
 
 def _thread_id(config: RunnableConfig) -> str:
@@ -123,16 +139,22 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
     limits = settings.limits
     bus = runtime.bus
 
-    def budget_for(state: AgentState, thread_id: str, role: str) -> Budget:
+    async def budget_for(state: AgentState, thread_id: str, role: str) -> Budget:
         async def emit(data: dict[str, Any]) -> None:
             await bus.emit(thread_id, "model_call", data)
+
+        # The cap counts what the thread really spent. State can be rewound;
+        # the record of model calls cannot.
+        spent = (state.get("cost") or {}).get("usd", 0.0)
+        if runtime.threads is not None:
+            spent = max(spent, (await runtime.threads.spent(thread_id))["usd"])
 
         return Budget(
             endpoint=settings.endpoint,
             limits=limits,
             role=role,
             steps_before=state.get("step_count", 0),
-            spent_before=(state.get("cost") or {}).get("usd", 0.0),
+            spent_before=spent,
             emit=emit,
         )
 
@@ -151,7 +173,7 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
     async def plan(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         thread_id = _thread_id(config)
         await bus.emit(thread_id, "node", {"name": "Plan"})
-        budget = budget_for(state, thread_id, "planner")
+        budget = await budget_for(state, thread_id, "planner")
         planner = build_planner(
             GuardedModel(runtime.model, budget), settings.content_policy, limits.max_tool_retries
         )
@@ -176,25 +198,31 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
         async def emit(type_: str, data: dict[str, Any]) -> None:
             await bus.emit(thread_id, type_, data)  # type: ignore[arg-type]
 
-        deps = ToolDeps(workspace=paths.workspace, logs=paths.logs, limits=limits, emit=emit)
-        budget = budget_for(state, thread_id, "executor")
+        deps = ToolDeps(
+            workspace=paths.workspace, logs=paths.logs, limits=limits, emit=emit, sandbox=runtime.sandbox
+        )
+        budget = await budget_for(state, thread_id, "executor")
         executor = build_executor(
             GuardedModel(runtime.model, budget),
             settings.content_policy,
             limits.max_tool_retries,
-            runtime.extra_tools,
+            [*shell_tools(), *runtime.extra_tools],
         )
 
         history = unpack_history((state.get("histories") or {}).get("executor"))
         pending = state.get("pending_call")
         decisions = state.get("approval_results")
-        update: dict[str, Any] = {"pending_call": None, "approval_results": None}
+        feedback = state.get("verify_feedback")
+        update: dict[str, Any] = {"pending_call": None, "approval_results": None, "verify_feedback": None}
 
-        # What the next agent run starts from: the task, or the decided calls.
+        # What the next agent run starts from: the task, the decided calls,
+        # or the failing test output.
         prompt: str | None = None
         results: DeferredToolResults | None = None
-        if pending and decisions:
+        if pending and decisions is not None:
             results = _to_tool_results(pending["calls"], decisions)
+        elif feedback:
+            prompt = feedback
         elif not history:
             prompt = executor_prompt(state["task"], state.get("plan") or [])
 
@@ -219,12 +247,9 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
                             update["pending_call"] = {"calls": calls}
                             update["status"] = AWAITING_APPROVAL
                             break
-                        # No call needs a human (not reachable in the `safe`
-                        # tier): run them and carry on.
+                        # No call needs a human: run them and carry on.
                         prompt = None
-                        results = DeferredToolResults(
-                            approvals={c["tool_call_id"]: ToolApproved() for c in calls}
-                        )
+                        results = _to_tool_results(calls, {})
                 except Exception:
                     # Keep what happened before the stop, including tool calls
                     # that already ran.
@@ -244,18 +269,30 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
         if deps.taint_sources:
             update["tainted_by_untrusted"] = True
             update["taint_sources"] = list(deps.taint_sources)
+        if deps.changed:
+            update["snapshot_sha"] = await take_snapshot(thread_id, paths.workspace, "Execute")
         return update
+
+    async def take_snapshot(thread_id: str, workspace: Path, node: str) -> str:
+        """Snapshot the workspace after a node that wrote files or ran a command."""
+        sha = await asyncio.to_thread(
+            snapshot, settings.data_dir, thread_id, workspace, message=f"after {node}"
+        )
+        await bus.emit(thread_id, "snapshot", {"sha": sha, "node": node})
+        return sha
 
     def _pending_calls(requests: DeferredToolRequests, tainted: bool) -> list[dict[str, Any]]:
         calls = []
         for part in requests.approvals:
             kind = runtime.extra_tool_kinds.get(part.tool_name) or tool_kind(part.tool_name)
-            decision = decide(settings.safety, kind, tainted=tainted)  # type: ignore[arg-type]
+            args = part.args_as_dict()
+            network = kind == "shell" and bool(args.get("network"))
+            decision = decide(settings.safety, kind, tainted=tainted, network=network)  # type: ignore[arg-type]
             calls.append(
                 {
                     "tool_call_id": part.tool_call_id,
                     "tool": part.tool_name,
-                    "args": part.args_as_dict(),
+                    "args": args,
                     "kind": kind,
                     "needs_approval": decision.needs_approval,
                     "reason": decision.reason,
@@ -272,9 +309,14 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
         de-duplication key and nothing else is changed.
         """
         thread_id = _thread_id(config)
-        calls = (state.get("pending_call") or {}).get("calls") or []
+        # Calls that need no approval ride along and run with the decided ones.
+        calls = [
+            call for call in (state.get("pending_call") or {}).get("calls") or []
+            if call["needs_approval"]
+        ]
+        epoch = state.get("epoch", 0)
         key = ",".join(call["tool_call_id"] for call in calls)
-        await bus.emit(thread_id, "node", {"name": "ApprovalGate"}, dedup_key=f"gate:{key}")
+        await bus.emit(thread_id, "node", {"name": "ApprovalGate"}, dedup_key=f"{epoch}:gate:{key}")
         for call in calls:
             await bus.emit(
                 thread_id,
@@ -286,7 +328,7 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
                     "reason": call["reason"],
                     "reasons": call["reasons"],
                 },
-                dedup_key=f"request:{call['tool_call_id']}",
+                dedup_key=f"{epoch}:request:{call['tool_call_id']}",
             )
 
         answer = interrupt({"calls": calls})
@@ -303,14 +345,85 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
                     "decision": decision["decision"],
                     "args": decision.get("args"),
                 },
-                dedup_key=f"decision:{call['tool_call_id']}",
+                dedup_key=f"{epoch}:decision:{call['tool_call_id']}",
             )
         return {"approval_results": decisions, "status": RUNNING}
 
     async def test_and_verify(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
-        # Placeholder until Phase 2 (allowed by phase-01.md).
-        await bus.emit(_thread_id(config), "node", {"name": "TestAndVerify"})
-        return {}
+        """Run the project's test command in the sandbox.
+
+        A failure goes back to Execute with the output, at most
+        MAX_TOOL_RETRIES times. Like any shell command, the test run is gated
+        when the tier and taint say so; the pause happens here, in a node.
+        Everything before `interrupt()` is idempotent (see ApprovalGate).
+        """
+        thread_id = _thread_id(config)
+        epoch = state.get("epoch", 0)
+        failures = state.get("verify_failures", 0)
+        tag = f"{epoch}:verify:{failures}"
+        await bus.emit(thread_id, "node", {"name": "TestAndVerify"}, dedup_key=f"{tag}:node")
+        paths = runtime.paths(thread_id)
+        command = settings.test_command or detect_test_command(paths.workspace)
+        if not command:
+            return {}
+
+        decision = decide(settings.safety, "shell", tainted=bool(state.get("tainted_by_untrusted")))
+        if decision.needs_approval:
+            call = {
+                "tool_call_id": f"verify-{epoch}-{failures}",
+                "tool": "run_tests",
+                "args": {"command": command},
+                "kind": "shell",
+                "needs_approval": True,
+                "reason": decision.reason,
+                "reasons": list(decision.reasons),
+            }
+            request = {k: call[k] for k in ("tool_call_id", "tool", "args", "reason", "reasons")}
+            await bus.emit(thread_id, "approval_request", request, dedup_key=f"{tag}:request")
+            answer = interrupt({"calls": [call]})
+            chosen = validate_decisions([call], answer)[call["tool_call_id"]]
+            await bus.emit(
+                thread_id,
+                "approval_decision",
+                {"tool_call_id": call["tool_call_id"], "tool": "run_tests",
+                 "decision": chosen["decision"], "args": chosen.get("args")},
+                dedup_key=f"{tag}:decision",
+            )
+            if chosen["decision"] == "reject":
+                return {"status": RUNNING}  # verification skipped by the user
+            if chosen["decision"] == "edit":
+                command = str(chosen["args"].get("command") or command)
+
+        async def emit(type_: str, data: dict[str, Any]) -> None:
+            await bus.emit(thread_id, type_, data)  # type: ignore[arg-type]
+
+        deps = ToolDeps(
+            workspace=paths.workspace, logs=paths.logs, limits=limits, emit=emit, sandbox=runtime.sandbox
+        )
+        await emit("tool_call", {"tool": "run_tests", "args": {"command": command}})
+        result = await runtime.sandbox.run(command, paths.workspace)
+        shown = await finish_output(
+            deps, "run_tests", f"exit code: {result.exit_code}\n{result.output}",
+            extra={"exit_code": result.exit_code, "network": False},
+        )
+        update: dict[str, Any] = {
+            "status": RUNNING,
+            "snapshot_sha": await take_snapshot(thread_id, paths.workspace, "TestAndVerify"),
+        }
+        if result.ok:
+            return update
+        update["verify_failures"] = 1
+        if failures + 1 > limits.max_tool_retries:
+            update["status"] = "tests_failed"
+            update["result"] = (
+                f"the test command still fails after {limits.max_tool_retries} fix attempt(s): {command}"
+            )
+        else:
+            update["verify_feedback"] = (
+                f"The test command `{command}` failed. Fix the problem, then reply with a "
+                f"short summary.\n\n{shown}"
+            )
+        return update
 
     async def reflect(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         # Placeholder until Phase 8 (allowed by phase-01.md).
@@ -329,6 +442,11 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
             return "TestAndVerify"
         return END
 
+    def after_verify(state: AgentState) -> str:
+        if state.get("status") != RUNNING:
+            return END
+        return "Execute" if state.get("verify_feedback") else "Reflect"
+
     graph = StateGraph(AgentState)
     graph.add_node("RecallMemory", recall_memory)
     graph.add_node("Plan", plan)
@@ -341,9 +459,20 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
     graph.add_conditional_edges("Plan", after_plan, ["Execute", END])
     graph.add_conditional_edges("Execute", after_execute, ["ApprovalGate", "TestAndVerify", END])
     graph.add_edge("ApprovalGate", "Execute")
-    graph.add_edge("TestAndVerify", "Reflect")
+    graph.add_conditional_edges("TestAndVerify", after_verify, ["Execute", "Reflect", END])
     graph.add_edge("Reflect", END)
     return graph.compile(checkpointer=checkpointer)
+
+
+def detect_test_command(workspace: Path) -> str | None:
+    """The default test command: pytest, when the workspace has Python tests."""
+    skip = {".git", ".venv", "node_modules", "__pycache__"}
+    for path in workspace.rglob("*.py"):
+        if skip.isdisjoint(path.relative_to(workspace).parts) and (
+            path.name.startswith("test_") or path.name.endswith("_test.py")
+        ):
+            return "python -m pytest -q"
+    return None
 
 
 def _status_or_raise(exc: BaseException) -> str:
@@ -373,7 +502,7 @@ def _to_tool_results(calls: list[dict[str, Any]], decisions: dict[str, Any]) -> 
     approvals: dict[str, ToolApproved | ToolDenied] = {}
     for call in calls:
         call_id = call["tool_call_id"]
-        decision = decisions[call_id]
+        decision = decisions.get(call_id) or {"decision": "approve"}
         match decision["decision"]:
             case "approve":
                 approvals[call_id] = ToolApproved(override_args=call["args"])

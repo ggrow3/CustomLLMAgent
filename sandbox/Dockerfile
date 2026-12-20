@@ -1,0 +1,20 @@
+# The sandbox image: every shell command the agent runs executes in a
+# container made from this image.
+#
+# Edit this file to add what your projects need (languages, compilers,
+# libraries), then rebuild:
+#
+#   docker build -t agent-sandbox:latest sandbox
+#
+# The container runs with no network and a read-only root filesystem, so
+# anything a command needs must already be in the image or in the workspace.
+FROM python:3.12-slim
+
+RUN pip install --no-cache-dir pytest==9.2.0
+
+ENV HOME=/tmp \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+WORKDIR /workspace

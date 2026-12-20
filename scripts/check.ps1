@@ -11,11 +11,25 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
-# Use `uv` when it is on PATH, otherwise the copy installed as a Python module.
+# Run Python in the project environment: through `uv` when it is on PATH,
+# through uv installed as a Python module, or else with the project's own
+# virtual environment directly.
+$venvPython = Join-Path $root '.venv\Scripts\python.exe'
 if (Get-Command uv -ErrorAction SilentlyContinue) {
-    function Invoke-Uv { & uv @args }
+    function Invoke-Python { & uv run python @args }
 } else {
-    function Invoke-Uv { & python -m uv @args }
+    $ErrorActionPreference = 'Continue'
+    & python -m uv --version *> $null
+    $hasUvModule = ($LASTEXITCODE -eq 0)
+    $ErrorActionPreference = 'Stop'
+    if ($hasUvModule) {
+        function Invoke-Python { & python -m uv run python @args }
+    } elseif (Test-Path $venvPython) {
+        function Invoke-Python { & $venvPython @args }
+    } else {
+        Write-Host 'CHECK FAILED: uv was not found. Install it with: python -m pip install uv'
+        exit 1
+    }
 }
 
 function Step([string]$Name, [scriptblock]$Body) {
@@ -34,20 +48,25 @@ if (Test-Path (Join-Path $root 'ui')) {
 }
 
 # 2. Every Done ID in phases 1..N has a test.
-Step "trace: Done IDs for phases 1..$Phase" { Invoke-Uv run python scripts/trace.py $Phase }
+Step "trace: Done IDs for phases 1..$Phase" { Invoke-Python scripts/trace.py $Phase }
 
 # 3. From Phase 2 on, Docker must be running.
 if ($Phase -ge 2) {
-    Step 'docker is running' {
-        docker info *> $null
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host 'Docker is not running. Start Docker Desktop and run the check again.'
-        }
+    Write-Host '== docker is running'
+    $ErrorActionPreference = 'Continue'
+    & docker info --format '{{.ServerVersion}}' *> $null
+    $dockerUp = ($LASTEXITCODE -eq 0)
+    $ErrorActionPreference = 'Stop'
+    if (-not $dockerUp) {
+        Write-Host 'Docker is not running. Start Docker Desktop and run the check again.'
+        Write-Host 'Shell commands only ever run in the sandbox container, so the tests need it.'
+        Write-Host 'CHECK FAILED at: docker is running'
+        exit 1
     }
 }
 
 # 4. The full test suite.
-Step 'pytest' { Invoke-Uv run pytest tests -q }
+Step 'pytest' { Invoke-Python -m pytest tests -q }
 
 Write-Host "CHECK PASSED for phase $Phase"
 exit 0

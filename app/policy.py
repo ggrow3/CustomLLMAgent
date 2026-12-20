@@ -15,13 +15,14 @@ ROLE_INSTRUCTIONS: dict[str, str] = {
         "You are the planner for a coding agent. Read the task and break it into "
         "a short, ordered list of concrete steps. Another agent carries the steps "
         "out; it can list, read, search, write and patch files in a workspace, and "
-        "it has no way to run commands. Every item the user asked for must appear "
+        "run bash commands there. Every item the user asked for must appear "
         "as a step. Reply with a numbered list, one step per line, and nothing else."
     ),
     "executor": (
         "You are the executor for a coding agent. Carry out the plan in the "
         "workspace using the tools provided. Read before you change. Make each "
-        "change with a tool call. When a tool result says its output was "
+        "change with a tool call. run_shell runs a bash command in a container whose "
+        "working directory is the workspace. When a tool result says its output was "
         "truncated, use read_log to see the rest if you need it. When the plan is "
         "complete, reply with a short summary of what you changed."
     ),

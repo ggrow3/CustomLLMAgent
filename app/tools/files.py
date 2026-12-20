@@ -38,6 +38,9 @@ class ToolDeps:
     logs: Path
     limits: Limits
     emit: Emit
+    sandbox: Any = None  # app.sandbox.Sandbox; shell commands run only there
+    # Set by any tool that wrote files or ran a command (drives snapshots).
+    changed: bool = False
     # Untrusted content that entered the thread during this node invocation.
     taint_sources: list[dict[str, Any]] = field(default_factory=list)
     _log_seq: int = 0
@@ -73,8 +76,9 @@ def _rel(deps: ToolDeps, path: Path) -> str:
     return path.relative_to(deps.workspace.resolve()).as_posix()
 
 
-async def _finish(
-    deps: ToolDeps, tool: str, output: str, *, truncate: bool = True, summary: bool = False
+async def finish_output(
+    deps: ToolDeps, tool: str, output: str, *, truncate: bool = True, summary: bool = False,
+    extra: dict[str, Any] | None = None,
 ) -> str:
     """Emit the result event and truncate an oversized output (A11)."""
     limit = deps.limits.tool_output_limit
@@ -89,6 +93,7 @@ async def _finish(
             + f'Full output saved as "{log_name}"; read it with read_log.]'
         )
     data: dict[str, Any] = {"tool": tool, "chars": len(output), "log": log_name}
+    data.update(extra or {})
     if summary:
         # Write tools return a one-line outcome; show it rather than its length.
         data["summary"] = output
@@ -109,12 +114,12 @@ async def read_file(ctx: RunContext[ToolDeps], path: str) -> str:
     await deps.emit("tool_call", {"tool": "read_file", "args": {"path": path}})
     target = _inside(deps, path)
     if not target.is_file():
-        return await _finish(deps, "read_file", f"error: no such file: {path}")
+        return await finish_output(deps, "read_file", f"error: no such file: {path}")
     try:
         text = target.read_bytes().decode("utf-8")
     except UnicodeDecodeError:
-        return await _finish(deps, "read_file", f"error: {path} is not a UTF-8 text file")
-    return await _finish(deps, "read_file", text)
+        return await finish_output(deps, "read_file", f"error: {path} is not a UTF-8 text file")
+    return await finish_output(deps, "read_file", text)
 
 
 async def list_files(ctx: RunContext[ToolDeps], path: str = ".") -> str:
@@ -127,13 +132,13 @@ async def list_files(ctx: RunContext[ToolDeps], path: str = ".") -> str:
     await deps.emit("tool_call", {"tool": "list_files", "args": {"path": path}})
     target = _inside(deps, path)
     if not target.is_dir():
-        return await _finish(deps, "list_files", f"error: no such directory: {path}")
+        return await finish_output(deps, "list_files", f"error: no such directory: {path}")
     found: list[str] = []
     for root, dirs, files in os.walk(target):
         dirs[:] = sorted(d for d in dirs if d not in _SKIP_DIRS)
         for name in sorted(files):
             found.append(_rel(deps, Path(root) / name))
-    return await _finish(deps, "list_files", "\n".join(sorted(found)) or "(no files)")
+    return await finish_output(deps, "list_files", "\n".join(sorted(found)) or "(no files)")
 
 
 def _search_python(root: Path, target: Path, pattern: str) -> str:
@@ -222,7 +227,7 @@ async def search(ctx: RunContext[ToolDeps], pattern: str, path: str = ".") -> st
     """
     deps = ctx.deps
     await deps.emit("tool_call", {"tool": "search", "args": {"pattern": pattern, "path": path}})
-    return await _finish(deps, "search", await search_workspace(deps, pattern, path))
+    return await finish_output(deps, "search", await search_workspace(deps, pattern, path))
 
 
 async def read_log(ctx: RunContext[ToolDeps], name: str, offset: int = 0, length: int = 0) -> str:
@@ -241,7 +246,7 @@ async def read_log(ctx: RunContext[ToolDeps], name: str, offset: int = 0, length
         raise ModelRetry("invalid log name: use the name given in the truncation notice")
     target = deps.logs / name
     if not target.is_file():
-        return await _finish(deps, "read_log", f"error: no such log: {name}", truncate=False)
+        return await finish_output(deps, "read_log", f"error: no such log: {name}", truncate=False)
     text = target.read_bytes().decode("utf-8")
     start = max(offset, 0)
     page = text[start : start + length] if length > 0 else text[start:]
@@ -249,7 +254,7 @@ async def read_log(ctx: RunContext[ToolDeps], name: str, offset: int = 0, length
     if end < len(text):
         page += f"\n[log continues: {len(text) - end} characters remain; next offset is {end}]"
     # The log text is returned as asked for; it is never truncated again.
-    return await _finish(deps, "read_log", page, truncate=False)
+    return await finish_output(deps, "read_log", page, truncate=False)
 
 
 # --- write tools (approval-required) ---------------------------------------
@@ -268,7 +273,8 @@ async def write_file(ctx: RunContext[ToolDeps], path: str, content: str) -> str:
     if target.is_dir():
         raise ModelRetry(f"{path} is a directory")
     atomic_write_bytes(target, content.encode("utf-8"))
-    return await _finish(deps, "write_file", f"wrote {len(content)} characters to {_rel(deps, target)}", summary=True)
+    deps.changed = True
+    return await finish_output(deps, "write_file", f"wrote {len(content)} characters to {_rel(deps, target)}", summary=True)
 
 
 async def apply_patch(ctx: RunContext[ToolDeps], path: str, diff: str) -> str:
@@ -289,7 +295,8 @@ async def apply_patch(ctx: RunContext[ToolDeps], path: str, diff: str) -> str:
     except PatchError as exc:
         raise ModelRetry(f"the diff does not apply to {path}: {exc}") from exc
     atomic_write_bytes(target, updated.encode("utf-8"))
-    return await _finish(deps, "apply_patch", f"patched {_rel(deps, target)}", summary=True)
+    deps.changed = True
+    return await finish_output(deps, "apply_patch", f"patched {_rel(deps, target)}", summary=True)
 
 
 # --- registry --------------------------------------------------------------
@@ -303,6 +310,7 @@ TOOL_KINDS: dict[str, ToolKind] = {
     "read_log": "read",
     "write_file": "write",
     "apply_patch": "write",
+    "run_shell": "shell",
 }
 
 

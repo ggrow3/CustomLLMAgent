@@ -133,6 +133,7 @@ async def test_p01_d11_cli_prints_every_transition_tool_call_approval_and_cost(s
         "tool_call:write_file",
         "tool_result:write_file",
         "model_call:executor",
+        "snapshot",  # added in Phase 2: taken after the node that wrote a file
         "node:TestAndVerify",
         "node:Reflect",
         "run_end",
@@ -144,8 +145,8 @@ async def test_p01_d11_cli_prints_every_transition_tool_call_approval_and_cost(s
     prefixes = [line.split("]")[0] + "]" for line in lines]
     assert prefixes == [
         "[run]", "[node]", "[node]", "[model]", "[node]", "[model]", "[tool]", "[tool]", "[model]",
-        "[node]", "[approval]", "[approval]", "[node]", "[tool]", "[tool]", "[model]", "[node]",
-        "[node]", "[total]",
+        "[node]", "[approval]", "[approval]", "[node]", "[tool]", "[tool]", "[model]", "[snapshot]",
+        "[node]", "[node]", "[total]",
     ]
     assert "[tool] write_file -> wrote 1 characters to a.txt" in lines
     for line in (line for line in lines if line.startswith("[model]")):
@@ -159,9 +160,8 @@ async def test_p01_d11_cli_prints_every_transition_tool_call_approval_and_cost(s
 @pytest.mark.parametrize(
     "flags",
     [
-        ["--safety", "sandboxed"],
-        ["--safety", "autonomous"],
-        ["--safety", "autonomous", "--confirm-autonomous"],
+        # Phase 2 made --safety sandboxed|autonomous, --workspace, --rewind,
+        # --fork and --list-threads available; they are tested in tests/phase02.
         ["--ui"],
         ["--mode", "research"],
         ["--mode", "writing"],
@@ -169,10 +169,6 @@ async def test_p01_d11_cli_prints_every_transition_tool_call_approval_and_cost(s
         ["--content-policy", "custom"],
         ["--metacognition", "full"],
         ["--deploy", "remote"],
-        ["--workspace", "somewhere"],
-        ["--rewind", "abc"],
-        ["--fork", "abc"],
-        ["--list-threads"],
         ["--clear-memory"],
         ["--no-web"],
         ["--require-zdr"],
@@ -198,7 +194,7 @@ async def test_p01_d17_later_phase_env_vars_are_rejected_as_not_available_yet(tm
     base = {"BASE_URL": "http://localhost:1/v1", "MODEL": "m", "CONTEXT_WINDOW": "1000"}
     assert load_settings(base).endpoint.model == "m"
     for extra in ({"DB_BACKEND": "postgres"}, {"AGENT_MIX": "free_local"}, {"LADDER_1_MODEL": "x"},
-                  {"SANDBOX_IMAGE": "img"}, {"LOCAL_ONLY": "1"}):
+                  {"MAX_REPLANS": "2"}, {"LOCAL_ONLY": "1"}):
         with pytest.raises(NotAvailableYet, match="not available yet"):
             load_settings({**base, **extra})
 

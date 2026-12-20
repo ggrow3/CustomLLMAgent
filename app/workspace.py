@@ -36,6 +36,8 @@ class ThreadPaths:
     data_dir: Path
     user_id: str
     thread_id: str
+    # Set when the thread is bound to an existing directory (--workspace).
+    bound_workspace: Path | None = None
 
     def __post_init__(self) -> None:
         validate_id(self.user_id, "user id")
@@ -51,6 +53,8 @@ class ThreadPaths:
 
     @property
     def workspace(self) -> Path:
+        if self.bound_workspace is not None:
+            return self.bound_workspace
         return self.user_dir / "workspaces" / self.thread_id
 
     @property

@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
-CURRENT_PHASE = 1
+CURRENT_PHASE = 2
 
 
 class ConfigError(Exception):
@@ -38,7 +38,6 @@ _LATER_ENV = (
     "MAX_ESCALATIONS",
     "MAX_REROUTES",
     "LOCAL_ONLY",
-    "SANDBOX_IMAGE",
     "AUTH_MODE",
     "ABLITERATE_CMD",
 )
@@ -94,6 +93,9 @@ class Settings:
     safety: str = "safe"
     content_policy: str = "open"
     user_id: str = "local"
+    sandbox_image: str = "agent-sandbox:latest"
+    shell_timeout: float = 120.0
+    test_command: str | None = None
 
 
 def _num(env: dict[str, str], name: str, kind: type, default=None):
@@ -170,4 +172,7 @@ def load_settings(
         safety=safety,
         content_policy=content_policy,
         user_id=user_id,
+        sandbox_image=(env.get("SANDBOX_IMAGE") or "").strip() or "agent-sandbox:latest",
+        shell_timeout=_num(env, "SHELL_TIMEOUT", float, 120.0),
+        test_command=(env.get("TEST_COMMAND") or "").strip() or None,
     )

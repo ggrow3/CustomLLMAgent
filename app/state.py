@@ -131,11 +131,18 @@ class AgentState(TypedDict, total=False):
     pending_call: dict[str, Any] | None
     approval_results: dict[str, Any] | None
 
-    # Workspace snapshot (written from Phase 2).
-    snapshot_sha: str
+    # Workspace snapshot: the shadow-repo commit that matches this state.
+    snapshot_sha: str | None
+
+    # Test feedback loop: the failing output on its way back to Execute.
+    verify_feedback: str | None
+    verify_failures: Annotated[int, operator.add]
+
+    # Incremented by rewind, so that a replayed step reports its events again.
+    epoch: int
 
 
-def initial_state(task: str, mode: str = "coding") -> AgentState:
+def initial_state(task: str, mode: str = "coding", snapshot_sha: str | None = None) -> AgentState:
     return AgentState(
         task=task,
         mode=mode,
@@ -153,4 +160,8 @@ def initial_state(task: str, mode: str = "coding") -> AgentState:
         cost=empty_cost(),
         pending_call=None,
         approval_results=None,
+        snapshot_sha=snapshot_sha,
+        verify_feedback=None,
+        verify_failures=0,
+        epoch=0,
     )

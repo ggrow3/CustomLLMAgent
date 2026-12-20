@@ -25,6 +25,9 @@ EventType = Literal[
     "approval_request",
     "approval_decision",
     "taint",
+    "snapshot",
+    "rewind",
+    "fork",
     "run_end",
 ]
 
@@ -188,6 +191,10 @@ def format_event(event: Event) -> str:
         case "tool_call":
             return f"[tool] {d.get('tool')} {json.dumps(d.get('args'), ensure_ascii=False)}"
         case "tool_result":
+            if "exit_code" in d:
+                extra = f"; full output in {d['log']}" if d.get("log") else ""
+                net = " (network)" if d.get("network") else ""
+                return f"[tool] {d.get('tool')}{net} -> exit code {d['exit_code']}, {d.get('chars')} chars{extra}"
             if d.get("summary"):
                 return f"[tool] {d.get('tool')} -> {d['summary']}"
             extra = " (truncated; full output in " + d["log"] + ")" if d.get("log") else ""
@@ -199,6 +206,12 @@ def format_event(event: Event) -> str:
             )
         case "approval_decision":
             return f"[approval] {d.get('tool')} {d.get('decision')}"
+        case "snapshot":
+            return f"[snapshot] {str(d.get('sha'))[:12]} after {d.get('node')}"
+        case "rewind":
+            return f"[rewind] to checkpoint {d.get('checkpoint_id')} (files at {str(d.get('sha'))[:12]})"
+        case "fork":
+            return f"[fork] from thread {d.get('parent')} checkpoint {d.get('checkpoint_id')}"
         case "taint":
             return f"[taint] thread is now tainted by {d.get('kind')}: {d.get('ref')}"
         case "run_end":

@@ -25,7 +25,12 @@ from app.config import ConfigError, NotAvailableYet, Settings, load_settings
 from app.events import EventBus, cli_printer
 from app.graphs.coding import AWAITING_APPROVAL, Runtime, build_coding_graph
 from app.llm_factory import build_endpoint_model
-from app.state import empty_cost, initial_state
+from app.sandbox import SandboxError
+from app.events import format_cost
+from app.snapshots import snapshot as take_snapshot
+from app.state import initial_state
+from app.threads import ThreadStore, WorkspaceLocked
+from app.timetravel import TimeTravelError, fork, list_checkpoints, rewind
 from app.workspace import ThreadPaths, validate_id
 
 # An approver receives the pending calls and returns a decision per call, or
@@ -51,13 +56,19 @@ async def open_runtime(
     """Open the checkpointer and the event store, and build the graph."""
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     db_path = settings.data_dir / "agent.sqlite"
-    async with AsyncSqliteSaver.from_conn_string(str(db_path)) as saver, EventBus(db_path) as bus:
+    async with (
+        AsyncSqliteSaver.from_conn_string(str(db_path)) as saver,
+        EventBus(db_path) as bus,
+        ThreadStore(db_path) as threads,
+    ):
         if printer is not None:
             bus.subscribe(cli_printer(printer))
         runtime = Runtime(
             settings=settings,
             model=model or build_endpoint_model(settings.endpoint),
             bus=bus,
+            saver=saver,
+            threads=threads,
             **runtime_kwargs,
         )
         yield runtime, build_coding_graph(runtime, saver)
@@ -78,6 +89,7 @@ async def run_thread(
     task: str | None = None,
     resume: bool = False,
     approver: Approver | None = None,
+    workspace: Path | None = None,
 ) -> dict[str, Any]:
     """Start or resume a thread and drive it until it ends or stays paused.
 
@@ -96,13 +108,26 @@ async def run_thread(
                 f"thread {thread_id!r} has ended with status "
                 f"{snapshot.values.get('status')!r}; there is nothing to resume"
             )
+        if workspace is not None:
+            raise UsageError("--workspace is set when a thread starts and cannot be changed")
         graph_input: Any = None
+        info = await runtime.threads.get(thread_id)
+        if info is not None and info.workspace is not None:
+            runtime.bindings[thread_id] = info.workspace
     else:
         if exists:
             raise UsageError(f"thread {thread_id!r} already exists; continue it with --resume")
         if not task:
             raise UsageError("a task is required to start a run")
-        graph_input = initial_state(task)
+        info = await runtime.threads.register(thread_id, runtime.settings.user_id, workspace=workspace)
+        if info.workspace is not None:
+            runtime.bindings[thread_id] = info.workspace
+        # The starting point for rewind: the files as they are before the run.
+        baseline = await asyncio.to_thread(
+            take_snapshot, runtime.settings.data_dir, thread_id,
+            runtime.paths(thread_id).workspace, message="start",
+        )
+        graph_input = initial_state(task, snapshot_sha=baseline)
 
     runtime.paths(thread_id)
     await runtime.bus.emit(
@@ -133,7 +158,8 @@ async def run_thread(
         {
             "status": values.get("status"),
             "steps": values.get("step_count", 0),
-            "cost": values.get("cost") or empty_cost(),
+            # What was really spent, which a rewind does not reduce.
+            "cost": await runtime.threads.spent(thread_id),
             "tainted": bool(values.get("tainted_by_untrusted")),
         },
     )
@@ -192,25 +218,28 @@ def cli_approver(
 
 # Flags that belong to later phases. They are recognised so that using one
 # gives a clear "not available yet" instead of an argparse error.
-_LATER_VALUE_FLAGS = (
-    "--mix", "--metacognition", "--deploy", "--workspace", "--style",
-    "--from-thread", "--rewind", "--fork",
-)
-_LATER_SWITCHES = (
-    "--confirm-autonomous", "--require-zdr", "--no-web", "--list-threads",
-    "--clear-memory", "--ui",
-)
+_LATER_VALUE_FLAGS = ("--mix", "--metacognition", "--deploy", "--style", "--from-thread")
+_LATER_SWITCHES = ("--require-zdr", "--no-web", "--clear-memory", "--ui")
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agent", description="Local-first agent system.")
     parser.add_argument("task", nargs="?", help="what the agent should do")
     parser.add_argument("--mode", default="coding")
-    parser.add_argument("--safety", default="safe")
+    parser.add_argument("--safety", default="safe", help="safe (default), sandboxed or autonomous")
+    parser.add_argument("--confirm-autonomous", action="store_true",
+                        help="required with --safety autonomous")
     parser.add_argument("--content-policy", default="open")
     parser.add_argument("--thread-id")
     parser.add_argument("--user-id", default="local")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--workspace", help="work in this existing directory (one thread at a time)")
+    parser.add_argument("--rewind", metavar="CHECKPOINT_ID",
+                        help="put --thread-id back to a checkpoint, files included")
+    parser.add_argument("--fork", metavar="CHECKPOINT_ID",
+                        help="start a new thread from a checkpoint of --thread-id")
+    parser.add_argument("--list-threads", action="store_true",
+                        help="list threads; with --thread-id, list its checkpoints too")
     parser.add_argument("--env-file", default=".env", help="settings file (default: .env)")
     for flag in _LATER_VALUE_FLAGS:
         parser.add_argument(flag, default=None, help=argparse.SUPPRESS)
@@ -225,17 +254,47 @@ def check_flags_available(args: argparse.Namespace) -> None:
         if getattr(args, flag[2:].replace("-", "_")):
             raise NotAvailableYet(flag)
     allowed = {
-        "mode": ("coding", ("research", "writing")),
-        "safety": ("safe", ("sandboxed", "autonomous")),
-        "content_policy": ("open", ("custom",)),
+        "mode": (("coding",), ("research", "writing")),
+        "safety": (("safe", "sandboxed", "autonomous"), ()),
+        "content_policy": (("open",), ("custom",)),
     }
     for name, (now, later) in allowed.items():
         value = getattr(args, name)
         flag = "--" + name.replace("_", "-")
         if value in later:
             raise NotAvailableYet(f"{flag} {value}")
-        if value != now:
+        if value not in now:
             raise UsageError(f"{flag}: unknown value {value!r}")
+    if args.safety == "autonomous" and not args.confirm_autonomous:
+        raise UsageError(
+            "--safety autonomous runs every write and command without asking; "
+            "add --confirm-autonomous to accept that"
+        )
+    if args.confirm_autonomous and args.safety != "autonomous":
+        raise UsageError("--confirm-autonomous only applies to --safety autonomous")
+
+
+async def print_threads(runtime: Runtime, graph: Any, write: Callable[[str], None], thread_id: str | None) -> None:
+    threads = await runtime.threads.all(runtime.settings.user_id)
+    if not threads:
+        write("no threads")
+    for info in threads:
+        state = await graph.aget_state({"configurable": {"thread_id": info.thread_id}})
+        spent = await runtime.threads.spent(info.thread_id)
+        where = str(info.workspace) if info.workspace else "(own directory)"
+        parent = f" forked-from={info.parent}" if info.parent else ""
+        write(
+            f"{info.thread_id}  status={state.values.get('status')}{parent}  "
+            f"tokens in={spent['tokens_in']} out={spent['tokens_out']}  "
+            f"spent={format_cost(spent)}  workspace={where}"
+        )
+    if thread_id:
+        write(f"checkpoints of {thread_id} (newest first):")
+        for row in await list_checkpoints(graph, thread_id):
+            write(
+                f"  {row['checkpoint_id']}  step={row['step']}  next={','.join(row['next']) or '-'}  "
+                f"status={row['status']}  files={str(row['snapshot_sha'])[:12]}"
+            )
 
 
 async def run_cli(
@@ -265,10 +324,26 @@ async def run_cli(
         )
         thread_id = args.thread_id or uuid.uuid4().hex[:12]
         ThreadPaths(settings.data_dir, settings.user_id, thread_id)  # validates both IDs
-        if args.resume and not args.thread_id:
-            raise UsageError("--resume needs --thread-id")
+        for flag in ("resume", "rewind", "fork"):
+            if getattr(args, flag) and not args.thread_id:
+                raise UsageError(f"--{flag} needs --thread-id")
 
         async with open_runtime(settings, model=model, printer=write) as (runtime, graph):
+            if args.list_threads:
+                await print_threads(runtime, graph, write, args.thread_id)
+                return 0
+            if args.rewind or args.fork:
+                info = await runtime.threads.get(thread_id)
+                if info is not None and info.workspace is not None:
+                    runtime.bindings[thread_id] = info.workspace
+                if args.rewind:
+                    await rewind(runtime, graph, thread_id, args.rewind)
+                    write(f"rewound: continue with  agent --thread-id {thread_id} --resume")
+                else:
+                    made = await fork(runtime, graph, thread_id, args.fork)
+                    write(f"forked: new thread {made['thread_id']} in {made['workspace']}")
+                    write(f"continue with  agent --thread-id {made['thread_id']} --resume")
+                return 0
             approver_inner = cli_approver(read, write)
             values = await run_thread(
                 runtime,
@@ -277,8 +352,9 @@ async def run_cli(
                 task=args.task,
                 resume=args.resume,
                 approver=approver_inner,
+                workspace=Path(args.workspace) if args.workspace else None,
             )
-    except (ConfigError, UsageError, ValueError) as exc:
+    except (ConfigError, UsageError, ValueError, WorkspaceLocked, TimeTravelError, SandboxError) as exc:
         write(f"error: {exc}")
         return 2
 
