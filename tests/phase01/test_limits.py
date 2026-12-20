@@ -160,7 +160,10 @@ async def test_planner_that_never_gives_a_plan_ends_the_run_with_a_status(tmp_pa
 
     from app.main import open_runtime, run_thread
 
-    model = FunctionModel(lambda messages, info: text("   "))
+    async def blank(messages, info):
+        yield "   "
+
+    model = FunctionModel(stream_function=blank)
     async with open_runtime(make_settings(tmp_path, max_tool_retries=2), model=model) as (rt, graph):
         values = await run_thread(rt, graph, "t1", task="anything")
     assert values["status"] == "max_tool_retries" and values["step_count"] == 3

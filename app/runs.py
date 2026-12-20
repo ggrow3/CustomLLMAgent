@@ -1,0 +1,338 @@
+"""Driving a run, and run control (`architecture.md` A14).
+
+There is one way to run a thread, `run_thread`, and one way to stop it:
+cancel the task that is running it. The CLI (Ctrl+C) and the UI both do
+exactly that, so they leave the same state.
+
+- **Stop** cancels the in-flight model call or kills the in-flight sandbox
+  command. The interrupted node's work is not checkpointed; the thread stays
+  at its last checkpoint, marked `stopped`, and can be resumed.
+- **Pause** lets the current node finish, then parks the thread (`paused`).
+- **Limits** can be lowered for a running thread, never raised.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+from langgraph.types import Command
+
+from app.graphs.coding import Runtime, validate_decisions
+from app.snapshots import snapshot as take_snapshot
+from app.state import initial_state
+from app.workspace import validate_id
+
+# An approver receives the pending calls and returns a decision per call, or
+# None to leave the run paused.
+Approver = Callable[[list[dict[str, Any]]], Awaitable[dict[str, dict[str, Any]] | None]]
+
+STOPPED = "stopped"
+PAUSED = "paused"
+TIGHTENABLE = ("max_steps", "max_tool_retries", "max_cost_usd")
+
+
+class UsageError(Exception):
+    """The request cannot be carried out as given."""
+
+
+class LimitRaised(Exception):
+    """A request tried to raise a limit; limits can only be lowered here."""
+
+    def __init__(self, name: str, current: Any, asked: Any) -> None:
+        super().__init__(
+            f"{name} can only be lowered for a running thread (it is {current}, {asked} was asked); "
+            "raising it needs the command line or .env and a new run"
+        )
+        self.name = name
+
+
+def thread_config(thread_id: str) -> dict[str, Any]:
+    return {"configurable": {"thread_id": thread_id}}
+
+
+def pending_calls(snapshot: Any) -> list[dict[str, Any]] | None:
+    """The calls a paused thread is waiting on a human for, if any."""
+    for task in snapshot.tasks:
+        for pending in task.interrupts:
+            return pending.value["calls"]
+    return None
+
+
+def effective_status(values: dict[str, Any], control: str | None, active: bool = True) -> str | None:
+    """The status to report: run control overrides what the graph last wrote."""
+    status = values.get("status")
+    if control and status in ("running", "awaiting_approval"):
+        return control
+    if status == "running" and not active:
+        return STOPPED  # the process that was running it is gone
+    return status
+
+
+async def _control(runtime: Runtime, thread_id: str, control: str | None, action: str, detail: str = "") -> None:
+    await runtime.threads.set_control(thread_id, control)
+    await runtime.bus.emit(thread_id, "control", {"action": action, "detail": detail})
+
+
+async def tighten_limits(runtime: Runtime, thread_id: str, asked: dict[str, Any]) -> dict[str, Any]:
+    """Lower limits for one thread. Any attempt to raise one is refused."""
+    current = runtime.limits_for(thread_id)
+    accepted: dict[str, Any] = {}
+    for name, value in asked.items():
+        if name not in TIGHTENABLE:
+            raise UsageError(f"{name} is not a limit that can be changed here")
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+            raise UsageError(f"{name} must be a non-negative number")
+        if name != "max_cost_usd":
+            if value != int(value):
+                raise UsageError(f"{name} must be a whole number")
+            value = int(value)
+        now = getattr(current, name)
+        if now is not None and value > now:
+            raise LimitRaised(name, now, value)
+        accepted[name] = value
+    if accepted:
+        overrides = {**runtime.limit_overrides.get(thread_id, {}), **accepted}
+        runtime.limit_overrides[thread_id] = overrides
+        await runtime.threads.set_limits(thread_id, overrides)
+        detail = ", ".join(f"{k}={v}" for k, v in accepted.items())
+        await runtime.bus.emit(thread_id, "control", {"action": "limits lowered", "detail": detail})
+    return accepted
+
+
+async def _drive(
+    runtime: Runtime,
+    graph: Any,
+    thread_id: str,
+    graph_input: Any,
+    snapshot: Any,
+    approver: Approver | None,
+    pause_requested: Callable[[], bool],
+) -> Any:
+    """Step the graph one node at a time until it ends, pauses or is stopped."""
+    config = thread_config(thread_id)
+    pending = pending_calls(snapshot) if graph_input is None else None
+    in_flight = False
+    try:
+        while True:
+            if pending is None:
+                in_flight = True
+                await graph.ainvoke(graph_input, config, interrupt_after="*")
+                in_flight = False
+                graph_input = None
+                snapshot = await graph.aget_state(config)
+                if not snapshot.next:
+                    break
+                pending = pending_calls(snapshot)
+                if pending is None:
+                    if pause_requested():
+                        await _control(runtime, thread_id, PAUSED, "paused")
+                        break
+                    continue
+            decisions = await approver(pending) if approver is not None else None
+            if decisions is None:
+                break  # stays at the gate; resume picks it up
+            graph_input = Command(resume=validate_decisions(pending, decisions))
+            pending = None
+    except asyncio.CancelledError:
+        if in_flight:
+            # Stop: the node was cut short. Nothing of it was checkpointed.
+            await asyncio.shield(_control(runtime, thread_id, STOPPED, "stopped"))
+        raise
+    return snapshot
+
+
+async def _report_end(runtime: Runtime, graph: Any, thread_id: str) -> dict[str, Any]:
+    snapshot = await graph.aget_state(thread_config(thread_id))
+    values = dict(snapshot.values)
+    info = await runtime.threads.get(thread_id)
+    values["status"] = effective_status(values, info.control if info else None)
+    await runtime.bus.emit(
+        thread_id,
+        "run_end",
+        {
+            "status": values.get("status"),
+            "steps": values.get("step_count", 0),
+            # What was really spent, which a rewind does not reduce.
+            "cost": await runtime.threads.spent(thread_id),
+            "tainted": bool(values.get("tainted_by_untrusted")),
+        },
+    )
+    return values
+
+
+async def run_thread(
+    runtime: Runtime,
+    graph: Any,
+    thread_id: str,
+    *,
+    task: str | None = None,
+    resume: bool = False,
+    approver: Approver | None = None,
+    workspace: Path | None = None,
+    safety: str | None = None,
+    content_policy: str | None = None,
+    pause_requested: Callable[[], bool] = lambda: False,
+) -> dict[str, Any]:
+    """Start or resume a thread and drive it until it ends or parks.
+
+    Returns the final state values, with the reported status.
+    """
+    validate_id(thread_id, "thread id")
+    config = thread_config(thread_id)
+    snapshot = await graph.aget_state(config)
+    exists = bool(snapshot.values)
+
+    if resume:
+        if not exists:
+            raise UsageError(f"no thread {thread_id!r} to resume")
+        if not snapshot.next:
+            raise UsageError(
+                f"thread {thread_id!r} has ended with status "
+                f"{snapshot.values.get('status')!r}; there is nothing to resume"
+            )
+        if workspace is not None:
+            raise UsageError("--workspace is set when a thread starts and cannot be changed")
+        graph_input: Any = None
+        info = await runtime.threads.get(thread_id)
+        runtime.load_thread(info)
+        if info is not None and info.control:
+            await _control(runtime, thread_id, None, "resumed")
+    else:
+        if exists:
+            raise UsageError(f"thread {thread_id!r} already exists; continue it with --resume")
+        if not task:
+            raise UsageError("a task is required to start a run")
+        info = await runtime.threads.register(
+            thread_id,
+            runtime.settings.user_id,
+            workspace=workspace,
+            safety=safety or runtime.settings.safety,
+            content_policy=content_policy or runtime.settings.content_policy,
+            task=task,
+        )
+        runtime.load_thread(info)
+        # The starting point for rewind: the files as they are before the run.
+        baseline = await asyncio.to_thread(
+            take_snapshot, runtime.settings.data_dir, thread_id,
+            runtime.paths(thread_id).workspace, message="start",
+        )
+        graph_input = initial_state(task, snapshot_sha=baseline)
+
+    runtime.paths(thread_id)
+    await runtime.bus.emit(
+        thread_id,
+        "run_start",
+        {"mode": "coding", "safety": runtime.safety_for(thread_id), "resumed": resume},
+    )
+    try:
+        await _drive(runtime, graph, thread_id, graph_input, snapshot, approver, pause_requested)
+    except asyncio.CancelledError:
+        await asyncio.shield(_report_end(runtime, graph, thread_id))
+        raise
+    return await _report_end(runtime, graph, thread_id)
+
+
+class RunManager:
+    """Runs threads as background tasks for the server."""
+
+    def __init__(self, runtime: Runtime, graph: Any) -> None:
+        self.runtime, self.graph = runtime, graph
+        self.tasks: dict[str, asyncio.Task[Any]] = {}
+        self._pause: set[str] = set()
+        self._waiting: dict[str, asyncio.Future[Any]] = {}
+        self._calls: dict[str, list[dict[str, Any]]] = {}
+        self.errors: dict[str, str] = {}
+
+    def active(self, thread_id: str) -> bool:
+        task = self.tasks.get(thread_id)
+        return task is not None and not task.done()
+
+    def _approver(self, thread_id: str, first: dict[str, Any] | None = None) -> Approver:
+        preset = [first] if first is not None else []
+
+        async def approve(calls: list[dict[str, Any]]) -> dict[str, Any] | None:
+            if preset:
+                return preset.pop()
+            future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+            self._waiting[thread_id], self._calls[thread_id] = future, calls
+            try:
+                return await future
+            finally:
+                self._waiting.pop(thread_id, None)
+                self._calls.pop(thread_id, None)
+
+        return approve
+
+    def _spawn(self, thread_id: str, **kwargs: Any) -> None:
+        async def body() -> None:
+            self._pause.discard(thread_id)
+            self.errors.pop(thread_id, None)
+            try:
+                await run_thread(
+                    self.runtime, self.graph, thread_id,
+                    pause_requested=lambda: thread_id in self._pause, **kwargs,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - reported to the UI, never lost
+                self.errors[thread_id] = f"{type(exc).__name__}: {exc}"
+                await self.runtime.bus.emit(
+                    thread_id, "run_end",
+                    {"status": "failed", "error": self.errors[thread_id], "steps": 0,
+                     "cost": await self.runtime.threads.spent(thread_id)},
+                )
+
+        self.tasks[thread_id] = asyncio.create_task(body(), name=f"run-{thread_id}")
+
+    async def start(self, thread_id: str, task: str, *, safety: str, content_policy: str) -> None:
+        if (await self.graph.aget_state(thread_config(thread_id))).values:
+            raise UsageError(f"thread {thread_id!r} already exists")
+        self._spawn(thread_id, task=task, safety=safety, content_policy=content_policy,
+                    approver=self._approver(thread_id))
+
+    async def resume(self, thread_id: str) -> None:
+        if self.active(thread_id):
+            raise UsageError("the thread is already running")
+        snapshot = await self.graph.aget_state(thread_config(thread_id))
+        if not snapshot.values or not snapshot.next:
+            raise UsageError("there is nothing to resume")
+        self._spawn(thread_id, resume=True, approver=self._approver(thread_id))
+
+    async def approve(self, thread_id: str, decisions: dict[str, Any]) -> None:
+        """Answer the pending approval. This is the same resume path the CLI uses."""
+        waiting = self._waiting.get(thread_id)
+        if waiting is not None and not waiting.done():
+            validate_decisions(self._calls[thread_id], decisions)
+            waiting.set_result(decisions)
+            return
+        if self.active(thread_id):
+            raise UsageError("the thread is not waiting for approval")
+        # Parked at the gate with no task (for example after a server restart).
+        snapshot = await self.graph.aget_state(thread_config(thread_id))
+        calls = pending_calls(snapshot)
+        if calls is None:
+            if not snapshot.values or snapshot.next != ("ApprovalGate",) and snapshot.next != ("TestAndVerify",):
+                raise UsageError("the thread is not waiting for approval")
+            self._spawn(thread_id, resume=True, approver=self._approver(thread_id, decisions))
+            return
+        validate_decisions(calls, decisions)
+        self._spawn(thread_id, resume=True, approver=self._approver(thread_id, decisions))
+
+    def pause(self, thread_id: str) -> None:
+        if not self.active(thread_id):
+            raise UsageError("the thread is not running")
+        self._pause.add(thread_id)
+
+    async def stop(self, thread_id: str) -> None:
+        task = self.tasks.get(thread_id)
+        if task is None or task.done():
+            raise UsageError("the thread is not running")
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    async def close(self) -> None:
+        for task in list(self.tasks.values()):
+            task.cancel()
+        await asyncio.gather(*self.tasks.values(), return_exceptions=True)

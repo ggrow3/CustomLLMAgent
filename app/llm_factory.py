@@ -15,12 +15,15 @@ from __future__ import annotations
 
 import json
 import math
+import uuid
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable
+from typing import Any, AsyncIterator, Awaitable, Callable
 
 import httpx2 as httpx
+from pydantic_ai import PartDeltaEvent, PartStartEvent, TextPart, TextPartDelta
 from pydantic_ai.messages import ModelMessage, ModelResponse
-from pydantic_ai.models import Model, ModelRequestParameters
+from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
@@ -132,25 +135,33 @@ def context_limit(endpoint: Endpoint, limits: Limits) -> int:
 
 # --- the per-call guard ----------------------------------------------------
 
-EmitModelCall = Callable[[dict[str, Any]], Awaitable[None]]
+Emit = Callable[[dict[str, Any]], Awaitable[None]]
 
 
 @dataclass
 class Budget:
     """What one node invocation may spend, and what it has spent so far.
 
-    `steps_before` and `spent_before` come from graph state; the deltas
-    accumulate here and are returned to the graph by the node.
+    `steps_before` and `spent_before` come from the run; the deltas
+    accumulate here and are returned to the graph by the node. Limits are
+    read through `limits_fn` at every call, so a limit that is lowered while
+    the run is going takes effect at the next model call.
     """
 
     endpoint: Endpoint
-    limits: Limits
+    limits_fn: Callable[[], Limits]
     role: str
     steps_before: int = 0
     spent_before: float = 0.0
-    emit: EmitModelCall | None = None
+    emit: Emit | None = None  # the persisted model_call event
+    emit_live: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None  # transient
     step_delta: int = 0
     cost_delta: dict[str, Any] = field(default_factory=empty_cost)
+    current_call: str | None = None
+
+    @property
+    def limits(self) -> Limits:
+        return self.limits_fn()
 
     @property
     def steps(self) -> int:
@@ -161,40 +172,46 @@ class Budget:
         return self.spent_before + self.cost_delta["usd"]
 
 
+def response_text(response: ModelResponse) -> str:
+    return "".join(part.content for part in response.parts if part.part_kind == "text")
+
+
 class GuardedModel(WrapperModel):
-    """Enforces the limits around every model request."""
+    """Enforces the limits around every model request, streamed or not."""
 
     def __init__(self, wrapped: Model, budget: Budget) -> None:
         super().__init__(wrapped)
         self.budget = budget
 
-    async def request(
-        self,
-        messages: list[ModelMessage],
-        model_settings: ModelSettings | None,
-        model_request_parameters: ModelRequestParameters,
-    ) -> ModelResponse:
+    async def _before(
+        self, messages: list[ModelMessage], model_settings: ModelSettings | None,
+        params: ModelRequestParameters,
+    ) -> ModelSettings:
         b = self.budget
-        if b.steps >= b.limits.max_steps:
-            raise StepLimitExceeded(b.limits.max_steps)
+        limits = b.limits
+        if b.steps >= limits.max_steps:
+            raise StepLimitExceeded(limits.max_steps)
 
-        estimated = estimate_tokens(messages, model_request_parameters)
-        limit = context_limit(b.endpoint, b.limits)
+        estimated = estimate_tokens(messages, params)
+        limit = context_limit(b.endpoint, limits)
         if estimated > limit:
             raise ContextFull(estimated, limit)
 
         check_cap_before_call(
             b.endpoint,
             spent_usd=b.spent,
-            cap_usd=b.limits.max_cost_usd,
+            cap_usd=limits.max_cost_usd,
             estimated_tokens_in=estimated,
-            max_tokens_out=b.limits.max_output_tokens,
+            max_tokens_out=limits.max_output_tokens,
         )
-
+        b.current_call = uuid.uuid4().hex[:12]
+        if b.emit_live is not None:
+            await b.emit_live("model_start", {"call": b.current_call, "role": b.role})
         # The same bound the cap was checked against is sent to the model.
-        settings: ModelSettings = {**(model_settings or {}), "max_tokens": b.limits.max_output_tokens}
-        response = await super().request(messages, settings, model_request_parameters)
+        return {**(model_settings or {}), "max_tokens": limits.max_output_tokens}
 
+    async def _after(self, response: ModelResponse) -> None:
+        b = self.budget
         usage = response.usage
         call = cost_of_call(b.endpoint, usage.input_tokens or 0, usage.output_tokens or 0)
         b.step_delta += 1
@@ -202,6 +219,7 @@ class GuardedModel(WrapperModel):
         if b.emit is not None:
             await b.emit(
                 {
+                    "call": b.current_call,
                     "role": b.role,
                     "model": b.endpoint.model,
                     "host": b.endpoint.host,
@@ -209,6 +227,49 @@ class GuardedModel(WrapperModel):
                     "tokens_out": call.tokens_out,
                     "cost_state": call.state,
                     "cost_usd": call.usd,
+                    # The final text. It equals the deltas, concatenated.
+                    "text": response_text(response),
                 }
             )
+
+    async def request(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> ModelResponse:
+        settings = await self._before(messages, model_settings, model_request_parameters)
+        response = await super().request(messages, settings, model_request_parameters)
+        await self._after(response)
         return response
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: Any = None,
+    ) -> AsyncIterator[StreamedResponse]:
+        settings = await self._before(messages, model_settings, model_request_parameters)
+        async with super().request_stream(messages, settings, model_request_parameters, run_context) as stream:
+            yield stream
+        # Reached only when the stream ran to its end. A call that is
+        # cancelled part-way is not counted: its usage is not known.
+        await self._after(stream.get())
+
+
+def stream_handler(budget: Budget):
+    """An agent event handler that publishes model text as it is generated."""
+
+    async def handle(ctx: Any, events: Any) -> None:
+        async for event in events:
+            text: str | None = None
+            if isinstance(event, PartStartEvent) and isinstance(event.part, TextPart):
+                text = event.part.content
+            elif isinstance(event, PartDeltaEvent) and isinstance(event.delta, TextPartDelta):
+                text = event.delta.content_delta
+            if text and budget.emit_live is not None:
+                await budget.emit_live("model_delta", {"call": budget.current_call, "text": text})
+
+    return handle

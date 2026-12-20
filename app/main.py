@@ -18,7 +18,6 @@ from typing import Any, AsyncIterator, Awaitable, Callable
 
 from dotenv import dotenv_values
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
-from langgraph.types import Command
 from pydantic_ai.models import Model
 
 from app.config import ConfigError, NotAvailableYet, Settings, load_settings
@@ -27,20 +26,10 @@ from app.graphs.coding import AWAITING_APPROVAL, Runtime, build_coding_graph
 from app.llm_factory import build_endpoint_model
 from app.sandbox import SandboxError
 from app.events import format_cost
-from app.snapshots import snapshot as take_snapshot
-from app.state import initial_state
+from app.runs import PAUSED, STOPPED, Approver, UsageError, run_thread  # noqa: F401 - re-exported
 from app.threads import ThreadStore, WorkspaceLocked
 from app.timetravel import TimeTravelError, fork, list_checkpoints, rewind
 from app.workspace import ThreadPaths, validate_id
-
-# An approver receives the pending calls and returns a decision per call, or
-# None to leave the run paused.
-Approver = Callable[[list[dict[str, Any]]], Awaitable[dict[str, dict[str, Any]] | None]]
-
-
-class UsageError(Exception):
-    """The command line cannot be carried out as given."""
-
 
 # --- the run loop ----------------------------------------------------------
 
@@ -72,98 +61,6 @@ async def open_runtime(
             **runtime_kwargs,
         )
         yield runtime, build_coding_graph(runtime, saver)
-
-
-def _pending_calls(snapshot: Any) -> list[dict[str, Any]] | None:
-    for task in snapshot.tasks:
-        for pending in task.interrupts:
-            return pending.value["calls"]
-    return None
-
-
-async def run_thread(
-    runtime: Runtime,
-    graph: Any,
-    thread_id: str,
-    *,
-    task: str | None = None,
-    resume: bool = False,
-    approver: Approver | None = None,
-    workspace: Path | None = None,
-) -> dict[str, Any]:
-    """Start or resume a thread and drive it until it ends or stays paused.
-
-    Returns the final state values.
-    """
-    validate_id(thread_id, "thread id")
-    config = {"configurable": {"thread_id": thread_id}}
-    snapshot = await graph.aget_state(config)
-    exists = bool(snapshot.values)
-
-    if resume:
-        if not exists:
-            raise UsageError(f"no thread {thread_id!r} to resume")
-        if not snapshot.next:
-            raise UsageError(
-                f"thread {thread_id!r} has ended with status "
-                f"{snapshot.values.get('status')!r}; there is nothing to resume"
-            )
-        if workspace is not None:
-            raise UsageError("--workspace is set when a thread starts and cannot be changed")
-        graph_input: Any = None
-        info = await runtime.threads.get(thread_id)
-        if info is not None and info.workspace is not None:
-            runtime.bindings[thread_id] = info.workspace
-    else:
-        if exists:
-            raise UsageError(f"thread {thread_id!r} already exists; continue it with --resume")
-        if not task:
-            raise UsageError("a task is required to start a run")
-        info = await runtime.threads.register(thread_id, runtime.settings.user_id, workspace=workspace)
-        if info.workspace is not None:
-            runtime.bindings[thread_id] = info.workspace
-        # The starting point for rewind: the files as they are before the run.
-        baseline = await asyncio.to_thread(
-            take_snapshot, runtime.settings.data_dir, thread_id,
-            runtime.paths(thread_id).workspace, message="start",
-        )
-        graph_input = initial_state(task, snapshot_sha=baseline)
-
-    runtime.paths(thread_id)
-    await runtime.bus.emit(
-        thread_id,
-        "run_start",
-        {"mode": "coding", "safety": runtime.settings.safety, "resumed": resume},
-    )
-
-    # A thread resumed at an approval pause goes straight back to the prompt.
-    pending = _pending_calls(snapshot) if resume else None
-    while True:
-        if pending is None:
-            await graph.ainvoke(graph_input, config)
-            snapshot = await graph.aget_state(config)
-            pending = _pending_calls(snapshot)
-            if pending is None:
-                break
-        decisions = await approver(pending) if approver is not None else None
-        if decisions is None:
-            break  # stays paused; `--resume` picks it up
-        graph_input = Command(resume=decisions)
-        pending = None
-
-    values = dict(snapshot.values)
-    await runtime.bus.emit(
-        thread_id,
-        "run_end",
-        {
-            "status": values.get("status"),
-            "steps": values.get("step_count", 0),
-            # What was really spent, which a rewind does not reduce.
-            "cost": await runtime.threads.spent(thread_id),
-            "tainted": bool(values.get("tainted_by_untrusted")),
-        },
-    )
-    return values
 
 
 # --- the CLI approval prompt -----------------------------------------------

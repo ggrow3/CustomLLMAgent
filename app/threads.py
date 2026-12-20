@@ -7,6 +7,7 @@ takes, `architecture.md` A6) and which thread a fork came from.
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from dataclasses import dataclass
@@ -32,6 +33,19 @@ CREATE UNIQUE INDEX IF NOT EXISTS threads_workspace_lock
 """
 
 
+# Columns added after Phase 2; older databases get them on open.
+_ADDED = {
+    "mode": "TEXT NOT NULL DEFAULT 'coding'",
+    "safety": "TEXT NOT NULL DEFAULT 'safe'",
+    "content_policy": "TEXT NOT NULL DEFAULT 'open'",
+    "task": "TEXT",
+    "control": "TEXT",  # 'stopped' or 'paused': set by run control, cleared on resume
+    "limits": "TEXT",  # JSON: limits lowered for this thread
+}
+_COLUMNS = ("thread_id, user_id, workspace, parent, parent_checkpoint, created, "
+            "mode, safety, content_policy, task, control, limits")
+
+
 class WorkspaceLocked(Exception):
     """Another thread is already bound to this directory."""
 
@@ -48,6 +62,12 @@ class ThreadInfo:
     parent: str | None
     parent_checkpoint: str | None
     created: float
+    mode: str = "coding"
+    safety: str = "safe"
+    content_policy: str = "open"
+    task: str | None = None
+    control: str | None = None
+    limits: dict[str, Any] | None = None
 
 
 def workspace_key(path: Path) -> str:
@@ -64,6 +84,11 @@ class ThreadStore:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._db = await aiosqlite.connect(self._db_path)
         await self._db.executescript(_SCHEMA)
+        cur = await self._db.execute("PRAGMA table_info(threads)")
+        have = {row[1] for row in await cur.fetchall()}
+        for name, kind in _ADDED.items():
+            if name not in have:
+                await self._db.execute(f"ALTER TABLE threads ADD COLUMN {name} {kind}")
         await self._db.commit()
         return self
 
@@ -71,6 +96,17 @@ class ThreadStore:
         if self._db is not None:
             await self._db.close()
             self._db = None
+
+    async def set_control(self, thread_id: str, control: str | None) -> None:
+        assert self._db is not None
+        await self._db.execute("UPDATE threads SET control = ? WHERE thread_id = ?", (control, thread_id))
+        await self._db.commit()
+
+    async def set_limits(self, thread_id: str, limits: dict[str, Any]) -> None:
+        assert self._db is not None
+        await self._db.execute(
+            "UPDATE threads SET limits = ? WHERE thread_id = ?", (json.dumps(limits), thread_id))
+        await self._db.commit()
 
     async def register(
         self,
@@ -80,6 +116,10 @@ class ThreadStore:
         workspace: Path | None = None,
         parent: str | None = None,
         parent_checkpoint: str | None = None,
+        safety: str = "safe",
+        content_policy: str = "open",
+        task: str | None = None,
+        limits: dict[str, Any] | None = None,
     ) -> ThreadInfo:
         """Record a new thread. Binding a directory takes its exclusive lock."""
         assert self._db is not None
@@ -93,12 +133,16 @@ class ThreadStore:
             row = await cur.fetchone()
             if row:
                 raise WorkspaceLocked(workspace, row[0])
-        info = ThreadInfo(thread_id, user_id, workspace, parent, parent_checkpoint, time.time())
+        info = ThreadInfo(thread_id, user_id, workspace, parent, parent_checkpoint, time.time(),
+                          safety=safety, content_policy=content_policy, task=task, limits=limits)
         try:
             await self._db.execute(
-                "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO threads (thread_id, user_id, workspace, workspace_key, parent, "
+                "parent_checkpoint, created, safety, content_policy, task, limits) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (thread_id, user_id, str(workspace) if workspace else None, key, parent,
-                 parent_checkpoint, info.created),
+                 parent_checkpoint, info.created, safety, content_policy, task,
+                 json.dumps(limits) if limits else None),
             )
             await self._db.commit()
         except aiosqlite.IntegrityError as exc:
@@ -110,17 +154,13 @@ class ThreadStore:
 
     async def get(self, thread_id: str) -> ThreadInfo | None:
         assert self._db is not None
-        cur = await self._db.execute(
-            "SELECT thread_id, user_id, workspace, parent, parent_checkpoint, created "
-            "FROM threads WHERE thread_id = ?", (thread_id,))
+        cur = await self._db.execute(f"SELECT {_COLUMNS} FROM threads WHERE thread_id = ?", (thread_id,))
         row = await cur.fetchone()
         return _info(row) if row else None
 
     async def all(self, user_id: str | None = None) -> list[ThreadInfo]:
         assert self._db is not None
-        cur = await self._db.execute(
-            "SELECT thread_id, user_id, workspace, parent, parent_checkpoint, created "
-            "FROM threads ORDER BY created")
+        cur = await self._db.execute(f"SELECT {_COLUMNS} FROM threads ORDER BY created")
         return [i for i in map(_info, await cur.fetchall()) if user_id is None or i.user_id == user_id]
 
     async def spent(self, thread_id: str) -> dict[str, Any]:
@@ -130,8 +170,6 @@ class ThreadStore:
         discarded. A fork has its own events, so it counts from the fork.
         """
         assert self._db is not None
-        import json
-
         total = empty_cost()
         cur = await self._db.execute(
             "SELECT data FROM events WHERE thread_id = ? AND type = 'model_call'", (thread_id,))
@@ -145,4 +183,8 @@ class ThreadStore:
 
 
 def _info(row: Any) -> ThreadInfo:
-    return ThreadInfo(row[0], row[1], Path(row[2]) if row[2] else None, row[3], row[4], row[5])
+    return ThreadInfo(
+        row[0], row[1], Path(row[2]) if row[2] else None, row[3], row[4], row[5],
+        mode=row[6], safety=row[7], content_policy=row[8], task=row[9], control=row[10],
+        limits=json.loads(row[11]) if row[11] else None,
+    )

@@ -29,6 +29,10 @@ EventType = Literal[
     "rewind",
     "fork",
     "run_end",
+    "control",
+    # Transient (never persisted, id 0): live model output.
+    "model_start",
+    "model_delta",
 ]
 
 
@@ -65,6 +69,7 @@ class EventBus:
         self._db_path = db_path
         self._db: aiosqlite.Connection | None = None
         self._subscribers: list[Subscriber] = []
+        self._live: list[Subscriber] = []  # also receive transient events
         # Tools can run concurrently; IDs and delivery order must not interleave.
         self._lock = asyncio.Lock()
 
@@ -86,8 +91,22 @@ class EventBus:
     async def __aexit__(self, *exc: object) -> None:
         await self.close()
 
-    def subscribe(self, subscriber: Subscriber) -> None:
-        self._subscribers.append(subscriber)
+    def subscribe(self, subscriber: Subscriber, *, transient: bool = False) -> None:
+        """Receive persisted events; with `transient`, live deltas as well."""
+        (self._live if transient else self._subscribers).append(subscriber)
+
+    def unsubscribe(self, subscriber: Subscriber) -> None:
+        for group in (self._subscribers, self._live):
+            if subscriber in group:
+                group.remove(subscriber)
+
+    async def publish(self, thread_id: str, type: EventType, data: dict[str, Any]) -> None:
+        """Send a transient event to live subscribers. It is not stored."""
+        event = Event(thread_id=thread_id, id=0, type=type, data=data, ts=time.time())
+        for subscriber in list(self._live):
+            result = subscriber(event)
+            if result is not None:
+                await result
 
     async def emit(
         self,
@@ -128,7 +147,7 @@ class EventBus:
             (thread_id, event.id, event.ts, event.type, json.dumps(event.data), dedup_key),
         )
         await self._db.commit()
-        for subscriber in self._subscribers:
+        for subscriber in [*self._subscribers, *self._live]:
             result = subscriber(event)
             if result is not None:
                 await result
@@ -212,6 +231,8 @@ def format_event(event: Event) -> str:
             return f"[rewind] to checkpoint {d.get('checkpoint_id')} (files at {str(d.get('sha'))[:12]})"
         case "fork":
             return f"[fork] from thread {d.get('parent')} checkpoint {d.get('checkpoint_id')}"
+        case "control":
+            return f"[control] {d.get('action')}" + (f" {d.get('detail')}" if d.get("detail") else "")
         case "taint":
             return f"[taint] thread is now tainted by {d.get('kind')}: {d.get('ref')}"
         case "run_end":

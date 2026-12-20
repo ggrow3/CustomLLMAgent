@@ -2,67 +2,15 @@
 
 from __future__ import annotations
 
-import json
-import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 
 from app.main import run_cli
-from tests.conftest import Script, approve_all, call, harness, text
+from tests.conftest import FakeOpenAI, Script, approve_all, call, harness, text
 
 ENV_NAMES = ("BASE_URL", "API_KEY", "MODEL", "CONTEXT_WINDOW", "PRICE_IN", "PRICE_OUT",
              "MAX_STEPS", "MAX_TOOL_RETRIES", "MAX_COST_USD", "DATA_DIR")
-
-
-class FakeOpenAI(BaseHTTPRequestHandler):
-    """A minimal OpenAI-compatible chat-completions server."""
-
-    requests: list[dict] = []
-
-    def log_message(self, *args):  # keep test output quiet
-        pass
-
-    def do_POST(self):
-        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        type(self).requests.append({"path": self.path, "auth": self.headers.get("Authorization"), "body": body})
-        tools = [t["function"]["name"] for t in body.get("tools", [])]
-        has_result = any(m["role"] == "tool" for m in body["messages"])
-        if "write_file" not in tools:  # the planner answers in plain text
-            message = {"role": "assistant", "content": "1. write the greeting"}
-        elif not has_result:
-            message = _tool_call("write_file", {"path": "greeting.txt", "content": "hi from http\n"})
-        else:
-            message = {"role": "assistant", "content": "wrote greeting.txt"}
-        payload = {
-            "id": "chatcmpl-test", "object": "chat.completion", "created": 1, "model": body["model"],
-            "choices": [{"index": 0, "message": message,
-                         "finish_reason": "tool_calls" if "tool_calls" in message else "stop"}],
-            "usage": {"prompt_tokens": 40, "completion_tokens": 10, "total_tokens": 50},
-        }
-        data = json.dumps(payload).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
-
-
-def _tool_call(name: str, args: dict) -> dict:
-    return {"role": "assistant", "content": None, "tool_calls": [
-        {"id": f"call_{name}", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]}
-
-
-@pytest.fixture
-def fake_server():
-    FakeOpenAI.requests = []
-    server = ThreadingHTTPServer(("127.0.0.1", 0), FakeOpenAI)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    yield f"http://127.0.0.1:{server.server_address[1]}/v1"
-    server.shutdown()
-    server.server_close()
 
 
 async def test_p01_d10_env_file_pointing_at_an_openai_compatible_endpoint_runs_the_graph(

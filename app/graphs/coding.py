@@ -11,7 +11,7 @@ and Execute then runs the stored call before it makes any further model call.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -32,10 +32,10 @@ from pydantic_ai import (
 from pydantic_ai.models import Model
 
 from app.agents.coding import build_executor, build_planner, executor_prompt
-from app.config import Settings
+from app.config import Limits, Settings
 from app.costs import CostCapExceeded, CostUnknown
 from app.events import EventBus
-from app.llm_factory import Budget, ContextFull, GuardedModel
+from app.llm_factory import Budget, ContextFull, GuardedModel, stream_handler
 from app.safety import StepLimitExceeded, decide
 from app.sandbox import Sandbox
 from app.snapshots import snapshot
@@ -80,12 +80,36 @@ class Runtime:
     sandbox: Sandbox | None = None
     saver: Any = None  # the checkpointer
     threads: Any = None  # app.threads.ThreadStore
+    # Per-thread choices, loaded from the thread registry when a run starts.
+    thread_safety: dict[str, str] = field(default_factory=dict)
+    thread_policy: dict[str, str] = field(default_factory=dict)
+    limit_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
     # Threads bound to an existing directory with --workspace: id -> path.
     bindings: dict[str, Path] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.sandbox is None:
             self.sandbox = Sandbox(self.settings.sandbox_image, self.settings.shell_timeout)
+
+    def safety_for(self, thread_id: str) -> str:
+        return self.thread_safety.get(thread_id, self.settings.safety)
+
+    def policy_for(self, thread_id: str) -> str:
+        return self.thread_policy.get(thread_id, self.settings.content_policy)
+
+    def limits_for(self, thread_id: str) -> Limits:
+        """The process limits, with whatever was lowered for this thread."""
+        return replace(self.settings.limits, **self.limit_overrides.get(thread_id, {}))
+
+    def load_thread(self, info: Any) -> None:
+        """Take a thread's stored choices into memory (info: ThreadInfo or None)."""
+        if info is None:
+            return
+        self.thread_safety[info.thread_id] = info.safety
+        self.thread_policy[info.thread_id] = info.content_policy
+        self.limit_overrides[info.thread_id] = dict(info.limits or {})
+        if info.workspace is not None:
+            self.bindings[info.thread_id] = info.workspace
 
     def paths(self, thread_id: str) -> ThreadPaths:
         return ThreadPaths(
@@ -135,8 +159,6 @@ def validate_decisions(calls: list[dict[str, Any]], decisions: Any) -> dict[str,
 
 
 def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | None = None):
-    settings = runtime.settings
-    limits = settings.limits
     bus = runtime.bus
 
     async def budget_for(state: AgentState, thread_id: str, role: str) -> Budget:
@@ -149,9 +171,13 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
         if runtime.threads is not None:
             spent = max(spent, (await runtime.threads.spent(thread_id))["usd"])
 
+        async def emit_live(type_: str, data: dict[str, Any]) -> None:
+            await bus.publish(thread_id, type_, data)  # type: ignore[arg-type]
+
         return Budget(
-            endpoint=settings.endpoint,
-            limits=limits,
+            endpoint=runtime.settings.endpoint,
+            limits_fn=lambda: runtime.limits_for(thread_id),
+            emit_live=emit_live,
             role=role,
             steps_before=state.get("step_count", 0),
             spent_before=spent,
@@ -174,12 +200,13 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
         thread_id = _thread_id(config)
         await bus.emit(thread_id, "node", {"name": "Plan"})
         budget = await budget_for(state, thread_id, "planner")
+        limits = runtime.limits_for(thread_id)
         planner = build_planner(
-            GuardedModel(runtime.model, budget), settings.content_policy, limits.max_tool_retries
+            GuardedModel(runtime.model, budget), runtime.policy_for(thread_id), limits.max_tool_retries
         )
         update: dict[str, Any] = {}
         try:
-            result = await planner.run(state["task"])
+            result = await planner.run(state["task"], event_stream_handler=stream_handler(budget))
             update["plan"] = list(result.output.steps)
             update["histories"] = next_history(state, "planner", result.all_messages())
         except Exception as exc:  # noqa: BLE001 - mapped to a status or re-raised
@@ -194,6 +221,9 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
         await bus.emit(thread_id, "node", {"name": "Execute"})
         check_history_schema(state.get("history_schema"))
         paths = runtime.paths(thread_id)
+        settings = runtime.settings
+        limits = runtime.limits_for(thread_id)
+        safety = runtime.safety_for(thread_id)
 
         async def emit(type_: str, data: dict[str, Any]) -> None:
             await bus.emit(thread_id, type_, data)  # type: ignore[arg-type]
@@ -204,7 +234,7 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
         budget = await budget_for(state, thread_id, "executor")
         executor = build_executor(
             GuardedModel(runtime.model, budget),
-            settings.content_policy,
+            runtime.policy_for(thread_id),
             limits.max_tool_retries,
             [*shell_tools(), *runtime.extra_tools],
         )
@@ -236,13 +266,14 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
                             message_history=messages or None,
                             deferred_tool_results=results,
                             deps=deps,
+                            event_stream_handler=stream_handler(budget),
                         )
                         messages = result.all_messages()
                         if not isinstance(result.output, DeferredToolRequests):
                             update["result"] = result.output
                             break
                         tainted = bool(state.get("tainted_by_untrusted")) or bool(deps.taint_sources)
-                        calls = _pending_calls(result.output, tainted)
+                        calls = _pending_calls(result.output, tainted, safety)
                         if any(call["needs_approval"] for call in calls):
                             update["pending_call"] = {"calls": calls}
                             update["status"] = AWAITING_APPROVAL
@@ -276,18 +307,18 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
     async def take_snapshot(thread_id: str, workspace: Path, node: str) -> str:
         """Snapshot the workspace after a node that wrote files or ran a command."""
         sha = await asyncio.to_thread(
-            snapshot, settings.data_dir, thread_id, workspace, message=f"after {node}"
+            snapshot, runtime.settings.data_dir, thread_id, workspace, message=f"after {node}"
         )
         await bus.emit(thread_id, "snapshot", {"sha": sha, "node": node})
         return sha
 
-    def _pending_calls(requests: DeferredToolRequests, tainted: bool) -> list[dict[str, Any]]:
+    def _pending_calls(requests: DeferredToolRequests, tainted: bool, safety: str) -> list[dict[str, Any]]:
         calls = []
         for part in requests.approvals:
             kind = runtime.extra_tool_kinds.get(part.tool_name) or tool_kind(part.tool_name)
             args = part.args_as_dict()
             network = kind == "shell" and bool(args.get("network"))
-            decision = decide(settings.safety, kind, tainted=tainted, network=network)  # type: ignore[arg-type]
+            decision = decide(safety, kind, tainted=tainted, network=network)  # type: ignore[arg-type]
             calls.append(
                 {
                     "tool_call_id": part.tool_call_id,
@@ -363,11 +394,13 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
         tag = f"{epoch}:verify:{failures}"
         await bus.emit(thread_id, "node", {"name": "TestAndVerify"}, dedup_key=f"{tag}:node")
         paths = runtime.paths(thread_id)
+        settings = runtime.settings
+        limits = runtime.limits_for(thread_id)
         command = settings.test_command or detect_test_command(paths.workspace)
         if not command:
             return {}
 
-        decision = decide(settings.safety, "shell", tainted=bool(state.get("tainted_by_untrusted")))
+        decision = decide(runtime.safety_for(thread_id), "shell", tainted=bool(state.get("tainted_by_untrusted")))
         if decision.needs_approval:
             call = {
                 "tool_call_id": f"verify-{epoch}-{failures}",
