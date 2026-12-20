@@ -214,13 +214,13 @@ async def test_p02_d07_test_and_verify_feeds_failures_back_and_stops_at_the_retr
         assert values["status"] == "done" and values["verify_failures"] == 1
         events = await h.events()
         runs = [e.data for e in events if e.type == "tool_call" and e.data["tool"] == "run_tests"]
-        assert runs == [{"tool": "run_tests", "args": {"command": "python -m pytest -q"}}] * 2
+        assert runs == [{"tool": "run_tests", "args": {"command": "python -m pytest -q -p no:cacheprovider"}}] * 2
         assert [e.data["exit_code"] for e in events if e.type == "tool_result" and e.data["tool"] == "run_tests"] == [1, 0]
         nodes = [e.data["name"] for e in events if e.type == "node"]
         assert nodes == ["RecallMemory", "Plan", "Execute", "TestAndVerify", "Execute", "TestAndVerify", "Reflect"]
     # Execute was given the real failure from the container.
     assert len(feedback) == 1
-    assert "python -m pytest -q` failed" in feedback[0] and "exit code: 1" in feedback[0]
+    assert "python -m pytest -q -p no:cacheprovider` failed" in feedback[0] and "exit code: 1" in feedback[0]
     assert "assert add(1, 2) == 3" in feedback[0] or "assert -1 == 3" in feedback[0]
 
     # A model that never fixes it: the loop ends at the retry limit.

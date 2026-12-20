@@ -471,7 +471,7 @@ def detect_test_command(workspace: Path) -> str | None:
         if skip.isdisjoint(path.relative_to(workspace).parts) and (
             path.name.startswith("test_") or path.name.endswith("_test.py")
         ):
-            return "python -m pytest -q"
+            return "python -m pytest -q -p no:cacheprovider"
     return None
 
 

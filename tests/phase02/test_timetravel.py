@@ -334,3 +334,27 @@ def test_p02_d15_check_fails_clearly_when_docker_is_not_running_and_no_docker_te
     conftest = (root / "tests" / "conftest.py").read_text(encoding="utf-8")
     fixture = conftest[conftest.index("def docker():"):]
     assert "pytest.fail(" in fixture and "skip" not in fixture.replace("never skipped", "")
+
+
+async def test_tool_calls_written_as_text_are_not_accepted_as_a_result(tmp_path):
+    typed = text('Here is the call:\n{"name": "write_file", "parameters": {"path": "a.txt", "content": "x"}}')
+
+    # The model is told, and can then make the call properly.
+    script = Script(typed, call("write_file", path="a.txt", content="x"), text("wrote a.txt"))
+    async with harness(make_settings(tmp_path / "a"), script) as h:
+        values = await h.run(approver=approve_all([]))
+        assert values["status"] == "done" and values["result"] == "wrote a.txt"
+        assert (h.workspace() / "a.txt").is_file()
+        assert "wrote tool calls as text" in str(script.requests[2][1][-1].parts)
+
+    # A model that keeps doing it does not end the run as "done".
+    script = Script(typed, repeat_last=True)
+    async with harness(make_settings(tmp_path / "b", max_tool_retries=2), script) as h:
+        values = await h.run(approver=approve_all([]))
+        assert values["status"] == "max_tool_retries"
+        assert list(h.workspace().iterdir()) == []
+
+    # Ordinary prose that mentions a tool is still a normal answer.
+    script = Script(text("I used write_file to create a.txt."))
+    async with harness(make_settings(tmp_path / "c"), script) as h:
+        assert (await h.run())["status"] == "done"

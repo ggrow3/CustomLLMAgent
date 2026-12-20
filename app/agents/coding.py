@@ -53,14 +53,30 @@ def build_executor(
     retries: int,
     extra_tools: Sequence[Tool[ToolDeps]] = (),
 ) -> Agent[ToolDeps, str | DeferredToolRequests]:
-    return Agent(
+    tools = [*file_tools(), *extra_tools]
+    agent: Agent[ToolDeps, str | DeferredToolRequests] = Agent(
         model,
         deps_type=ToolDeps,
         output_type=[str, DeferredToolRequests],
         system_prompt=system_prompt("executor", policy),
-        tools=[*file_tools(), *extra_tools],
+        tools=tools,
         retries=retries,
     )
+    names = "|".join(re.escape(tool.name) for tool in tools)
+    written_call = re.compile(rf'"name"\s*:\s*"(?:{names})"')
+
+    @agent.output_validator
+    def calls_must_be_made_not_written(output: str | DeferredToolRequests) -> str | DeferredToolRequests:
+        # Small models sometimes type a tool call out as JSON text instead of
+        # making it. Nothing ran, so that reply is not a result.
+        if isinstance(output, str) and written_call.search(output):
+            raise ModelRetry(
+                "You wrote tool calls as text, so nothing was run. Make the tool calls "
+                "themselves, one at a time, instead of describing them."
+            )
+        return output
+
+    return agent
 
 
 def executor_prompt(task: str, plan: list[str]) -> str:
