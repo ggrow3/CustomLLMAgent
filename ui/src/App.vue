@@ -46,9 +46,9 @@ function toggleTheme(): void {
         @click="toggleTheme"
       />
     </header>
-    <div v-if="disconnected" class="banner" role="status" data-testid="connection-banner">
+    <q-banner v-if="disconnected" dense class="banner" role="status" data-testid="connection-banner">
       Connection to the server lost. Reconnecting…
-    </div>
+    </q-banner>
     <div v-else style="grid-column: 1 / -1" />
     <nav class="threadlist" data-testid="thread-list" aria-label="Threads"><ThreadList /></nav>
     <main class="main" data-testid="run-view"><RouterView :key="$route.path" /></main>

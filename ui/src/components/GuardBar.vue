@@ -18,13 +18,13 @@ const tokens = computed(() => `${props.view.cost.tokens_in} in / ${props.view.co
 
 <template>
   <div v-if="detail" class="guard" data-testid="guard-bar">
-    <span class="chip" data-testid="guard-status"><span class="k">status</span><b>{{ statusLabel(detail.status) }}</b></span>
-    <span class="chip" data-testid="guard-tier"><span class="k">safety</span><b>{{ detail.safety }}</b></span>
-    <span class="chip" :class="{ tainted }" :title="taintTitle" data-testid="guard-taint">
+    <q-chip dense outline class="chip" data-testid="guard-status"><span class="k">status</span><b>{{ statusLabel(detail.status) }}</b></q-chip>
+    <q-chip dense outline class="chip" data-testid="guard-tier"><span class="k">safety</span><b>{{ detail.safety }}</b></q-chip>
+    <q-chip dense outline class="chip" :class="{ tainted }" :title="taintTitle" data-testid="guard-taint">
       <span class="k">content</span><b>{{ tainted ? 'tainted' : 'clean' }}</b>
-    </span>
-    <span class="chip" data-testid="guard-policy"><span class="k">policy</span><b>{{ detail.content_policy }}</b></span>
-    <span class="chip" data-testid="guard-model"><span class="k">model</span><b>{{ detail.model }}</b></span>
+    </q-chip>
+    <q-chip dense outline class="chip" data-testid="guard-policy"><span class="k">policy</span><b>{{ detail.content_policy }}</b></q-chip>
+    <q-chip dense outline class="chip" data-testid="guard-model"><span class="k">model</span><b>{{ detail.model }}</b></q-chip>
     <span class="cost" data-testid="cost-header">
       <b data-testid="cost-total">{{ formatCost(view.cost) }}</b><br />
       <span class="muted" data-testid="cost-tokens">{{ tokens }} tokens</span>

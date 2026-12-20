@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { RouterLink, useRouter } from 'vue-router'
+import { useRouter } from 'vue-router'
 import { formatCost, statusLabel } from '../api'
 import { refreshThreads, store } from '../store'
 
@@ -19,23 +19,27 @@ const router = useRouter()
   <div v-else-if="!store.threads.length" class="state" data-testid="threads-empty">
     No runs yet. Start one with “New run”.
   </div>
-  <template v-else>
-    <RouterLink
+  <q-list v-else separator>
+    <q-item
       v-for="thread in store.threads"
       :key="thread.thread_id"
       :to="`/threads/${thread.thread_id}`"
+      clickable
       class="thread-item"
+      active-class="thread-open"
       data-testid="thread-item"
     >
-      <div class="task">{{ thread.task || thread.thread_id }}</div>
-      <div class="meta">
-        <span data-testid="thread-mode">{{ thread.mode }}</span>
-        <span>·</span>
-        <span data-testid="thread-status">{{ statusLabel(thread.status) }}</span>
-        <span>·</span>
-        <span data-testid="thread-cost">{{ formatCost(thread.cost) }}</span>
-        <span v-if="thread.needs_you" class="needs-you" data-testid="needs-you">needs you</span>
-      </div>
-    </RouterLink>
-  </template>
+      <q-item-section>
+        <q-item-label class="task" lines="2">{{ thread.task || thread.thread_id }}</q-item-label>
+        <q-item-label caption class="meta">
+          <span data-testid="thread-mode">{{ thread.mode }}</span>
+          <span>·</span>
+          <span data-testid="thread-status">{{ statusLabel(thread.status) }}</span>
+          <span>·</span>
+          <span data-testid="thread-cost">{{ formatCost(thread.cost) }}</span>
+          <q-badge v-if="thread.needs_you" class="needs-you" data-testid="needs-you">needs you</q-badge>
+        </q-item-label>
+      </q-item-section>
+    </q-item>
+  </q-list>
 </template>

@@ -82,11 +82,11 @@ onMounted(load)
         <div class="field">
           <span id="mode-label" class="label">Mode</span>
           <div class="choices" role="radiogroup" aria-labelledby="mode-label">
-            <label v-for="mode in options.modes" :key="mode.value" class="choice" :class="{ off: mode.phase }"
+            <div v-for="mode in options.modes" :key="mode.value" class="choice" :class="{ off: mode.phase }"
               data-testid="mode-option" :data-value="mode.value">
-              <input v-model="form.mode" type="radio" name="mode" :value="mode.value" :disabled="!!mode.phase" />
-              {{ mode.label }} <small v-if="mode.phase">arrives in Phase {{ mode.phase }}</small>
-            </label>
+              <q-radio v-model="form.mode" :val="mode.value" :label="mode.label" :disable="!!mode.phase" dense />
+              <small v-if="mode.phase">arrives in Phase {{ mode.phase }}</small>
+            </div>
           </div>
         </div>
         <div class="field">
@@ -97,11 +97,11 @@ onMounted(load)
         <div class="field">
           <span id="safety-label" class="label">Safety tier</span>
           <div class="choices" role="radiogroup" aria-labelledby="safety-label">
-            <label v-for="tier in options.safety" :key="tier.value" class="choice" :class="{ off: !tier.allowed }"
+            <div v-for="tier in options.safety" :key="tier.value" class="choice" :class="{ off: !tier.allowed }"
               data-testid="safety-option" :data-value="tier.value">
-              <input v-model="form.safety" type="radio" name="safety" :value="tier.value" :disabled="!tier.allowed" />
-              {{ tier.label }} <small>{{ TIER_HELP[tier.value] }}</small>
-            </label>
+              <q-radio v-model="form.safety" :val="tier.value" :label="tier.label" :disable="!tier.allowed" dense />
+              <small>{{ TIER_HELP[tier.value] }}</small>
+            </div>
           </div>
           <span class="hint">
             The server was started with <span class="mono">--safety {{ options.ceiling }}</span>. A looser tier
@@ -113,21 +113,21 @@ onMounted(load)
         <div class="field">
           <span id="policy-label" class="label">Content policy</span>
           <div class="choices" role="radiogroup" aria-labelledby="policy-label">
-            <label v-for="policy in options.content_policies" :key="policy.value" class="choice"
+            <div v-for="policy in options.content_policies" :key="policy.value" class="choice"
               :class="{ off: policy.phase }" data-testid="policy-option" :data-value="policy.value">
-              <input v-model="form.content_policy" type="radio" name="policy" :value="policy.value"
-                :disabled="!!policy.phase" />
-              {{ policy.label }} <small v-if="policy.phase">arrives in Phase {{ policy.phase }}</small>
-            </label>
+              <q-radio v-model="form.content_policy" :val="policy.value" :label="policy.label"
+                :disable="!!policy.phase" dense />
+              <small v-if="policy.phase">arrives in Phase {{ policy.phase }}</small>
+            </div>
           </div>
         </div>
         <div class="field">
           <span class="label">Later options</span>
           <div class="choices">
-            <span v-for="item in options.later" :key="item.name" class="choice off" aria-disabled="true"
+            <q-chip v-for="item in options.later" :key="item.name" outline square disable
               data-testid="later-option">
-              {{ item.name }} <small>arrives in Phase {{ item.phase }}</small>
-            </span>
+              {{ item.name }}&nbsp;<small>arrives in Phase {{ item.phase }}</small>
+            </q-chip>
           </div>
         </div>
         <div v-if="blocked" class="approval" style="margin: 0" role="alert" data-testid="start-blocked">

@@ -77,22 +77,27 @@ async def test_p03_d03_new_run_form_starts_a_coding_run_and_labels_later_options
         for value, phase in (("research", 7), ("writing", 8)):
             option = page.locator(f'[data-testid="mode-option"][data-value="{value}"]')
             await expect(option).to_contain_text(f"arrives in Phase {phase}")
-            await expect(option.locator("input")).to_be_disabled()
+            await expect(option.get_by_role("radio")).to_have_attribute("aria-disabled", "true")
         custom = page.locator('[data-testid="policy-option"][data-value="custom"]')
         await expect(custom).to_contain_text("arrives in Phase 6")
-        await expect(custom.locator("input")).to_be_disabled()
+        await expect(custom.get_by_role("radio")).to_have_attribute("aria-disabled", "true")
         later = await page.get_by_test_id("later-option").all_inner_texts()
         assert [" ".join(t.split()) for t in later] == [
             "Metacognition arrives in Phase 5", "Style arrives in Phase 8",
             "Source thread arrives in Phase 8", "Mix arrives in Phase 9",
         ]
         # The server was started with `sandboxed`: the looser tier cannot be picked.
-        await expect(page.locator('[data-testid="safety-option"][data-value="autonomous"] input')).to_be_disabled()
+        autonomous = page.locator('[data-testid="safety-option"][data-value="autonomous"]').get_by_role("radio")
+        await expect(autonomous).to_have_attribute("aria-disabled", "true")
+        await expect(page.locator('[data-testid="mode-option"][data-value="coding"]').get_by_role("radio")
+                     ).to_have_attribute("aria-checked", "true")
 
         start = page.get_by_test_id("start-run")
         await expect(start).to_be_disabled()  # no prompt yet
         await page.get_by_test_id("task-input").fill("make the file")
-        await page.locator('[data-testid="safety-option"][data-value="sandboxed"] input').check()
+        sandboxed = page.locator('[data-testid="safety-option"][data-value="sandboxed"]').get_by_role("radio")
+        await sandboxed.click()
+        await expect(sandboxed).to_have_attribute("aria-checked", "true")
         await start.click()
 
         await expect(page).to_have_url(__import__("re").compile(r"/threads/[0-9a-f]{12}$"))
@@ -179,7 +184,7 @@ async def test_p03_d14_settings_change_the_model_for_new_runs_and_the_test_butto
             FakeOpenAI.requests.clear()
             await page.goto(f"http://127.0.0.1:{port}/new")
             await page.get_by_test_id("task-input").fill("write the greeting")
-            await page.locator('[data-testid="safety-option"][data-value="sandboxed"] input').check()
+            await page.locator('[data-testid="safety-option"][data-value="sandboxed"]').get_by_role("radio").click()
             await page.get_by_test_id("start-run").click()
             await expect(page.get_by_test_id("run-status")).to_have_text("finished")
             assert FakeOpenAI.requests and {r["body"]["model"] for r in FakeOpenAI.requests} == {"second-model"}
@@ -235,7 +240,7 @@ async def test_p03_d22_model_endpoint_down_shows_an_error_with_retry_not_a_blank
             # A run against the dead endpoint ends as a visible failure, not a blank page.
             await page.goto(f"http://127.0.0.1:{port}/new")
             await page.get_by_test_id("task-input").fill("try it")
-            await page.locator('[data-testid="safety-option"][data-value="sandboxed"] input').check()
+            await page.locator('[data-testid="safety-option"][data-value="sandboxed"]').get_by_role("radio").click()
             await page.get_by_test_id("start-run").click()
             await expect(page.get_by_test_id("run-status")).to_have_text("failed", timeout=30_000)
             await expect(page.get_by_test_id("run-error")).to_contain_text("Error")

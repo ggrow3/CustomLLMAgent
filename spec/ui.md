@@ -7,6 +7,8 @@
 - One Vue 3 component library, chosen in Phase 3 after checking current docs,
   pinned, and used for every button, table, form, dialog and toast. No
   hand-rolled equivalents of components the library provides.
+  **Chosen: Quasar 2 (MIT).** The library must be fully open source: PrimeVue
+  5 was ruled out because it needs a licence key.
 - Versions pinned in `ui/package.json`; Node version pinned in `ui/.nvmrc`
   and `engines`.
 - The check command builds the frontend before running tests (`core.md` C7),

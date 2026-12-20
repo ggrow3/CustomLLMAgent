@@ -45,18 +45,16 @@ const visited = computed(() => view.events.filter((e) => e.type === 'node').map(
           <span v-if="view.detail.error" data-testid="run-error"> · {{ view.detail.error }}</span>
         </div>
       </div>
-      <div class="tabbar" role="tablist">
-        <button role="tab" :aria-selected="tab === 'timeline'" data-testid="tab-timeline" @click="show('timeline')">
-          Timeline
-        </button>
-        <button role="tab" :aria-selected="tab === 'graph'" data-testid="tab-graph" @click="show('graph')">
-          Graph
-        </button>
-        <span style="flex: 1" />
-        <button :aria-expanded="store.inspectorOpen" data-testid="inspector-toggle"
-          @click="store.inspectorOpen = !store.inspectorOpen">
-          {{ store.inspectorOpen ? 'Hide inspector' : 'Show inspector' }}
-        </button>
+      <div class="tabbar">
+        <q-tabs :model-value="tab" dense no-caps align="left" active-color="primary" indicator-color="primary"
+          @update:model-value="show">
+          <q-tab name="timeline" label="Timeline" data-testid="tab-timeline" />
+          <q-tab name="graph" label="Graph" data-testid="tab-graph" />
+        </q-tabs>
+        <q-space />
+        <q-btn flat no-caps dense padding="xs sm" :aria-expanded="store.inspectorOpen"
+          :label="store.inspectorOpen ? 'Hide inspector' : 'Show inspector'" data-testid="inspector-toggle"
+          @click="store.inspectorOpen = !store.inspectorOpen" />
       </div>
       <ApprovalPanel v-if="view.detail.pending.length" :handle="handle" />
       <div class="tabbody">
