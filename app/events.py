@@ -1,0 +1,207 @@
+"""The event stream (`architecture.md` A4).
+
+Every node transition, tool call, approval request and model call is emitted
+as a typed event with an ID that increases per thread. Events are persisted,
+and every consumer (CLI now, UI and API later) reads this one stream.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Literal
+
+import aiosqlite
+
+EventType = Literal[
+    "run_start",
+    "node",
+    "model_call",
+    "tool_call",
+    "tool_result",
+    "approval_request",
+    "approval_decision",
+    "taint",
+    "run_end",
+]
+
+
+@dataclass(frozen=True)
+class Event:
+    thread_id: str
+    id: int
+    type: EventType
+    data: dict[str, Any] = field(default_factory=dict)
+    ts: float = 0.0
+
+
+Subscriber = Callable[[Event], Awaitable[None] | None]
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS events (
+    thread_id TEXT NOT NULL,
+    id        INTEGER NOT NULL,
+    ts        REAL NOT NULL,
+    type      TEXT NOT NULL,
+    data      TEXT NOT NULL,
+    dedup_key TEXT,
+    PRIMARY KEY (thread_id, id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS events_dedup
+    ON events (thread_id, dedup_key) WHERE dedup_key IS NOT NULL;
+"""
+
+
+class EventBus:
+    """Persists events to SQLite and fans them out to subscribers."""
+
+    def __init__(self, db_path: Path) -> None:
+        self._db_path = db_path
+        self._db: aiosqlite.Connection | None = None
+        self._subscribers: list[Subscriber] = []
+
+    async def open(self) -> "EventBus":
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._db = await aiosqlite.connect(self._db_path)
+        await self._db.executescript(_SCHEMA)
+        await self._db.commit()
+        return self
+
+    async def close(self) -> None:
+        if self._db is not None:
+            await self._db.close()
+            self._db = None
+
+    async def __aenter__(self) -> "EventBus":
+        return await self.open()
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.close()
+
+    def subscribe(self, subscriber: Subscriber) -> None:
+        self._subscribers.append(subscriber)
+
+    async def emit(
+        self,
+        thread_id: str,
+        type: EventType,
+        data: dict[str, Any] | None = None,
+        *,
+        dedup_key: str | None = None,
+    ) -> Event | None:
+        """Persist and publish one event.
+
+        With `dedup_key`, an event that was already emitted for this thread
+        under the same key is skipped and `None` is returned. A node that
+        LangGraph re-executes after an interrupt uses this so it does not
+        report the same thing twice.
+        """
+        assert self._db is not None, "EventBus is not open"
+        if dedup_key is not None:
+            cur = await self._db.execute(
+                "SELECT 1 FROM events WHERE thread_id = ? AND dedup_key = ?",
+                (thread_id, dedup_key),
+            )
+            if await cur.fetchone():
+                return None
+        cur = await self._db.execute(
+            "SELECT COALESCE(MAX(id), 0) + 1 FROM events WHERE thread_id = ?", (thread_id,)
+        )
+        (next_id,) = await cur.fetchone()
+        event = Event(thread_id=thread_id, id=next_id, type=type, data=data or {}, ts=time.time())
+        await self._db.execute(
+            "INSERT INTO events (thread_id, id, ts, type, data, dedup_key) VALUES (?, ?, ?, ?, ?, ?)",
+            (thread_id, event.id, event.ts, event.type, json.dumps(event.data), dedup_key),
+        )
+        await self._db.commit()
+        for subscriber in self._subscribers:
+            result = subscriber(event)
+            if result is not None:
+                await result
+        return event
+
+    async def history(self, thread_id: str, after_id: int = 0) -> list[Event]:
+        assert self._db is not None, "EventBus is not open"
+        cur = await self._db.execute(
+            "SELECT id, ts, type, data FROM events WHERE thread_id = ? AND id > ? ORDER BY id",
+            (thread_id, after_id),
+        )
+        return [
+            Event(thread_id=thread_id, id=row[0], ts=row[1], type=row[2], data=json.loads(row[3]))
+            for row in await cur.fetchall()
+        ]
+
+
+# --- CLI rendering ---------------------------------------------------------
+
+
+def format_cost(cost: dict[str, Any]) -> str:
+    """Render a cost summary without ever showing an unknown cost as $0."""
+    unknown = cost.get("unknown_calls", 0)
+    priced = cost.get("priced_calls", 0)
+    local = cost.get("local_calls", 0)
+    usd = cost.get("usd", 0.0)
+    if unknown:
+        note = f"{unknown} call(s) with price not set"
+        if not priced:
+            return f"unknown ({note})"
+        return f"at least ${usd:.4f} ({note})"
+    if priced:
+        return f"${usd:.4f}"
+    if local:
+        return "local, no charge"
+    return "no charge"
+
+
+def format_call_cost(data: dict[str, Any]) -> str:
+    state = data.get("cost_state")
+    if state == "priced":
+        return f"${data.get('cost_usd', 0.0):.4f}"
+    if state == "local":
+        return "local, no charge"
+    return "price not set"
+
+
+def format_event(event: Event) -> str:
+    d = event.data
+    match event.type:
+        case "run_start":
+            return f"[run] start thread={event.thread_id} mode={d.get('mode')} safety={d.get('safety')}"
+        case "node":
+            return f"[node] {d.get('name')}"
+        case "model_call":
+            return (
+                f"[model] {d.get('role')} model={d.get('model')} host={d.get('host')} "
+                f"tokens in={d.get('tokens_in')} out={d.get('tokens_out')} cost={format_call_cost(d)}"
+            )
+        case "tool_call":
+            return f"[tool] {d.get('tool')} {json.dumps(d.get('args'), ensure_ascii=False)}"
+        case "tool_result":
+            extra = " (truncated; full output in " + d["log"] + ")" if d.get("log") else ""
+            return f"[tool] {d.get('tool')} -> {d.get('chars')} chars{extra}"
+        case "approval_request":
+            return (
+                f"[approval] {d.get('tool')} needs approval "
+                f"(reason: {d.get('reason')}) {json.dumps(d.get('args'), ensure_ascii=False)}"
+            )
+        case "approval_decision":
+            return f"[approval] {d.get('tool')} {d.get('decision')}"
+        case "taint":
+            return f"[taint] thread is now tainted by {d.get('kind')}: {d.get('ref')}"
+        case "run_end":
+            cost = d.get("cost", {})
+            return (
+                f"[total] status={d.get('status')} steps={d.get('steps')} "
+                f"tokens in={cost.get('tokens_in', 0)} out={cost.get('tokens_out', 0)} "
+                f"cost={format_cost(cost)}"
+            )
+    return f"[{event.type}] {json.dumps(d, ensure_ascii=False)}"
+
+
+def cli_printer(write: Callable[[str], None] = print) -> Subscriber:
+    def _print(event: Event) -> None:
+        write(format_event(event))
+
+    return _print

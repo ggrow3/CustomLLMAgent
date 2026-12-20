@@ -1,0 +1,156 @@
+"""Graph state and its reducers (`architecture.md` A2).
+
+State is plain, serialisable data. Every field that parallel branches can
+write has an explicit reducer.
+"""
+
+from __future__ import annotations
+
+import operator
+from typing import Annotated, Any, TypedDict
+
+import pydantic_ai
+from pydantic_ai import ModelMessage, ModelMessagesTypeAdapter
+
+HISTORY_SCHEMA = pydantic_ai.__version__
+
+
+class HistoryConflict(Exception):
+    """Two writers updated the same history key from the same base."""
+
+
+class HistorySchemaMismatch(Exception):
+    """Stored message history was written by a different pydantic-ai version."""
+
+    def __init__(self, stored: str, installed: str) -> None:
+        super().__init__(
+            f"message history was stored with pydantic-ai {stored}, "
+            f"but pydantic-ai {installed} is installed"
+        )
+        self.stored = stored
+        self.installed = installed
+
+
+# --- message history -------------------------------------------------------
+#
+# A history value is a string: a revision number, a newline, then the JSON
+# produced by ModelMessagesTypeAdapter.dump_json(). The revision lets the
+# reducer tell a normal sequential update (revision + 1) from two parallel
+# writers that both started from the same revision.
+
+
+def pack_history(messages: list[ModelMessage], revision: int) -> str:
+    body = ModelMessagesTypeAdapter.dump_json(messages).decode("utf-8")
+    return f"{revision}\n{body}"
+
+
+def history_revision(packed: str | None) -> int:
+    if not packed:
+        return 0
+    return int(packed.split("\n", 1)[0])
+
+
+def unpack_history(packed: str | None) -> list[ModelMessage]:
+    if not packed:
+        return []
+    _, body = packed.split("\n", 1)
+    return list(ModelMessagesTypeAdapter.validate_json(body))
+
+
+def check_history_schema(stored: str | None) -> None:
+    if stored and stored != HISTORY_SCHEMA:
+        raise HistorySchemaMismatch(stored, HISTORY_SCHEMA)
+
+
+# --- reducers --------------------------------------------------------------
+
+
+def merge_histories(left: dict[str, str] | None, right: dict[str, str] | None) -> dict[str, str]:
+    merged = dict(left or {})
+    for key, value in (right or {}).items():
+        current = merged.get(key)
+        if history_revision(value) != history_revision(current) + 1:
+            raise HistoryConflict(
+                f"history key {key!r}: expected revision "
+                f"{history_revision(current) + 1}, got {history_revision(value)} "
+                "(two writers to one key)"
+            )
+        merged[key] = value
+    return merged
+
+
+def logical_or(left: bool | None, right: bool | None) -> bool:
+    return bool(left) or bool(right)
+
+
+def empty_cost() -> dict[str, Any]:
+    return {
+        "usd": 0.0,
+        "priced_calls": 0,
+        "local_calls": 0,
+        "unknown_calls": 0,
+        "tokens_in": 0,
+        "tokens_out": 0,
+    }
+
+
+def sum_cost(left: dict[str, Any] | None, right: dict[str, Any] | None) -> dict[str, Any]:
+    total = empty_cost()
+    for part in (left, right):
+        for key, value in (part or {}).items():
+            total[key] = total.get(key, 0) + value
+    return total
+
+
+class AgentState(TypedDict, total=False):
+    # Run identity and inputs.
+    task: str
+    mode: str
+    history_schema: str
+    status: str
+    plan: list[str]
+    result: str
+
+    # Message histories, one key per agent.
+    histories: Annotated[dict[str, str], merge_histories]
+
+    # Taint (A9). The flag can never return to false.
+    tainted_by_untrusted: Annotated[bool, logical_or]
+    taint_sources: Annotated[list[dict[str, Any]], operator.add]
+
+    # Counters and cost: nodes return deltas, reducers sum them.
+    step_count: Annotated[int, operator.add]
+    tool_retries: Annotated[int, operator.add]
+    replans: Annotated[int, operator.add]
+    reroutes: Annotated[int, operator.add]
+    escalations: Annotated[int, operator.add]
+    cost: Annotated[dict[str, Any], sum_cost]
+
+    # Approval hand-off (A3). Only the Execute node writes pending_call;
+    # only the ApprovalGate node writes approval_results.
+    pending_call: dict[str, Any] | None
+    approval_results: dict[str, Any] | None
+
+    # Workspace snapshot (written from Phase 2).
+    snapshot_sha: str
+
+
+def initial_state(task: str, mode: str = "coding") -> AgentState:
+    return AgentState(
+        task=task,
+        mode=mode,
+        history_schema=HISTORY_SCHEMA,
+        status="running",
+        plan=[],
+        histories={},
+        tainted_by_untrusted=False,
+        taint_sources=[],
+        step_count=0,
+        tool_retries=0,
+        replans=0,
+        reroutes=0,
+        escalations=0,
+        cost=empty_cost(),
+        pending_call=None,
+        approval_results=None,
+    )

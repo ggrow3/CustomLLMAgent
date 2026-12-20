@@ -1,0 +1,9 @@
+data/
+.venv/
+__pycache__/
+*.pyc
+.env
+.pytest_cache/
+config/mixes.local.yaml
+ui/node_modules/
+ui/dist/
