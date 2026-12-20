@@ -73,7 +73,9 @@ def _rel(deps: ToolDeps, path: Path) -> str:
     return path.relative_to(deps.workspace.resolve()).as_posix()
 
 
-async def _finish(deps: ToolDeps, tool: str, output: str, *, truncate: bool = True) -> str:
+async def _finish(
+    deps: ToolDeps, tool: str, output: str, *, truncate: bool = True, summary: bool = False
+) -> str:
     """Emit the result event and truncate an oversized output (A11)."""
     limit = deps.limits.tool_output_limit
     log_name: str | None = None
@@ -86,7 +88,11 @@ async def _finish(deps: ToolDeps, tool: str, output: str, *, truncate: bool = Tr
             + f"\n[output truncated: showing {limit} of {len(output)} characters. "
             + f'Full output saved as "{log_name}"; read it with read_log.]'
         )
-    await deps.emit("tool_result", {"tool": tool, "chars": len(output), "log": log_name})
+    data: dict[str, Any] = {"tool": tool, "chars": len(output), "log": log_name}
+    if summary:
+        # Write tools return a one-line outcome; show it rather than its length.
+        data["summary"] = output
+    await deps.emit("tool_result", data)
     return shown
 
 
@@ -262,7 +268,7 @@ async def write_file(ctx: RunContext[ToolDeps], path: str, content: str) -> str:
     if target.is_dir():
         raise ModelRetry(f"{path} is a directory")
     atomic_write_bytes(target, content.encode("utf-8"))
-    return await _finish(deps, "write_file", f"wrote {len(content)} characters to {_rel(deps, target)}")
+    return await _finish(deps, "write_file", f"wrote {len(content)} characters to {_rel(deps, target)}", summary=True)
 
 
 async def apply_patch(ctx: RunContext[ToolDeps], path: str, diff: str) -> str:
@@ -283,7 +289,7 @@ async def apply_patch(ctx: RunContext[ToolDeps], path: str, diff: str) -> str:
     except PatchError as exc:
         raise ModelRetry(f"the diff does not apply to {path}: {exc}") from exc
     atomic_write_bytes(target, updated.encode("utf-8"))
-    return await _finish(deps, "apply_patch", f"patched {_rel(deps, target)}")
+    return await _finish(deps, "apply_patch", f"patched {_rel(deps, target)}", summary=True)
 
 
 # --- registry --------------------------------------------------------------

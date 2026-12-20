@@ -188,6 +188,8 @@ def format_event(event: Event) -> str:
         case "tool_call":
             return f"[tool] {d.get('tool')} {json.dumps(d.get('args'), ensure_ascii=False)}"
         case "tool_result":
+            if d.get("summary"):
+                return f"[tool] {d.get('tool')} -> {d['summary']}"
             extra = " (truncated; full output in " + d["log"] + ")" if d.get("log") else ""
             return f"[tool] {d.get('tool')} -> {d.get('chars')} chars{extra}"
         case "approval_request":

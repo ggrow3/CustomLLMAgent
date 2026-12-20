@@ -147,6 +147,7 @@ async def test_p01_d11_cli_prints_every_transition_tool_call_approval_and_cost(s
         "[node]", "[approval]", "[approval]", "[node]", "[tool]", "[tool]", "[model]", "[node]",
         "[node]", "[total]",
     ]
+    assert "[tool] write_file -> wrote 1 characters to a.txt" in lines
     for line in (line for line in lines if line.startswith("[model]")):
         assert "tokens in=" in line and "out=" in line and "cost=local, no charge" in line
     total = lines[-1]
