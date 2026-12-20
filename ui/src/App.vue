@@ -1,0 +1,56 @@
+<script setup lang="ts">
+import { computed } from 'vue'
+import { RouterLink, RouterView } from 'vue-router'
+import GuardBar from './components/GuardBar.vue'
+import RunControls from './components/RunControls.vue'
+import ThreadList from './components/ThreadList.vue'
+import { applyTheme, store } from './store'
+import { current } from './thread'
+
+const open = computed(() => current.value?.view ?? null)
+const disconnected = computed(
+  () => !!store.threadsError || (open.value !== null && open.value.everConnected && !open.value.connected),
+)
+
+function toggleTheme(): void {
+  applyTheme(store.theme === 'dark' ? 'light' : 'dark', true)
+}
+</script>
+
+<template>
+  <div v-if="!store.ready" class="state" data-testid="app-loading">Loading…</div>
+  <div v-else-if="store.signedOut" class="page" data-testid="signed-out">
+    <div class="inner">
+      <h1>Not signed in</h1>
+      <p>
+        Open the start link that the server printed in the terminal. It works once; restart the server
+        with <span class="mono">agent --ui</span> for a new one.
+      </p>
+    </div>
+  </div>
+  <div v-else class="shell">
+    <header class="statusbar" data-testid="status-bar">
+      <RouterLink to="/" class="brand">Agent</RouterLink>
+      <GuardBar v-if="open" :view="open" />
+      <span class="spacer" />
+      <RunControls v-if="open && current" :handle="current" />
+      <RouterLink to="/health" data-testid="nav-health">Health</RouterLink>
+      <RouterLink to="/settings" data-testid="nav-settings">Settings</RouterLink>
+      <q-btn
+        flat
+        round
+        dense
+        :icon="store.theme === 'dark' ? 'light_mode' : 'dark_mode'"
+        :aria-label="store.theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'"
+        data-testid="theme-toggle"
+        @click="toggleTheme"
+      />
+    </header>
+    <div v-if="disconnected" class="banner" role="status" data-testid="connection-banner">
+      Connection to the server lost. Reconnecting…
+    </div>
+    <div v-else style="grid-column: 1 / -1" />
+    <nav class="threadlist" data-testid="thread-list" aria-label="Threads"><ThreadList /></nav>
+    <main class="main" data-testid="run-view"><RouterView :key="$route.path" /></main>
+  </div>
+</template>

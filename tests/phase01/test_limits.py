@@ -123,7 +123,8 @@ async def test_p01_d13_oversized_tool_output_is_truncated_and_read_log_returns_t
         assert (h.runtime.paths("t1").logs / name).read_bytes().decode("utf-8") == full
         assert tool_returns(messages, "read_log") == [full]
         results = [e.data for e in await h.events() if e.type == "tool_result"]
-        assert results[0] == {"tool": "read_file", "chars": 4000, "log": name}
+        # The event carries a short preview for the timeline (Phase 3), never the whole output.
+        assert results[0] == {"tool": "read_file", "chars": 4000, "log": name, "preview": full[:600]}
 
 
 async def test_p01_d15_request_over_the_context_window_is_not_sent(tmp_path):

@@ -1,0 +1,32 @@
+import { createApp } from 'vue'
+import { createRouter, createWebHistory } from 'vue-router'
+import { Dark, Notify, Quasar } from 'quasar'
+import '@quasar/extras/material-icons/material-icons.css'
+import 'quasar/dist/quasar.css'
+import './style.css'
+import App from './App.vue'
+import HomePage from './pages/HomePage.vue'
+import NewRunPage from './pages/NewRunPage.vue'
+import HealthPage from './pages/HealthPage.vue'
+import SettingsPage from './pages/SettingsPage.vue'
+import ThreadPage from './pages/ThreadPage.vue'
+import { initTheme, start } from './store'
+
+const router = createRouter({
+  history: createWebHistory(),
+  routes: [
+    { path: '/', component: HomePage },
+    { path: '/new', component: NewRunPage },
+    { path: '/health', component: HealthPage },
+    { path: '/settings', component: SettingsPage },
+    { path: '/threads/:id', component: ThreadPage, props: true },
+    { path: '/:rest(.*)', redirect: '/' },
+  ],
+})
+
+const app = createApp(App)
+app.use(Quasar, { plugins: { Dark, Notify }, config: { notify: { position: 'bottom-right' } } })
+initTheme()
+app.use(router)
+app.mount('#app')
+void start()

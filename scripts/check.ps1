@@ -47,6 +47,11 @@ if (Test-Path (Join-Path $root 'ui')) {
     Step 'ui: npm run build' { npm --prefix ui run build }
 }
 
+# The UI tests drive a real browser; make sure it is installed (a no-op when it is).
+if ($Phase -ge 3) {
+    Step 'ui tests: browser installed' { Invoke-Python -m playwright install chromium }
+}
+
 # 2. Every Done ID in phases 1..N has a test.
 Step "trace: Done IDs for phases 1..$Phase" { Invoke-Python scripts/trace.py $Phase }
 

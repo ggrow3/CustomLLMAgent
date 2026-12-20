@@ -10,6 +10,7 @@ import argparse
 import asyncio
 import json
 import os
+import signal
 import sys
 import uuid
 from contextlib import asynccontextmanager
@@ -25,6 +26,7 @@ from app.events import EventBus, cli_printer
 from app.graphs.coding import AWAITING_APPROVAL, Runtime, build_coding_graph
 from app.llm_factory import build_endpoint_model
 from app.sandbox import SandboxError
+from app.server import DEFAULT_PORT, BindRefused, serve
 from app.events import format_cost
 from app.runs import PAUSED, STOPPED, Approver, UsageError, run_thread  # noqa: F401 - re-exported
 from app.threads import ThreadStore, WorkspaceLocked
@@ -116,7 +118,7 @@ def cli_approver(
 # Flags that belong to later phases. They are recognised so that using one
 # gives a clear "not available yet" instead of an argparse error.
 _LATER_VALUE_FLAGS = ("--mix", "--metacognition", "--deploy", "--style", "--from-thread")
-_LATER_SWITCHES = ("--require-zdr", "--no-web", "--clear-memory", "--ui")
+_LATER_SWITCHES = ("--require-zdr", "--no-web", "--clear-memory")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -137,6 +139,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="start a new thread from a checkpoint of --thread-id")
     parser.add_argument("--list-threads", action="store_true",
                         help="list threads; with --thread-id, list its checkpoints too")
+    parser.add_argument("--ui", action="store_true", help="serve the local web UI")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="port for --ui")
     parser.add_argument("--env-file", default=".env", help="settings file (default: .env)")
     for flag in _LATER_VALUE_FLAGS:
         parser.add_argument(flag, default=None, help=argparse.SUPPRESS)
@@ -226,6 +230,11 @@ async def run_cli(
                 raise UsageError(f"--{flag} needs --thread-id")
 
         async with open_runtime(settings, model=model, printer=write) as (runtime, graph):
+            if args.ui:
+                if args.task or args.resume or args.rewind or args.fork:
+                    raise UsageError("--ui starts the server; start and control runs from the browser")
+                await serve(runtime, graph, port=args.port, write=write)
+                return 0
             if args.list_threads:
                 await print_threads(runtime, graph, write, args.thread_id)
                 return 0
@@ -251,7 +260,14 @@ async def run_cli(
                 approver=approver_inner,
                 workspace=Path(args.workspace) if args.workspace else None,
             )
-    except (ConfigError, UsageError, ValueError, WorkspaceLocked, TimeTravelError, SandboxError) as exc:
+    except asyncio.CancelledError:
+        # Ctrl+C. run_thread has already recorded the stop; this is the same
+        # path the UI's stop button takes.
+        if not args.ui:
+            write(f"stopped: continue with  agent --thread-id {thread_id} --resume")
+        return 130
+    except (ConfigError, UsageError, ValueError, WorkspaceLocked, TimeTravelError, SandboxError,
+            BindRefused, OSError) as exc:
         write(f"error: {exc}")
         return 2
 
@@ -267,8 +283,34 @@ async def run_cli(
 def cli() -> None:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
-            stream.reconfigure(encoding="utf-8", errors="replace")
-    sys.exit(asyncio.run(run_cli(sys.argv[1:])))
+            # Line-buffered, so the start link shows at once when output is piped.
+            stream.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+
+    async def main() -> int:
+        # Ctrl+C (and Ctrl+Break on Windows) cancel the running task. That is
+        # the one stop path: the UI's stop button cancels the same task.
+        task, loop = asyncio.current_task(), asyncio.get_running_loop()
+        assert task is not None
+
+        def stop(*_: object) -> None:
+            loop.call_soon_threadsafe(task.cancel)
+
+        for name in ("SIGINT", "SIGBREAK", "SIGTERM"):
+            if hasattr(signal, name):
+                signal.signal(getattr(signal, name), stop)
+        return await run_cli(sys.argv[1:])
+
+    runner = asyncio.Runner()
+    try:
+        code = runner.run(main())
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        code = 130
+    # The runner is deliberately not closed: closing waits for worker threads,
+    # and one may be blocked for ever in the approval prompt's input().
+    sys.stdout.flush()
+    sys.stderr.flush()
+    # Leave at once: a thread may still be blocked reading the approval prompt.
+    os._exit(code)
 
 
 if __name__ == "__main__":

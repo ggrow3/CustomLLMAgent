@@ -92,7 +92,8 @@ async def finish_output(
             + f"\n[output truncated: showing {limit} of {len(output)} characters. "
             + f'Full output saved as "{log_name}"; read it with read_log.]'
         )
-    data: dict[str, Any] = {"tool": tool, "chars": len(output), "log": log_name}
+    data: dict[str, Any] = {"tool": tool, "chars": len(output), "log": log_name,
+                            "preview": output[:600]}
     data.update(extra or {})
     if summary:
         # Write tools return a one-line outcome; show it rather than its length.

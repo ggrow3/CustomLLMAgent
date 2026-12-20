@@ -1,0 +1,73 @@
+"""Dependency checks for the Health page (`ui.md` U5)."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+from app.config import Settings
+from app.llm_factory import guarded_http_client
+from app.sandbox import _exec, docker_running
+
+
+def _row(id_: str, name: str, ok: bool, detail: str, fix: str = "") -> dict[str, Any]:
+    return {"id": id_, "name": name, "ok": ok, "detail": detail, "fix": "" if ok else fix}
+
+
+async def check_endpoint(settings: Settings) -> dict[str, Any]:
+    endpoint = settings.endpoint
+    url = endpoint.base_url.rstrip("/") + "/models"
+    headers = {"Authorization": f"Bearer {endpoint.api_key}"} if endpoint.api_key else {}
+    fix = f"Start the model server at {endpoint.base_url}, or correct the address in Settings."
+    try:
+        async with guarded_http_client({endpoint.host}) as client:
+            response = await client.get(url, headers=headers, timeout=4.0)
+    except Exception as exc:  # noqa: BLE001 - any failure is "not reachable"
+        return _row("endpoint", "Model endpoint", False, f"{endpoint.host}: {type(exc).__name__}", fix)
+    if response.status_code in (401, 403):
+        return _row("endpoint", "Model endpoint", False,
+                    f"{endpoint.host} refused the request (HTTP {response.status_code})",
+                    "Check the API key in .env.")
+    if response.status_code >= 500:
+        return _row("endpoint", "Model endpoint", False, f"{endpoint.host} answered HTTP {response.status_code}", fix)
+    return _row("endpoint", "Model endpoint", True, f"{endpoint.host} is reachable, model {endpoint.model}")
+
+
+def check_key(settings: Settings) -> dict[str, Any]:
+    endpoint = settings.endpoint
+    if endpoint.is_local:
+        return _row("api_key", "API key", True, "not needed for a local endpoint")
+    if endpoint.api_key:
+        return _row("api_key", "API key", True, "present")
+    return _row("api_key", "API key", False, "missing", "Set API_KEY in .env and restart.")
+
+
+async def check_docker() -> dict[str, Any]:
+    ok = await docker_running()
+    return _row("docker", "Docker", ok, "running" if ok else "not running",
+                "Start Docker Desktop. Shell commands only run in the sandbox container.")
+
+
+async def check_image(settings: Settings, docker_ok: bool) -> dict[str, Any]:
+    name = settings.sandbox_image
+    fix = f"Build it: docker build -t {name} sandbox"
+    if not docker_ok:
+        return _row("sandbox_image", "Sandbox image", False, "cannot be checked while Docker is down", fix)
+    try:
+        code, _ = await _exec("docker", "image", "inspect", name, "--format", "{{.Id}}", timeout=20)
+    except Exception:  # noqa: BLE001
+        code = 1
+    return _row("sandbox_image", "Sandbox image", code == 0, f"{name} is built" if code == 0 else f"{name} is missing", fix)
+
+
+async def run_checks(settings: Settings) -> list[dict[str, Any]]:
+    endpoint, docker = await asyncio.gather(check_endpoint(settings), check_docker())
+    return [endpoint, check_key(settings), docker, await check_image(settings, docker["ok"])]
+
+
+# What a mode needs before a run may start.
+NEEDS = {"coding": ("endpoint", "api_key", "docker", "sandbox_image")}
+
+
+def blocking(rows: list[dict[str, Any]], mode: str = "coding") -> list[dict[str, Any]]:
+    return [row for row in rows if row["id"] in NEEDS.get(mode, ()) and not row["ok"]]

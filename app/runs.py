@@ -313,10 +313,7 @@ class RunManager:
         snapshot = await self.graph.aget_state(thread_config(thread_id))
         calls = pending_calls(snapshot)
         if calls is None:
-            if not snapshot.values or snapshot.next != ("ApprovalGate",) and snapshot.next != ("TestAndVerify",):
-                raise UsageError("the thread is not waiting for approval")
-            self._spawn(thread_id, resume=True, approver=self._approver(thread_id, decisions))
-            return
+            raise UsageError("the thread is not waiting for approval")
         validate_decisions(calls, decisions)
         self._spawn(thread_id, resume=True, approver=self._approver(thread_id, decisions))
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -9,7 +10,7 @@ from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
-CURRENT_PHASE = 2
+CURRENT_PHASE = 3
 
 
 class ConfigError(Exception):
@@ -123,6 +124,34 @@ def check_env_available(env: dict[str, str]) -> None:
         raise NotAvailableYet("DB_BACKEND=" + env["DB_BACKEND"].strip())
 
 
+# The UI's settings page writes here; `.env` is never edited (`ui.md` U14).
+OVERRIDE_FILE = "settings.local.json"
+OVERRIDE_KEYS = {
+    "base_url": "BASE_URL",
+    "model": "MODEL",
+    "context_window": "CONTEXT_WINDOW",
+    "price_in": "PRICE_IN",
+    "price_out": "PRICE_OUT",
+}
+
+
+def read_overrides(data_dir: Path) -> dict[str, object]:
+    path = data_dir / OVERRIDE_FILE
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"{path} is not valid JSON: {exc}") from exc
+    return {k: v for k, v in data.items() if k in OVERRIDE_KEYS}
+
+
+def write_overrides(data_dir: Path, values: dict[str, object]) -> None:
+    data_dir.mkdir(parents=True, exist_ok=True)
+    kept = {k: v for k, v in values.items() if k in OVERRIDE_KEYS}
+    (data_dir / OVERRIDE_FILE).write_text(json.dumps(kept, indent=2) + "\n", encoding="utf-8")
+
+
 def load_settings(
     env: dict[str, str] | None = None,
     *,
@@ -136,6 +165,10 @@ def load_settings(
             load_dotenv()
         env = dict(os.environ)
     check_env_available(env)
+    env = dict(env)
+    data_dir = Path((env.get("DATA_DIR") or "./data").strip()).resolve()
+    for key, value in read_overrides(data_dir).items():
+        env[OVERRIDE_KEYS[key]] = "" if value is None else str(value)
 
     base_url = (env.get("BASE_URL") or "").strip()
     model = (env.get("MODEL") or "").strip()

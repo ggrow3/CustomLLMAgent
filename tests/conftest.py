@@ -170,6 +170,7 @@ class FakeOpenAI(BaseHTTPRequestHandler):
 
     requests: list[dict] = []
     delay: float = 0.0
+    delay_after: int = 0  # the first N requests are answered at once
     protocol_version = "HTTP/1.1"
 
     def log_message(self, *args):  # keep test output quiet
@@ -181,16 +182,22 @@ class FakeOpenAI(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         type(self).requests.append({"path": self.path, "auth": self.headers.get("Authorization"), "body": body})
-        if type(self).delay:
-            time.sleep(type(self).delay)
+        if type(self).delay and len(type(self).requests) > type(self).delay_after:
+            waited = 0.0
+            while waited < type(self).delay and type(self).delay:
+                time.sleep(0.1)
+                waited += 0.1
         tools = [t["function"]["name"] for t in body.get("tools", [])]
         has_result = any(m["role"] == "tool" for m in body["messages"])
         call_args = None
         content = None
-        if "write_file" not in tools:  # the planner answers in plain text
+        if "probe" in tools:  # the settings page's tool-call probe
+            if has_result:
+                content = "ok"
+            else:
+                call_args = ("probe", {"value": "ok"})
+        elif "write_file" not in tools:  # the planner answers in plain text
             content = "1. write the greeting"
-        elif "probe" in tools:  # the settings page's tool-call probe
-            call_args = ("probe", {"value": "ok"})
         elif not has_result:
             call_args = ("write_file", {"path": "greeting.txt", "content": "hi from http\n"})
         else:
@@ -239,9 +246,11 @@ class FakeOpenAI(BaseHTTPRequestHandler):
 def fake_server():
     FakeOpenAI.requests = []
     FakeOpenAI.delay = 0.0
+    FakeOpenAI.delay_after = 0
     server = ThreadingHTTPServer(("127.0.0.1", 0), FakeOpenAI)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     yield f"http://127.0.0.1:{server.server_address[1]}/v1"
+    FakeOpenAI.delay = 0.0  # lets any reply that is still waiting go
     server.shutdown()
     server.server_close()

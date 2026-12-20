@@ -7,11 +7,14 @@ Built so far: Phases 1 and 2 (command line only).
 
 ## Setup
 
-Requires Python 3.12, [uv](https://docs.astral.sh/uv/), git, and Docker
-Desktop (shell commands only ever run in a container).
+Requires Python 3.12, [uv](https://docs.astral.sh/uv/), git, Node.js 24 (for
+the UI build), and Docker Desktop (shell commands only ever run in a
+container).
 
 ```powershell
 python -m uv sync
+npm --prefix ui ci
+npm --prefix ui run build
 Copy-Item .env.example .env   # then set BASE_URL, MODEL, CONTEXT_WINDOW
 ```
 
@@ -30,7 +33,36 @@ python -m uv run agent --workspace C:\path\to\project "fix the failing test"
 ```
 
 At an approval prompt you can approve, reject (with a reason the model is
-given), or edit the call's arguments before it runs.
+given), or edit the call's arguments before it runs. Ctrl+C stops a run; it
+can be continued with `--resume`.
+
+## The UI
+
+```powershell
+python -m uv run agent --ui                    # port 8787; --port to change it
+python -m uv run agent --ui --safety sandboxed # the loosest tier the UI may use
+```
+
+The server prints a link that signs the browser in. It works once; restart
+the server for a new one. The server listens on 127.0.0.1 only.
+
+- **New run** starts a Coding run. **Health** shows what a run depends on,
+  and a run cannot start while something it needs is failing.
+- The run view has a **Timeline** with live model output and a **Graph** of
+  the compiled graph with the active node highlighted. Pending calls are
+  approved, edited or rejected in place.
+- **Stop** cancels the model call or sandbox command in flight. **Pause**
+  lets the current node finish. Both can be resumed. Limits can be lowered
+  for a running thread, not raised.
+- **Settings** changes the model endpoint for new runs and tests it. Edits go
+  to `DATA_DIR/settings.local.json`; `.env` is not touched and the API key is
+  never shown. A non-local endpoint can only be set in `.env`.
+
+The UI can pick the safety tier the server was started with or a stricter
+one. It cannot loosen a guard.
+
+UI components are [Quasar](https://quasar.dev) (MIT). Screenshots of the
+main views are in `tests/ui/screenshots/`.
 
 ## Safety tiers
 
@@ -56,6 +88,7 @@ Everything a run produces is under `DATA_DIR` (default `./data`):
 - `snapshots.git`: workspace snapshots for every thread
 - `<user>/workspaces/<thread>/`: the files a thread works on
 - `<user>/logs/<thread>/`: full tool outputs that were truncated
+- `settings.local.json`: endpoint settings changed in the UI (overrides `.env`)
 
 ## What rewind does not undo
 
@@ -73,5 +106,5 @@ deletes files created after it. It does **not** undo:
 ## Checking a phase
 
 ```powershell
-powershell -File scripts/check.ps1 -Phase 2
+powershell -File scripts/check.ps1 -Phase 3
 ```
