@@ -135,6 +135,7 @@ export interface ThreadDetail extends ThreadSummary {
   taint_sources: { kind: string; ref: string; at: number }[]
   model: string
   host: string
+  mix: string | null // the model mix this thread runs on; null: the endpoint from .env
   next: string[]
   pending: PendingCall[]
   limits: {
@@ -199,9 +200,39 @@ export async function api<T = any>(path: string, method = 'GET', body?: unknown)
   return data as T
 }
 
-export async function openSession(): Promise<void> {
-  const session = await api<{ csrf: string }>('/api/session')
+export async function openSession(): Promise<string | null> {
+  const session = await api<{ csrf: string; mix: string | null }>('/api/session')
   csrf = session.csrf
+  return session.mix
+}
+
+// A mix a run can be started on, or forked onto.
+export interface MixOption {
+  value: string
+  label: string
+  free: boolean
+  paid: boolean
+  available: boolean
+  default: boolean
+  error: string | null
+}
+
+export interface Estimate {
+  estimate: true
+  mix: string | null
+  mode: string
+  paid: boolean
+  runs: number
+  usd: number | null
+  cap: number | null
+  text: string
+}
+
+// Dollars per million tokens, as mixes.yaml gives them.
+export function priceText(priceIn: number | null | undefined, priceOut: number | null | undefined): string {
+  if (priceIn === null || priceIn === undefined || priceOut === null || priceOut === undefined) return 'price not set'
+  if (priceIn === 0 && priceOut === 0) return 'free'
+  return `$${priceIn} in / $${priceOut} out per 1M tokens`
 }
 
 // The same wording as the command line (app/events.py format_cost).

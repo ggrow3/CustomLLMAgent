@@ -292,6 +292,57 @@ python -m uv run agent --thread-id <new id> --resume
 
 The fork runs on the mix you name; the original thread is not changed.
 
+### Changing models in the UI
+
+The **Models** page shows every mix, the model each role uses, where it runs,
+its price and its qualification. From it you can:
+
+- swap a role's model, or edit a mix's ladder and escalation list;
+- add, edit, test or qualify a model endpoint, and edit the profile of a
+  self-hosted one;
+- make a guard stricter: turn `LOCAL_ONLY` on, lower the cost cap, lower the
+  loosest safety tier.
+
+Changes are written to `config/mixes.local.yaml`; the shipped file is never
+edited. **Reset to defaults** deletes the local file. A change applies to new
+runs: a run that is under way keeps the models it started with.
+
+What the page will not do:
+
+- **Break a guard.** A change that the host allowlist, `LOCAL_ONLY`,
+  `--require-zdr` or the free-mix rule would refuse is rejected, and the page
+  names the guard.
+- **Loosen a guard.** Turning `LOCAL_ONLY` off, raising the cost cap or the
+  safety tier needs `.env` or the command line, and a restart. A stricter
+  setting made in the page lasts until the server stops.
+- **Take a key.** An endpoint names the environment variable that holds its
+  key (`api_key_env`); the value stays in `.env`. The page shows "present" or
+  "missing", never the key.
+- **Add a model on another machine without asking.** A host that is not this
+  machine needs a confirmation, and the change is recorded.
+- **Change a mix's host list.** That is edited in the file.
+
+Every change is appended to `data/model_audit.jsonl` and listed at the foot
+of the page.
+
+The new-run form offers the mix for one run, with an estimate of its cost
+when your earlier runs of that mode give one. The Checkpoints tab can fork a
+thread onto another mix; **Compare** then shows the two threads side by side:
+output, cost, refusals.
+
+### Costs
+
+The **Costs** page shows what was spent today, this week (from Monday) and in
+all, counted from every model call on record: work that a rewind discarded
+and replies set aside as refusals were paid for, so they are included. For
+one run it shows a meter against the cost cap and the cost by role, by model
+and by node; each of the three adds up to the run's total. A request that a
+guard blocked is listed apart, with its host: it was not sent and cost
+nothing.
+
+A local call is "no charge"; a remote call with no price configured is
+"unknown", never $0.
+
 ### Model profiles (self-hosted models only)
 
 A model on this machine may have a `profile`: a `system_variant` (your own
@@ -456,5 +507,5 @@ deletes files created after it. It does **not** undo:
 ## Checking a phase
 
 ```powershell
-powershell -File scripts/check.ps1 -Phase 9
+powershell -File scripts/check.ps1 -Phase 10
 ```

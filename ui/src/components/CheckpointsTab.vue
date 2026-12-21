@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { useQuasar } from 'quasar'
-import { useRoute, useRouter } from 'vue-router'
-import { api, apiText, formatCost, type Cost, type DiffFile } from '../api'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
+import { api, apiText, formatCost, type ApiError, type Cost, type DiffFile, type MixOption } from '../api'
 import { refreshThreads } from '../store'
 import DiffView from './DiffView.vue'
 import ForkTree, { type TreeThread } from './ForkTree.vue'
@@ -42,6 +42,12 @@ const detailError = ref('')
 const fileText = ref<{ path: string; text: string } | null>(null)
 const busy = ref(false)
 const notice = ref('')
+// Fork onto another mix: the same step, replayed on other models. '' keeps this thread's mix.
+const mixes = ref<MixOption[]>([])
+const forkMix = ref('')
+const forked = ref('') // the thread the last fork made
+// The threads of this family a comparison can be made with.
+const others = computed(() => family.value.filter((t) => t.thread_id !== view.id))
 
 const selected = computed(() => (typeof route.query.checkpoint === 'string' ? route.query.checkpoint : ''))
 
@@ -51,6 +57,9 @@ async function load(): Promise<void> {
       api<{ checkpoints: Row[]; spent: string }>(`/api/threads/${view.id}/checkpoints`),
       api<{ threads: TreeThread[] }>(`/api/threads/${view.id}/tree`),
     ])
+    if (!mixes.value.length) {
+      mixes.value = (await api<{ mixes: MixOption[] }>('/api/options')).mixes
+    }
     rows.value = list.checkpoints
     spent.value = list.spent
     family.value = tree.threads
@@ -90,15 +99,20 @@ async function openFile(path: string): Promise<void> {
 async function act(action: 'rewind' | 'fork'): Promise<void> {
   busy.value = true
   notice.value = ''
+  forked.value = ''
   try {
+    const onto = action === 'fork' && forkMix.value ? forkMix.value : null
     const result = await api<{ thread_id: string }>(`/api/threads/${view.id}/${action}`, 'POST',
-      { checkpoint_id: selected.value })
+      { checkpoint_id: selected.value, ...(onto ? { mix: onto } : {}) })
+    if (action === 'fork') forked.value = result.thread_id
     notice.value = action === 'rewind'
       ? 'Rewound. The files and the run state are back at this checkpoint; money already spent is not given back.'
-      : `Forked as thread ${result.thread_id}. The original thread is unchanged.`
+      : `Forked as thread ${result.thread_id}${onto ? ` on the mix ${onto}` : ''}. The original thread is unchanged.`
     await Promise.all([load(), props.handle.refresh(), refreshThreads()])
   } catch (cause) {
-    $q.notify({ type: 'negative', message: `Could not ${action}: ${(cause as Error).message}`, timeout: 6000 })
+    const guard = (cause as ApiError).body?.guard
+    $q.notify({ type: 'negative', timeout: 6000,
+      message: `Could not ${action}: ${(cause as Error).message}${guard ? ` (guard: ${guard})` : ''}` })
   } finally {
     busy.value = false
   }
@@ -135,6 +149,13 @@ onMounted(async () => {
       </p>
       <h3>Fork tree</h3>
       <ForkTree :threads="family" :current="view.id" @open="router.push(`/threads/${$event}`)" />
+      <div v-if="others.length" class="line" style="margin-top: 0.5rem" data-testid="compare-links">
+        <span class="muted">Compare this thread with:</span>
+        <RouterLink v-for="other in others" :key="other.thread_id" data-testid="compare-link"
+          :to="{ path: '/compare', query: { a: view.id, b: other.thread_id } }">
+          <span class="mono">{{ other.thread_id }}</span><template v-if="other.mix"> ({{ other.mix }})</template>
+        </RouterLink>
+      </div>
       <h3>Checkpoints</h3>
       <div class="cp-layout">
         <q-list bordered separator class="cp-list" data-testid="checkpoint-list">
@@ -168,9 +189,23 @@ onMounted(async () => {
                 :disable="busy || !!view.detail?.active" data-testid="rewind" @click="act('rewind')" />
               <q-btn outline no-caps dense padding="xs md" icon="call_split" label="Fork from here" :disable="busy"
                 data-testid="fork" @click="act('fork')" />
+              <label v-if="mixes.length" class="line" style="gap: 0.35rem">
+                <span class="muted">on mix</span>
+                <select v-model="forkMix" class="native" data-testid="fork-mix" :disabled="busy">
+                  <option value="">the same mix</option>
+                  <option v-for="mix in mixes" :key="mix.value" :value="mix.value" :disabled="!mix.available">
+                    {{ mix.label }}{{ mix.free ? ' · free' : mix.paid ? ' · paid' : '' }}{{
+                      mix.available ? '' : ' · unavailable' }}
+                  </option>
+                </select>
+              </label>
               <span v-if="view.detail?.active" class="muted">Stop the run to rewind it.</span>
             </div>
-            <p v-if="notice" class="muted" role="status" data-testid="checkpoint-notice">{{ notice }}</p>
+            <p v-if="notice" class="muted" role="status" data-testid="checkpoint-notice">
+              {{ notice }}
+              <RouterLink v-if="forked" data-testid="compare-fork"
+                :to="{ path: '/compare', query: { a: view.id, b: forked } }">Compare the two</RouterLink>
+            </p>
             <h3>State</h3>
             <dl>
               <dt>Status</dt><dd data-testid="checkpoint-status">{{ detail.state.status }}</dd>

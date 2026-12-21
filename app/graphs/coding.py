@@ -11,6 +11,7 @@ and Execute then runs the stored call before it makes any further model call.
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Sequence
@@ -81,6 +82,10 @@ STOP_STATUSES = {
     ContextFull: "context_full",
 }
 
+# The mixes one drive of a thread has resolved. A run that is under way keeps
+# the models it started with when the Models page changes the file (`ui.md` U14).
+RUN_MIXES: ContextVar[dict[str, Any] | None] = ContextVar("run_mixes", default=None)
+
 DECISIONS = ("approve", "reject", "edit")
 QUESTION_DECISIONS = ("answer", "stop")
 # A question about a refused reply can also be closed by taking the reply as it is.
@@ -131,8 +136,8 @@ class Runtime:
     # Waits out a rate limit. Tests replace it.
     sleep: Any = None
     _mixes: dict[str, Any] = field(default_factory=dict, repr=False)
-    _built: dict[tuple[str, str], Model] = field(default_factory=dict, repr=False)
-    _clients: dict[str, Any] = field(default_factory=dict, repr=False)
+    _built: dict[Any, Model] = field(default_factory=dict, repr=False)
+    _clients: dict[Any, Any] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
         if self.sandbox is None:
@@ -146,6 +151,9 @@ class Runtime:
         name = name or self.settings.mix
         if name is None:
             return None
+        pinned = RUN_MIXES.get()
+        if pinned is not None and name in pinned:
+            return pinned[name]  # what this drive of the thread started with
         if name not in self._mixes:
             from app.mixes import resolve_mix
 
@@ -153,6 +161,8 @@ class Runtime:
             self._mixes[name] = resolve_mix(
                 name, s.mixes_file, s.env, data_dir=s.data_dir, local_only=s.local_only,
                 require_zdr=s.require_zdr, role_models=s.role_models if name == s.mix else None)
+        if pinned is not None:
+            pinned[name] = self._mixes[name]
         return self._mixes[name]
 
     def forget_mixes(self) -> None:
@@ -163,16 +173,18 @@ class Runtime:
         """One guarded HTTP client per mix: it reaches the mix's hosts and nothing else."""
         from app.llm_factory import guarded_http_client
 
-        if mix.name not in self._clients:
-            self._clients[mix.name] = guarded_http_client(mix.hosts, self.transport, self.settings.local_only)
-        return self._clients[mix.name]
+        key = (mix.name, mix.hosts, self.settings.local_only)
+        if key not in self._clients:
+            self._clients[key] = guarded_http_client(mix.hosts, self.transport, self.settings.local_only)
+        return self._clients[key]
 
     def _model_of(self, mix: Any, name: str) -> Model:
         if name in self.models:
             return self.models[name]
         if self.model is not None and self.given_model:
             return self.model  # one model handed in for every role (tests)
-        key = (mix.name, name)
+        # Keyed by the entry itself: a model whose entry was changed is built again.
+        key = (mix.name, mix.hosts, self.settings.local_only, mix.endpoints[name])
         if key not in self._built:
             from app.llm_factory import build_endpoint_model
 

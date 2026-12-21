@@ -41,7 +41,8 @@ from app.graphs import MODES  # noqa: E402
 from app.graphs.coding import RUNNING  # noqa: E402
 from app.graphs.research import BRIEF_FILE, REPORT_FILE  # noqa: E402
 from app.tools.web import normalise_url  # noqa: E402
-from app.config import ConfigError  # noqa: E402
+from app.config import ConfigError, NotAvailableYet  # noqa: E402
+from app import costview, modelcontrol  # noqa: E402
 from app.drafts import DraftError, Drafts  # noqa: E402
 from app.memory import LESSONS, MEMORIES  # noqa: E402
 from app.policy import custom_rules  # noqa: E402
@@ -61,9 +62,8 @@ FORM_OPTIONS = {
         {"value": "open", "label": "Open", "phase": None},
         {"value": "custom", "label": "Custom", "phase": None},
     ],
-    "later": [
-        {"name": "Mix", "phase": 9},
-    ],
+    # Every option the form was waiting for has arrived (the mix selector in Phase 10).
+    "later": [],
 }
 
 
@@ -87,7 +87,11 @@ def create_app(
     rebuild_model: bool = True,
 ) -> FastAPI:
     app = FastAPI(title="Custom LLM Agent", docs_url=None, redoc_url=None, openapi_url=None)
-    ceiling = runtime.settings.safety  # the loosest tier this process was started with
+    # The loosest tier a run may be started with: what this process was started
+    # with, or a stricter tier chosen on the Models page.
+    ceiling = runtime.settings.safety
+    data_dir = runtime.settings.data_dir
+    audit = modelcontrol.Audit(data_dir)
     app.state.closing = asyncio.Event()  # set when the server is shutting down
 
     async def get_health() -> list[dict[str, Any]]:
@@ -133,7 +137,9 @@ def create_app(
 
     @app.get("/api/session")
     async def session(request: Request):
-        return {"csrf": security.sessions[security.session_of(request)], "user": runtime.settings.user_id}
+        return {"csrf": security.sessions[security.session_of(request)], "user": runtime.settings.user_id,
+                # The mix a run gets when none is chosen. None: the endpoint from .env.
+                "mix": runtime.settings.mix}
 
     # --- threads -----------------------------------------------------------
 
@@ -450,13 +456,29 @@ def create_app(
         if failing:
             names = ", ".join(row["name"] for row in failing)
             raise fail(409, f"cannot start: {names} failing", failing=failing)
+        mix = check_mix(body.get("mix"))
         thread_id = uuid.uuid4().hex[:12]
         try:
             await manager.start(thread_id, task, safety=safety, content_policy=policy, mode=mode,
-                                style=style, from_thread=from_thread)
+                                style=style, from_thread=from_thread, mix=mix)
         except (UsageError, ConfigError) as exc:
             raise fail(400, str(exc)) from exc
         return {"thread_id": thread_id}
+
+    def check_mix(name: Any) -> str | None:
+        """A mix named by the browser, resolved under this process's guards. None: the default."""
+        if name in (None, ""):
+            return None
+        if not isinstance(name, str):
+            raise fail(400, "mix is the name of a mix")
+        try:
+            runtime.mix(name)
+        except NotAvailableYet as exc:
+            raise fail(400, str(exc)) from exc
+        except ConfigError as exc:
+            guard = modelcontrol.guard_of(str(exc))
+            raise fail(403 if guard else 400, str(exc), guard=guard) from exc
+        return name
 
     @app.get("/api/threads/{thread_id}/events")
     async def events(thread_id: str, after: int = 0):
@@ -646,6 +668,11 @@ def create_app(
         if not isinstance(target, int) or isinstance(target, bool) or not 0 <= target < len(ladder):
             raise fail(400, "no such endpoint")
         endpoint, model = ladder[target]
+        return launch_qualify(endpoint, model)
+
+    def launch_qualify(endpoint: Endpoint, model: Any) -> dict[str, Any]:
+        from evals.qualify import qualify, result_key, save_result
+
         key = result_key(endpoint)
         if key in qualifying and not qualifying[key].done():
             raise fail(409, "this model is already being qualified")
@@ -671,6 +698,7 @@ def create_app(
                 qualify_state[key]["running"] = False
 
         qualifying[key] = asyncio.create_task(body_task(), name=f"qualify-{key}")
+        runtime.forget_mixes()  # the result decides ladder order: read it at the next use
         return {"ok": True, "key": key}
 
     # --- inbox: everything waiting on the user -----------------------------
@@ -784,12 +812,15 @@ def create_app(
     async def fork_thread(thread_id: str, request: Request):
         await find(thread_id)
         body = await request.json()
+        # With a mix, the fork replays from the checkpoint on other models. The
+        # mix is resolved first: a guard refuses it before anything is created.
+        mix = check_mix(body.get("mix"))
         try:
-            result = await fork(runtime, graph, thread_id, str(body.get("checkpoint_id") or ""))
+            result = await fork(runtime, graph, thread_id, str(body.get("checkpoint_id") or ""), mix=mix)
         except TimeTravelError as exc:
             raise fail(400, str(exc)) from exc
         await runtime.threads.set_control(result["thread_id"], "stopped")
-        return {"thread_id": result["thread_id"], "checkpoint_id": result["checkpoint_id"]}
+        return {"thread_id": result["thread_id"], "checkpoint_id": result["checkpoint_id"], "mix": mix}
 
     @app.get("/api/threads/{thread_id}/tree")
     async def tree(thread_id: str):
@@ -806,7 +837,8 @@ def create_app(
             grew = bool(more)
         return {"root": top, "threads": [
             {"thread_id": t, "parent": everyone[t].parent, "parent_checkpoint": everyone[t].parent_checkpoint,
-             "task": everyone[t].task, "created": everyone[t].created}
+             "task": everyone[t].task, "created": everyone[t].created,
+             "mix": everyone[t].mix or runtime.settings.mix}
             for t in family
         ]}
 
@@ -907,6 +939,9 @@ def create_app(
             if (runtime.paths(info.thread_id).artifacts / BRIEF_FILE).exists():
                 sources.append({"value": info.thread_id, "label": info.task or info.thread_id, "mode": info.mode})
         return {**FORM_OPTIONS, "safety": tiers, "ceiling": ceiling,
+                # The mixes a run can be started on, and the one it gets when none is picked.
+                "mixes": await asyncio.to_thread(modelcontrol.mix_options, runtime.settings),
+                "default_mix": runtime.settings.mix,
                 "styles": style_rows, "default_style": default_style, "style_error": style_error,
                 # The rules `custom` adds to the system prompt, as they are in policy.yaml.
                 "custom_policy": {"rules": rules, "error": policy_error, "file": str(runtime.settings.policy_file)},
@@ -1014,6 +1049,238 @@ def create_app(
         if not isinstance(target, int) or isinstance(target, bool) or not 0 <= target < len(ladder):
             raise fail(400, "no such endpoint")
         return await probe_endpoint(ladder[target][1])
+
+    # --- model control (`ui.md` U14) ----------------------------------------
+    # Every rule is applied here, whatever the page sent: the guards, the
+    # confirmation for a remote endpoint, tighten-only, and no key values.
+
+    async def body_of(request: Request, allowed: tuple[str, ...] | None = None) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except ValueError:
+            body = {}
+        if not isinstance(body, dict):
+            raise fail(400, "the request body is a JSON object")
+        if allowed is not None:
+            unknown = sorted(set(body) - set(allowed))
+            if unknown:
+                # Nothing here takes a key value, under any name. The names are not repeated back.
+                raise fail(400, f"{len(unknown)} unknown field(s); this request takes: {', '.join(allowed) or 'nothing'}")
+        return body
+
+    def refuse(exc: Exception) -> HTTPException:
+        if isinstance(exc, modelcontrol.ControlError):
+            return fail(exc.status, str(exc), guard=exc.guard, **exc.extra)
+        guard = modelcontrol.guard_of(str(exc))
+        return fail(403 if guard else 400, str(exc), guard=guard)
+
+    async def models_view() -> dict[str, Any]:
+        try:
+            view = await asyncio.to_thread(modelcontrol.overview, runtime.settings, ceiling)
+        except ConfigError as exc:
+            raise fail(409, str(exc)) from exc
+        view["refusals"] = await runtime.bus.refusal_counts()
+        view["qualifying"] = {key: state for key, state in qualify_state.items() if state.get("running")}
+        view["qualify_errors"] = {key: state["error"] for key, state in qualify_state.items() if state.get("error")}
+        return view
+
+    async def change(action: str, fn: Callable[..., dict[str, Any]], *args: Any) -> dict[str, Any]:
+        """Make one change to mixes.local.yaml, log it, and let new runs see it."""
+        try:
+            detail = await asyncio.to_thread(fn, runtime.settings, *args)
+        except (modelcontrol.ControlError, ConfigError) as exc:
+            raise refuse(exc) from exc
+        runtime.forget_mixes()
+        audit.add(runtime.settings.user_id, action, detail)
+        return await models_view()
+
+    @app.get("/api/models")
+    async def models():
+        return await models_view()
+
+    @app.get("/api/models/audit")
+    async def models_audit():
+        return {"rows": await asyncio.to_thread(audit.rows)}
+
+    @app.put("/api/models/mixes/{mix}/roles/{role}")
+    async def models_role(mix: str, role: str, request: Request):
+        body = await body_of(request, ("model",))
+        return await change("role model changed", modelcontrol.set_role, mix, role, body.get("model"))
+
+    @app.put("/api/models/mixes/{mix}/ladder")
+    async def models_ladder(mix: str, request: Request):
+        body = await body_of(request, ("ladder", "escalation"))
+        return await change("ladder changed", modelcontrol.set_ladder, mix, body.get("ladder"),
+                            body.get("escalation"))
+
+    @app.put("/api/models/endpoints/{name}")
+    async def models_endpoint(name: str, request: Request):
+        # The entry's own fields are checked in modelcontrol: there is none for a key value.
+        body = await body_of(request)
+        try:
+            detail = await asyncio.to_thread(modelcontrol.put_endpoint, runtime.settings, name, body)
+        except (modelcontrol.ControlError, ConfigError) as exc:
+            raise refuse(exc) from exc
+        runtime.forget_mixes()
+        audit.add(runtime.settings.user_id, f"endpoint {detail.pop('action')}", detail)
+        return await models_view()
+
+    @app.delete("/api/models/endpoints/{name}")
+    async def models_endpoint_remove(name: str):
+        return await change("endpoint removed", modelcontrol.remove_endpoint, name)
+
+    @app.put("/api/models/endpoints/{name}/profile")
+    async def models_profile(name: str, request: Request):
+        body = await body_of(request, ("profile",))
+        return await change("profile changed", modelcontrol.set_profile, name, body.get("profile"))
+
+    @app.post("/api/models/reset")
+    async def models_reset(request: Request):
+        await body_of(request, ())
+        return await change("reset to defaults", modelcontrol.reset)
+
+    @app.post("/api/models/guards")
+    async def models_guards(request: Request):
+        nonlocal ceiling
+        body = await body_of(request, ("local_only", "max_cost_usd", "safety"))
+        try:
+            settings, tier, changed = await asyncio.to_thread(modelcontrol.tighten, runtime.settings, ceiling, body)
+        except (modelcontrol.ControlError, ConfigError) as exc:
+            raise refuse(exc) from exc
+        if "local_only" in changed:
+            running = [thread_id for thread_id in manager.tasks if manager.active(thread_id)]
+            if running:
+                # A run keeps the models it started with: none may go on calling another machine.
+                raise fail(409, f"{len(running)} run(s) are under way; stop or pause them, then turn LOCAL_ONLY on",
+                           guard="LOCAL_ONLY")
+            if runtime.settings.mix is None:
+                runtime.ladder_models = [model for endpoint, model in
+                                         zip(runtime.settings.ladder, runtime.ladder_models) if endpoint.is_local]
+        if changed:
+            runtime.settings, ceiling = settings, tier
+            runtime.forget_mixes()
+            audit.add(runtime.settings.user_id, "guard tightened", changed)
+        return {"guards": modelcontrol.guards_view(runtime.settings, ceiling), "changed": changed}
+
+    def named_endpoint(name: str) -> tuple[Endpoint, Any]:
+        """One entry of the models list, with a model that reaches its host only."""
+        from app.llm_factory import guarded_http_client
+        from app.mixes import build_endpoint
+
+        s = runtime.settings
+        try:
+            data = modelcontrol.merged(modelcontrol.read_shipped(s), modelcontrol.read_local(s))
+            if name not in data["models"]:
+                raise fail(404, f"no endpoint {name!r}")
+            # The user asked for a request to this endpoint: this is where its key is read.
+            endpoint = build_endpoint(name, data["models"][name], s.env)
+        except ConfigError as exc:
+            raise refuse(exc) from exc
+        if s.local_only and not endpoint.is_local:
+            raise fail(403, f"LOCAL_ONLY: {endpoint.host!r} is not this machine", guard="LOCAL_ONLY")
+        if s.require_zdr and not endpoint.zdr:
+            raise fail(403, f"--require-zdr: model {name!r} is not marked `zdr: true`", guard="--require-zdr")
+        if name in runtime.models:
+            return endpoint, runtime.models[name]
+        if runtime.model is not None and runtime.given_model:
+            return endpoint, runtime.model
+        key = ("endpoint", s.local_only, endpoint)
+        if key not in runtime._built:
+            runtime._clients[key] = guarded_http_client({endpoint.host}, runtime.transport, s.local_only)
+            runtime._built[key] = build_endpoint_model(endpoint, http_client=runtime._clients[key])
+        return endpoint, runtime._built[key]
+
+    @app.post("/api/models/endpoints/{name}/test")
+    async def models_endpoint_test(name: str, request: Request):
+        from app.server.probe import probe_endpoint
+
+        await body_of(request, ())
+        endpoint, model = named_endpoint(name)
+        result = await probe_endpoint(model)
+        for row in result.values():
+            if isinstance(row, dict) and isinstance(row.get("detail"), str):
+                row["detail"] = scrub_text(row["detail"], [endpoint.api_key])
+        return result
+
+    @app.post("/api/models/endpoints/{name}/qualify")
+    async def models_endpoint_qualify(name: str, request: Request):
+        await body_of(request, ())
+        endpoint, model = named_endpoint(name)
+        return launch_qualify(endpoint, model)
+
+    # --- costs (`architecture.md` A5, `ui.md` U12) ---------------------------
+
+    async def thread_costs_view(info: Any) -> dict[str, Any]:
+        row = await summary(info)
+        snapshot = row.pop("_snapshot")
+        if info.thread_id not in runtime.limit_overrides:
+            runtime.load_thread(info)
+        limits = runtime.limits_for(info.thread_id)
+        parts = costview.breakdown(await runtime.bus.history(info.thread_id))
+        return {
+            "thread_id": info.thread_id, "task": row["task"], "mode": info.mode, "status": row["status"],
+            "active": row["active"], "mix": snapshot.values.get("mix") or info.mix or runtime.settings.mix,
+            "parent": info.parent, **parts,
+            "meter": costview.meter(parts["total"]["usd"], limits.max_cost_usd, row["status"]),
+        }
+
+    @app.get("/api/threads/{thread_id}/costs")
+    async def thread_costs(thread_id: str):
+        return await thread_costs_view(await find(thread_id))
+
+    @app.get("/api/costs")
+    async def costs():
+        user = runtime.settings.user_id
+        rows = []
+        for info in await runtime.threads.all(user):
+            spent = await runtime.threads.spent(info.thread_id)
+            rows.append({"thread_id": info.thread_id, "task": info.task, "mode": info.mode,
+                         "mix": info.mix or runtime.settings.mix, "created": info.created, "parent": info.parent,
+                         "cost": spent, "cost_text": format_cost(spent)})
+        return {"totals": await costview.totals(runtime.threads.db, user),
+                "cap": runtime.settings.limits.max_cost_usd,
+                "threads": sorted(rows, key=lambda r: -r["created"])}
+
+    @app.get("/api/costs/estimate")
+    async def costs_estimate(mode: str = "coding", mix: str = ""):
+        """The projected cost of a run before it starts. An estimate: it is labelled as one."""
+        if mode not in MODES:
+            raise fail(400, f"mode {mode!r}: not available yet")
+        name = check_mix(mix)
+        active = runtime.mix(name)
+        if active is None:
+            slots = {slot: runtime.settings.endpoint for slot in ("planner", "executor", "writer")}
+        else:
+            slots = {slot: active.primary(slot) for slot in ("planner", "executor", "writer")}
+        return await costview.estimate(runtime.threads.db, runtime.settings.user_id, mode,
+                                       active.name if active is not None else None, slots,
+                                       runtime.settings.limits.max_cost_usd)
+
+    # --- compare two threads (a fork against its parent, or two forks) -------
+
+    @app.get("/api/compare")
+    async def compare(a: str, b: str):
+        sides = []
+        for thread_id in (a, b):
+            info = await find(thread_id)
+            row = await summary(info)
+            values = row.pop("_snapshot").values
+            events = await runtime.bus.history(thread_id)
+            calls = [e.data for e in events if e.type == "model_call"]
+            verdicts = [(c.get("refusal") or {}).get("verdict") for c in calls]
+            sides.append({
+                "thread_id": thread_id, "task": row["task"], "mode": info.mode, "status": row["status"],
+                "mix": values.get("mix") or info.mix or runtime.settings.mix,
+                "parent": info.parent, "parent_checkpoint": info.parent_checkpoint,
+                "result": values.get("result"), "error": manager.errors.get(thread_id),
+                "steps": values.get("step_count", 0),
+                "cost": row["cost"], "cost_text": row["cost_text"],
+                "models": sorted({f"{c.get('model')} @ {c.get('host')}" for c in calls}),
+                # Counted from this thread's own model calls, rewound ones included.
+                "refusals": {"calls": len(calls), "soft": verdicts.count("soft"), "hard": verdicts.count("hard"),
+                             "set_aside": sum(1 for e in events if e.type == "refusal" and e.data.get("discarded"))},
+            })
+        return {"a": sides[0], "b": sides[1]}
 
     # --- the built UI ------------------------------------------------------
 

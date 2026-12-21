@@ -15,6 +15,8 @@ export const store = reactive({
   inbox: [] as InboxItem[],
   // Browser notifications are off until the user turns them on with a click.
   notify: false,
+  // The mix a run gets when none is chosen. null: the endpoint from .env.
+  mix: null as string | null,
 })
 
 // The tab title carries the number of items waiting on the user.
@@ -62,7 +64,7 @@ export function initTheme(): void {
 
 export async function start(): Promise<void> {
   try {
-    await openSession()
+    store.mix = await openSession()
     store.signedOut = false
   } catch (error) {
     store.signedOut = error instanceof ApiError && error.status === 401

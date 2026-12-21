@@ -164,12 +164,15 @@ def _profile(name: str, raw: Any, local: bool, supports_prefill: bool) -> Profil
         raise ConfigError(
             f"model {name!r}: a profile applies to self-hosted models only, "
             "and this model is not on this machine")
+    # A key set to null in mixes.local.yaml takes that key out of the shipped profile.
+    raw = {key: value for key, value in raw.items() if value is not None}
     variant = raw.get("system_variant")
     if variant is not None and not isinstance(variant, str):
         raise ConfigError(f"model {name!r}: profile.system_variant must be text")
     prefill = raw.get("prefill") or {}
     if not isinstance(prefill, dict):
         raise ConfigError(f"model {name!r}: profile.prefill maps a role to the start of its reply")
+    prefill = {role: start for role, start in prefill.items() if start is not None}
     for role, start in prefill.items():
         if role not in PREFILL_ROLES:
             raise ConfigError(
@@ -184,9 +187,12 @@ def _profile(name: str, raw: Any, local: bool, supports_prefill: bool) -> Profil
     for key, value in raw.items():
         if key not in ("system_variant", "prefill", "sampling"):
             sampling[key] = value  # temperature, top_p and others, written at the top level
+    sampling = {key: value for key, value in sampling.items() if value is not None}
     for key, value in sampling.items():
         if isinstance(value, (dict, list)):
             raise ConfigError(f"model {name!r}: profile.{key} must be a single value")
+    if not (variant or "").strip() and not sampling and not prefill:
+        return None  # every key was taken out
     return Profile((variant or "").strip() or None, tuple(sorted(sampling.items())), tuple(sorted(prefill.items())))
 
 
@@ -333,11 +339,17 @@ def resolve_mix(
     require_zdr: bool = False,
     role_models: Mapping[str, str] | None = None,
     qualifications: Mapping[str, dict[str, Any]] | None = None,
+    data: Mapping[str, Any] | None = None,
 ) -> ActiveMix:
-    """Read one mix and apply every guard to it."""
+    """Read one mix and apply every guard to it.
+
+    `data` is the file's content when the caller already holds it (the Models
+    page checks a change before it is written); otherwise the file is read.
+    """
     if name in LATER_MIXES:
         raise NotAvailableYet(f"--mix {name}")
-    data = load_mix_file(path)
+    if data is None:
+        data = load_mix_file(path)
     models, mixes = data["models"], data["mixes"]
     if name not in mixes:
         raise ConfigError(f"no mix {name!r} in {path} (there: {', '.join(mixes) or 'none'})")

@@ -73,11 +73,10 @@ async def test_p03_d03_new_run_form_starts_a_coding_run_and_labels_later_options
         await page.get_by_test_id("new-run").click()
         await expect(page).to_have_url(view.base + "/new")
 
-        # Options that are not built yet are shown, disabled, with their phase.
+        # Every option of the form is built now, so none is shown as arriving later.
         # (Research arrived in Phase 7, Writing, the custom policy, Style and
-        # Source thread in Phase 8; they are tested in tests/phase07 and tests/phase08.)
-        later = await page.get_by_test_id("later-option").all_inner_texts()
-        assert [" ".join(t.split()) for t in later] == ["Mix arrives in Phase 9"]
+        # Source thread in Phase 8, the mix in Phase 10; see those phases' tests.)
+        await expect(page.get_by_test_id("later-option")).to_have_count(0)
         # The server was started with `sandboxed`: the looser tier cannot be picked.
         autonomous = page.locator('[data-testid="safety-option"][data-value="autonomous"]').get_by_role("radio")
         await expect(autonomous).to_have_attribute("aria-disabled", "true")

@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
-CURRENT_PHASE = 9
+CURRENT_PHASE = 10
 
 
 class ConfigError(Exception):

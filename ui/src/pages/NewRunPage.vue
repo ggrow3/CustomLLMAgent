@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
-import { api, ApiError } from '../api'
+import { api, ApiError, type Estimate, type MixOption } from '../api'
 import { refreshThreads } from '../store'
 
 interface Option { value: string; label: string; phase: number | null }
@@ -18,6 +18,8 @@ interface Options {
   style_error: string | null
   custom_policy: { rules: string[]; error: string | null; file: string }
   source_threads: { value: string; label: string; mode: string }[]
+  mixes: MixOption[]
+  default_mix: string | null
 }
 interface Row { id: string; name: string; ok: boolean; detail: string; fix: string }
 
@@ -32,7 +34,24 @@ const error = ref('')
 const starting = ref(false)
 const form = reactive({
   task: '', mode: 'coding', safety: 'safe', content_policy: 'open', confirm: '', style: '', from_thread: '',
+  mix: '',
 })
+// What a run on the chosen mix is likely to cost. Asked of the server; shown as an estimate.
+const estimate = ref<Estimate | null>(null)
+const chosenMix = computed(() => options.value?.mixes.find((m) => m.value === form.mix) ?? null)
+async function loadEstimate(): Promise<void> {
+  estimate.value = null
+  if (!chosenMix.value?.available) return
+  const asked = `${form.mode}|${form.mix}`
+  try {
+    const got = await api<Estimate>(
+      `/api/costs/estimate?mode=${encodeURIComponent(form.mode)}&mix=${encodeURIComponent(form.mix)}`)
+    if (asked === `${form.mode}|${form.mix}`) estimate.value = got
+  } catch {
+    estimate.value = null // the start button reports what is wrong with the mix
+  }
+}
+watch(() => [form.mode, form.mix], loadEstimate)
 const styleOptions = computed(() => (options.value?.styles ?? []).map((s) => ({
   value: s.value, label: s.description ? `${s.label}: ${s.description}` : s.label,
 })))
@@ -61,6 +80,7 @@ const PROMPTS: Record<string, string> = {
 }
 const canStart = computed(
   () => !blocked.value && !starting.value && form.task.trim().length > 0 && !policyBroken.value &&
+    (!form.mix || !!chosenMix.value?.available) &&
     (form.safety !== 'autonomous' || form.confirm === 'autonomous'),
 )
 
@@ -73,6 +93,7 @@ async function load(): Promise<void> {
     ])
     options.value = opts
     form.style = opts.default_style ?? ''
+    form.mix = opts.default_mix ?? ''
     rows.value = health.rows
     // Every row a mode needs; the server lists the ones failing now.
     needs.value = Object.fromEntries(Object.entries(health.blocking).map(([mode, ids]) => [mode, ids]))
@@ -89,7 +110,7 @@ async function submit(): Promise<void> {
   starting.value = true
   try {
     const result = await api<{ thread_id: string }>('/api/threads', 'POST', {
-      ...form, style: form.mode === 'writing' ? form.style : null,
+      ...form, mix: form.mix || null, style: form.mode === 'writing' ? form.style : null,
       from_thread: takesBrief.value ? form.from_thread || null : null,
     })
     await refreshThreads()
@@ -155,6 +176,27 @@ onMounted(load)
           </span>
           <span v-else class="hint">Optional: start from the brief of a finished Research run.</span>
         </div>
+        <div v-if="options.mixes.length" class="field" data-testid="mix-field">
+          <label for="mix">Model mix</label>
+          <select id="mix" v-model="form.mix" class="native" data-testid="mix-select">
+            <option v-if="!options.default_mix" value="">The endpoint from .env</option>
+            <option v-for="mix in options.mixes" :key="mix.value" :value="mix.value" :disabled="!mix.available">
+              {{ mix.label }}{{ mix.default ? ' (default)' : '' }}{{ mix.free ? ' · free' : mix.paid ? ' · paid' : '' }}{{
+                mix.available ? '' : ' · unavailable' }}
+            </option>
+          </select>
+          <span v-if="chosenMix && !chosenMix.available" class="hint" role="alert" data-testid="mix-error">
+            {{ chosenMix.error }}
+          </span>
+          <span v-else-if="estimate" class="hint" data-testid="run-estimate" :data-paid="estimate.paid">
+            {{ estimate.text }}
+            <template v-if="estimate.paid && estimate.cap !== null"> The run stops at the cost cap of ${{ estimate.cap }}.</template>
+            <template v-else-if="estimate.paid"> No cost cap is set (MAX_COST_USD).</template>
+          </span>
+          <span class="hint">
+            Which model serves each role. Edit the mixes on the <RouterLink to="/models">Models page</RouterLink>.
+          </span>
+        </div>
         <div class="field">
           <span id="safety-label" class="label">Safety tier</span>
           <div class="choices" role="radiogroup" aria-labelledby="safety-label">
@@ -214,7 +256,7 @@ onMounted(load)
             </small>
           </div>
         </div>
-        <div class="field">
+        <div v-if="options.later.length" class="field">
           <span class="label">Later options</span>
           <div class="choices">
             <q-chip v-for="item in options.later" :key="item.name" outline square disable

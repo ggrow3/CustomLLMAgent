@@ -9,6 +9,7 @@ export interface TreeThread {
   parent: string | null
   parent_checkpoint: string | null
   task: string | null
+  mix?: string | null
 }
 
 // The thread's family: its root and every fork, laid out left to right.

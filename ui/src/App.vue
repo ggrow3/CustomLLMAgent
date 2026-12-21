@@ -31,6 +31,10 @@ function toggleTheme(): void {
   <div v-else class="shell">
     <header class="statusbar" data-testid="status-bar">
       <RouterLink to="/" class="brand">Agent</RouterLink>
+      <RouterLink to="/models" class="mixchip" data-testid="active-mix"
+        :title="open?.detail ? 'The model mix this thread runs on' : 'The model mix a new run gets by default'">
+        <span class="k">mix</span><b>{{ (open?.detail ? open.detail.mix : store.mix) ?? '.env endpoint' }}</b>
+      </RouterLink>
       <GuardBar v-if="open" :view="open" />
       <span class="spacer" />
       <RunControls v-if="open && current" :handle="current" />
@@ -39,6 +43,8 @@ function toggleTheme(): void {
         <q-badge v-if="store.inbox.length" color="negative" rounded data-testid="inbox-count"
           :aria-label="`${store.inbox.length} items waiting on you`">{{ store.inbox.length }}</q-badge>
       </RouterLink>
+      <RouterLink to="/models" data-testid="nav-models">Models</RouterLink>
+      <RouterLink to="/costs" data-testid="nav-costs">Costs</RouterLink>
       <RouterLink to="/memory" data-testid="nav-memory">Memory</RouterLink>
       <RouterLink to="/health" data-testid="nav-health">Health</RouterLink>
       <RouterLink to="/settings" data-testid="nav-settings">Settings</RouterLink>

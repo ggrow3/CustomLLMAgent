@@ -10,6 +10,9 @@ import NewRunPage from './pages/NewRunPage.vue'
 import HealthPage from './pages/HealthPage.vue'
 import InboxPage from './pages/InboxPage.vue'
 import MemoryPage from './pages/MemoryPage.vue'
+import ModelsPage from './pages/ModelsPage.vue'
+import CostsPage from './pages/CostsPage.vue'
+import ComparePage from './pages/ComparePage.vue'
 import SettingsPage from './pages/SettingsPage.vue'
 import ThreadPage from './pages/ThreadPage.vue'
 import { initTheme, start } from './store'
@@ -22,6 +25,9 @@ const router = createRouter({
     { path: '/health', component: HealthPage },
     { path: '/inbox', component: InboxPage },
     { path: '/memory', component: MemoryPage },
+    { path: '/models', component: ModelsPage },
+    { path: '/costs', component: CostsPage },
+    { path: '/compare', component: ComparePage },
     { path: '/settings', component: SettingsPage },
     { path: '/threads/:id', component: ThreadPage, props: true },
     { path: '/:rest(.*)', redirect: '/' },

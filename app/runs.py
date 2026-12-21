@@ -25,7 +25,7 @@ from app.graphs.common import HandoffError, read_brief
 from app.policy import custom_rules
 from app.styles import pick_style
 from app.redact import scrub_text
-from app.graphs.coding import Runtime, validate_decisions
+from app.graphs.coding import RUN_MIXES, Runtime, validate_decisions
 from app.snapshots import snapshot as take_snapshot
 from app.state import initial_state
 from app.workspace import validate_id
@@ -189,6 +189,35 @@ async def run_thread(
 
     Returns the final state values, with the reported status.
     """
+    # The mixes are resolved once for this drive of the thread. A change made
+    # on the Models page meanwhile applies from the next start or resume.
+    pinned = RUN_MIXES.set({})
+    try:
+        return await _run_thread(
+            runtime, graph, thread_id, task=task, resume=resume, approver=approver, workspace=workspace,
+            safety=safety, content_policy=content_policy, pause_requested=pause_requested, mode=mode,
+            style=style, from_thread=from_thread, mix=mix)
+    finally:
+        RUN_MIXES.reset(pinned)
+
+
+async def _run_thread(
+    runtime: Runtime,
+    graph: Any,
+    thread_id: str,
+    *,
+    task: str | None,
+    resume: bool,
+    approver: Approver | None,
+    workspace: Path | None,
+    safety: str | None,
+    content_policy: str | None,
+    pause_requested: Callable[[], bool],
+    mode: str,
+    style: str | None,
+    from_thread: str | None,
+    mix: str | None,
+) -> dict[str, Any]:
     validate_id(thread_id, "thread id")
     config = thread_config(thread_id)
     snapshot = await graph.aget_state(config)
@@ -374,12 +403,15 @@ class RunManager:
         self.tasks[thread_id] = asyncio.create_task(body(), name=f"run-{thread_id}")
 
     async def start(self, thread_id: str, task: str, *, safety: str, content_policy: str,
-                    mode: str = "coding", style: str | None = None, from_thread: str | None = None) -> None:
+                    mode: str = "coding", style: str | None = None, from_thread: str | None = None,
+                    mix: str | None = None) -> None:
         if (await self.graph.aget_state(thread_config(thread_id))).values:
             raise UsageError(f"thread {thread_id!r} already exists")
         check_start(self.runtime, mode, content_policy, style, from_thread)
+        if mix is not None:
+            self.runtime.mix(mix)  # ConfigError here, before a task exists, when a guard refuses the mix
         self._spawn(thread_id, task=task, safety=safety, content_policy=content_policy, mode=mode,
-                    style=style, from_thread=from_thread, approver=self._approver(thread_id))
+                    style=style, from_thread=from_thread, mix=mix, approver=self._approver(thread_id))
 
     async def revise(self, thread_id: str, content: str | None, note: str | None) -> None:
         """Start the next revision of a Writing thread from the user's edit and note."""

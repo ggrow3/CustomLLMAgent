@@ -103,6 +103,12 @@ class ThreadStore:
             await self._db.close()
             self._db = None
 
+    @property
+    def db(self) -> aiosqlite.Connection:
+        """The open connection, for read-only reports over threads and their events."""
+        assert self._db is not None, "ThreadStore is not open"
+        return self._db
+
     async def set_control(self, thread_id: str, control: str | None) -> None:
         assert self._db is not None
         await self._db.execute("UPDATE threads SET control = ? WHERE thread_id = ?", (control, thread_id))
