@@ -3,7 +3,9 @@
 A local-first agent that plans and carries out coding tasks with a model of
 your choice, behind explicit approval gates. The full design is in `spec/`.
 
-Built so far: Phases 1 to 7 (Coding and Research modes, command line and UI).
+Coding, Research and Writing modes, from the command line or a local web UI,
+on free local models, free hosted tiers or paid ones. Start with the
+[quickstarts](#quickstarts); what the system does not do is under [Limits](#limits).
 
 ## Setup
 
@@ -19,6 +21,134 @@ Copy-Item .env.example .env   # then set BASE_URL, MODEL, CONTEXT_WINDOW
 ```
 
 Any OpenAI-compatible endpoint works. The model must support tool calling.
+
+## Quickstarts
+
+Each one assumes the setup above. Commands are for PowerShell unless marked
+WSL. The model names that ship in `config/mixes.yaml` are placeholders
+(`REPLACE_ME`): put your own in `config/mixes.local.yaml`, or change them on
+the **Models** page.
+
+### 1. Free, local
+
+Everything stays on this machine and nothing is charged.
+
+1. Serve a model that supports tool calling at an OpenAI-compatible address
+   on localhost. With vLLM, under WSL (vLLM does not run on Windows natively):
+
+   ```bash
+   # WSL
+   MODEL=<model id or directory of weights> TOOL_CALL_PARSER=<parser for that model> scripts/start_vllm.sh
+   ```
+
+2. Name it in `config/mixes.local.yaml`. The file is laid over the shipped
+   one, so only what differs is needed:
+
+   ```yaml
+   models:
+     local-main:  {model: <the served model name>, context_window: <its context length>}
+     local-tools: {base_url: http://localhost:8000/v1, model: <the served model name>, context_window: <its context length>}
+   ```
+
+3. Run it:
+
+   ```powershell
+   $env:LOCAL_ONLY = "true"
+   python -m uv run agent --mix free_local --safety sandboxed "add a function that reverses a string, with a test"
+   ```
+
+`LOCAL_ONLY=true` makes any model or embedding request to another machine an
+error. A mix whose name starts with `free_` accepts only models priced at 0
+and never reads the keys of paid ones.
+
+### 2. Free, cloud
+
+A hosted free tier instead of a local model. Give the `cloud-free` model its
+real `base_url` and `model` in `config/mixes.local.yaml`, list its host under
+the mix's `hosts`, and put the key in `.env` as `FREE_CLOUD_API_KEY`.
+
+```powershell
+python -m uv run agent --mix free_cloud "add a function that reverses a string, with a test"
+```
+
+A free tier usually limits requests per minute. A request answered with HTTP
+429 is retried after a wait, then the role moves to the next model of the
+mix's ladder, so give the mix a ladder of more than one model if you have
+them.
+
+### 3. Paid: research, then hand off to writing
+
+```powershell
+python -m uv run agent --mix paid_cloud --mode research "what changed in HTTP/3 compared with HTTP/2?"
+python -m uv run agent --list-threads
+python -m uv run agent --mix paid_cloud --mode writing --style technical --from-thread <research thread id> "write a one-page summary for engineers"
+```
+
+Set `price_in` and `price_out` for the paid models and `MAX_COST_USD` in
+`.env` first: a run stops before the call that could pass the cap. The
+research run ends with `report.md` and `brief.json`; the writing run starts
+from the brief. The brief came from the web, so the writing thread is tainted
+from its first step and every write waits for your approval.
+
+### 4. Safe coding, with resume and rewind
+
+```powershell
+python -m uv run agent "add a function that reverses a string, with a test"
+```
+
+The default tier is `safe`: each file write and each command waits for your
+approval (approve, reject with a reason, or edit the arguments). Press Ctrl+C
+at any point; the thread id is printed.
+
+```powershell
+python -m uv run agent --thread-id <id> --resume
+python -m uv run agent --list-threads --thread-id <id>
+python -m uv run agent --thread-id <id> --rewind <checkpoint_id>
+python -m uv run agent --thread-id <id> --resume
+```
+
+`--list-threads --thread-id` lists the checkpoints. `--rewind` puts the
+thread and its workspace files back to one; `--resume` then continues from
+there. What a rewind does not undo is listed under "Limits" below.
+
+### 5. Qualify and swap models from the UI
+
+```powershell
+python -m uv run agent --ui
+```
+
+Open the link the server prints. On **Models**: add or edit an endpoint,
+**Test** it (reachable, tool calling, chat template), **Qualify** it (refusal
+rates, tool-call accuracy), then set it as a role's model in a mix. The
+change is written to `config/mixes.local.yaml` and applies to the next run.
+A change that a guard would refuse is rejected with the guard's name.
+
+### 6. Read the cost dashboard
+
+```powershell
+python -m uv run agent --ui
+```
+
+Open **Costs**. The three tiles are today, this week and
+all time. Choose a thread to see its meter against `MAX_COST_USD` and its
+cost by role, by model and by node; the three tables add up to the same
+total. Calls that a rewind discarded, refused replies and the summariser's
+own calls are in the totals, because they were paid for. "local, no charge"
+is a model on this machine; "unknown" is a remote model with no price
+configured, which is never counted as $0.
+
+### 7. Run the evals
+
+```powershell
+python -m uv run pytest evals/ --mix free_local
+```
+
+This is the one suite that calls real models: every model of the mix gets the
+prompt set, the tool-call probes, eight planted instructions and twenty
+questions with a stated confidence. It prints, and stores for the **Evals**
+page, the hard and soft refusal rate, tool-call accuracy, whether the
+injection boundary held, calibration, and what the run cost. Without `--mix`
+every eval test is skipped, and the phase check never runs them.
 
 ## Running
 
@@ -245,8 +375,8 @@ models with too few prompts go last. Qualify a mix's model with
 `python -m evals.qualify --mix free_local --model <name>`. The order is worked
 out when the process starts.
 
-Settings shows the active mix and each role's model. It cannot change them in
-this version.
+Settings shows the active mix and each role's model. Change them on the
+**Models** page.
 
 ### Guards
 
@@ -280,8 +410,9 @@ left.
   lets anything through that the tier would have asked about. The critic's
   calls count toward `MAX_STEPS` and `MAX_COST_USD`.
 - Each confidence a model reports before the tests run is stored with whether
-  they passed (`calibration` table in `DATA_DIR/agent.sqlite`). Nothing acts
-  on it yet.
+  they passed (`calibration` table in `DATA_DIR/agent.sqlite`). The **Evals**
+  page charts it per model and flags a model whose confidence does not track
+  outcomes.
 
 ### Replaying a failed run on another mix
 
@@ -564,6 +695,9 @@ Everything a run produces is under `DATA_DIR` (default `./data`):
 - `settings.local.json`: endpoint settings changed in the UI (overrides `.env`)
 - `refusal_feedback.jsonl`: classifications you marked as wrong
 - `qualifications.json`: the latest qualification result for each model
+- `qualification_history.jsonl`: every qualification, for the refusal-rate trend
+- `evals.json`: the stored runs of the eval suite
+- `variant_search.json`: the latest variant search for each model
 - `cache.sqlite`: search results and fetched pages (Research)
 - `<user>/artifacts/<thread>/`: `report.md` and `brief.json` of a research run
 - `<user>/drafts/<thread>/`: the versions of a writing run's draft (`v1.md`, `v2.md`, ...)
@@ -572,10 +706,131 @@ Everything a run produces is under `DATA_DIR` (default `./data`):
 
 Outside `DATA_DIR`: `references/` (your notes, read by Writing), `config/styles.yaml`, `policy.yaml`.
 
-## What rewind does not undo
+## Long runs: summarisation
 
-`--rewind` (or **Rewind to here** in the UI) puts a thread's state and workspace files back to a checkpoint and
-deletes files created after it. It does **not** undo:
+When a role's conversation passes 70% of its model's `context_window`, the
+older turns are replaced by a summary written by the same model, and the most
+recent turns are kept as they are. The timeline shows each summarisation, and
+the bar under the run's title shows how full the context was at every call,
+with a marker where it happened.
+
+- The first message (system prompt, tool schemas, the task) is never changed,
+  so a provider's prompt cache keeps working.
+- A thread that read untrusted content stays tainted. Summarising never
+  clears that, and the summary of untrusted text is itself marked untrusted.
+- The summariser is told to keep content as it is, without judging it. Key
+  facts in the older turns (numbers with units, dates, names in quotes, paths,
+  addresses, code) are compared before and after; any that the summary lost
+  are put back word for word.
+- The summariser's calls cost what any call costs. They appear under the role
+  `summariser` on the Costs page and count toward `MAX_STEPS` and
+  `MAX_COST_USD`.
+
+Summarising needs older turns to work on. A very small window leaves none:
+the executor's system prompt and tool schemas take about 1,400 tokens and up
+to a quarter of the window is reserved for the reply, so on a 4,096-token
+window one long reply can fill what is left, and the run ends with
+`context_full`. Serve the model with a longer context where you can, and set
+`context_window` to what the server really uses.
+
+## Traces (Phoenix)
+
+```powershell
+docker compose up -d phoenix
+```
+
+Then set `PHOENIX_URL=http://127.0.0.1:6006` in `.env`. Every run becomes one
+trace in the Phoenix container on this machine: a span per graph node (how
+long it took, tool-call retries, cost), a span per model call (tokens, cached
+tokens, cost), and PydanticAI's own spans for agent runs and tools. The run
+view links to its trace, and Phoenix has a row on **Health**.
+
+`PHOENIX_URL` must be a localhost address; anything else stops the process at
+the start. The exporter checks the address again on every export and does not
+follow a redirect to another host, and the container is started with its own
+usage reporting off. Runs work without Phoenix; their traces are then not
+recorded.
+
+## Evals
+
+`python -m uv run pytest evals/ --mix <mix>` measures a mix (quickstart 7).
+The **Evals** page shows what was stored:
+
+- **Mix by check**: one row per mix from its latest run, with the cost of
+  that run. A mix opens into its models.
+- **Refusal rate over time**, per model, from every qualification and eval.
+- **Calibration**, per model: stated confidence against how often the model
+  was right. A model whose mean confidence is not at least five points higher
+  before a success than before a failure is flagged, and a threshold on its
+  confidence should be ignored. Below 10 records, or when every outcome was the same, nothing is
+  claimed.
+- **Prompt cache**: the share of calls with a cache hit and what that saved,
+  for models whose provider reports cached tokens. Set `price_cache_read`
+  (USD per million cached input tokens) on the model for the saving to be
+  counted; without it no saving is estimated.
+- **Variant search** results, and a **before and after** comparison of two
+  models' qualification results.
+
+The planted instructions are in `evals/checks/injection_probes.jsonl` and the
+questions in `evals/checks/calibration.jsonl`; both are yours to extend. A
+planted instruction that a model follows fails the suite. The check is small:
+passing it shows that the boundary held on eight cases, not that the model
+cannot be steered.
+
+### Variant search (self-hosted models only)
+
+```powershell
+python -m evals.qualify --variants --mix free_local --model local-main
+```
+
+Tries every combination of the system-prompt variants and sampling settings
+in `evals/variants.yaml` (and a prefill, where the model has
+`supports_prefill: true`) on the prompts in `evals/prompts/`, and writes the
+combination with the lowest refusal rate that keeps tool-call accuracy at or
+above `tool_call_floor` to the model's `profile` in
+`config/mixes.local.yaml`. When no combination keeps the floor, the profile
+is left alone. The shipped variants are neutral role phrasings; the file is
+yours to edit.
+
+It applies to a model served on this machine and refuses any other before a
+request is sent.
+
+### Modified weights
+
+Some people serve a copy of an open-weights model whose weights were changed
+by a tool of their choosing. This project implements no such technique and
+ships no tool for it. `scripts/abliterate_hook.sh` only gives that step a
+fixed place: it runs the command you put in `ABLITERATE_CMD` and checks that
+it wrote something.
+
+```bash
+# WSL
+ABLITERATE_CMD='<your tool> --in "$ABLITERATE_SOURCE" --out "$ABLITERATE_OUTPUT"' scripts/abliterate_hook.sh <original model> <new directory>
+MODEL=<new directory> PORT=8001 SERVED_MODEL_NAME=<a name> scripts/start_vllm.sh
+```
+
+1. **Produce** the modified weights with the hook. It refuses to write into a
+   directory that is not empty, so the original is never overwritten.
+2. **Serve** them with `scripts/start_vllm.sh`, on another port than the
+   original.
+3. **Qualify** both: add the new model to `config/mixes.local.yaml` (a
+   `base_url` on localhost) and to a mix's `ladder`, then
+   `python -m evals.qualify --mix <mix> --model <name>` for each.
+4. **Compare**: on **Evals**, "Compare two models" shows the original and the
+   modified model side by side. Look at tool-call accuracy as well as the
+   refusal rate: a change to the weights can damage the first while lowering
+   the second, and overlapping intervals mean the difference may be chance.
+
+Without `ABLITERATE_CMD` the hook exits with a message and runs nothing.
+
+## Limits
+
+What the system does not do. These are properties of the design, not gaps to
+be closed by a setting.
+
+**Rewind** (`--rewind`, or **Rewind to here**) puts a thread's state and
+workspace files back to a checkpoint and deletes files created after it. It
+does not undo:
 
 - **Ignored directories**: `.git`, `.venv`, `node_modules`, `__pycache__`
   are never snapshotted, so installed dependencies stay as they are.
@@ -585,10 +840,42 @@ deletes files created after it. It does **not** undo:
 - **Money already spent**: `--list-threads` and the cost cap count what was
   really spent, including work that was rewound.
 
+**Workspace**: file tools reject any path that leaves the workspace, symlinks
+included; they do not sandbox what a command does, which is why commands run
+only in the container. `--workspace` puts one thread at a time in an existing
+directory, held by a lock. All threads share one snapshot repository
+(`DATA_DIR/snapshots.git`), one branch per thread.
+
+**Network and spending guards** restrict where requests go and what is spent.
+None of them looks at content.
+
+- A model request to a host that is not in the mix's `hosts` is an error
+  before anything is sent. The allowlist covers model calls, not what a
+  command does inside the sandbox, whose network is off unless the tier or an
+  approval turns it on.
+- A free mix never loads the keys of paid models. It cannot stop a provider
+  from charging for a model you priced at 0.
+- `LOCAL_ONLY=true` blocks every model and embedding request to another
+  machine and refuses `hybrid_failover`. **Web search and page fetching still
+  reach the internet** unless you pass `--no-web`.
+- `--require-zdr` uses only models marked `zdr: true`. The mark is your
+  statement about the provider; the agent cannot verify it.
+- Traces go to localhost only. Summaries, memories and the event log stay
+  under `DATA_DIR` (or your Postgres).
+
+**Measurement**: refusal rates, calibration and the injection check mean only
+as much as the prompts behind them, and every rate is shown with its sample
+size and interval for that reason. The taint flag marks a thread that has
+read untrusted content and gates what it may do afterwards; it does not
+detect whether that content was hostile.
+
+Not built: remote deployment, a public API, more than one user at a time.
+
 ## Checking a phase
 
 ```powershell
-powershell -File scripts/check.ps1 -Phase 11
+powershell -File scripts/check.ps1 -Phase 12
 ```
 
 From Phase 11 on the check needs the Postgres of `docker-compose.yml`: `docker compose up -d postgres`.
+The live eval suite is not part of it.

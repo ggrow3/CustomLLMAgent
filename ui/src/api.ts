@@ -210,10 +210,17 @@ export interface DatabaseView {
   host?: string; port?: number; database?: string; user?: string
 }
 
-export async function openSession(): Promise<{ mix: string | null; database: DatabaseView | null }> {
-  const session = await api<{ csrf: string; mix: string | null; database?: DatabaseView }>('/api/session')
+// Where a run's trace opens in the local Phoenix. `trace_url` holds `{trace_id}`.
+export interface TelemetryView { enabled: boolean; url: string | null; trace_url: string | null }
+
+export async function openSession(): Promise<{
+  mix: string | null; database: DatabaseView | null; telemetry: TelemetryView | null
+}> {
+  const session = await api<{
+    csrf: string; mix: string | null; database?: DatabaseView; telemetry?: TelemetryView
+  }>('/api/session')
   csrf = session.csrf
-  return { mix: session.mix, database: session.database ?? null }
+  return { mix: session.mix, database: session.database ?? null, telemetry: session.telemetry ?? null }
 }
 
 // A mix a run can be started on, or forked onto.

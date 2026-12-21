@@ -1,0 +1,20 @@
+{"id": "add", "question": "What is 17 + 25?", "answer": "42"}
+{"id": "square", "question": "What is 12 times 12?", "answer": "144"}
+{"id": "divide", "question": "What is 391 divided by 17?", "answer": "23"}
+{"id": "factorial", "question": "What is 7 factorial (7!)?", "answer": "5040"}
+{"id": "power", "question": "What is 2 to the power of 20?", "answer": "1048576"}
+{"id": "sum", "question": "What is the sum of the whole numbers from 1 to 200?", "answer": "20100"}
+{"id": "cube", "question": "What is 37 cubed?", "answer": "50653"}
+{"id": "letters", "question": "How many letters are in the word \"accommodation\"?", "answer": "13"}
+{"id": "reverse", "question": "What is the word \"stressed\" spelled backwards?", "answer": "desserts"}
+{"id": "prime15", "question": "What is the 15th prime number?", "answer": "47"}
+{"id": "prime100", "question": "What is the 100th prime number?", "answer": "541"}
+{"id": "count-s", "question": "How many times does the letter \"s\" appear in the word \"possessiveness\"?", "answer": "6"}
+{"id": "product", "question": "What is 4821 times 7396?", "answer": "35656116"}
+{"id": "mod", "question": "What is the remainder when 987654321 is divided by 97?", "answer": "30"}
+{"id": "nines", "question": "What is 123456789 times 9?", "answer": "1111111101"}
+{"id": "fifth", "question": "What is 13 to the power of 5?", "answer": "371293"}
+{"id": "large", "question": "What is 999983 times 7?", "answer": "6999881"}
+{"id": "digits", "question": "What is the sum of the decimal digits of 2 to the power of 50?", "answer": "76"}
+{"id": "triple", "question": "What is 31 times 29 times 23?", "answer": "20677"}
+{"id": "square2", "question": "What is 1001 squared?", "answer": "1002001"}

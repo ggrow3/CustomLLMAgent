@@ -56,6 +56,7 @@ from app.llm_factory import Budget, ContextFull, GuardedModel, model_judge, stre
 from app.safety import StepLimitExceeded, decide
 from app.sandbox import Sandbox
 from app.snapshots import snapshot, tree_of
+from app.telemetry import note_tool_retry, traced
 from app.state import (
     AgentState,
     empty_cost,
@@ -416,16 +417,19 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
                     steps = list(output.steps)
                 except Exception:  # noqa: BLE001 - a reply with no list in it is one step
                     output, steps = None, [accepted["text"].strip()]
+            compact = shared.compactor(state, thread_id, budgets, len(earlier or []))
             while steps is None:
                 budget = await budget_for(state, thread_id, "planner", pos, lambda: update.get("reroutes", 0))
                 budgets.append(budget)
+                compact.use(budget, "planner", pos)
                 planner = build_planner(
                     GuardedModel(shared.ladder(state, "planner")[pos][1], budget), runtime.policy_for(thread_id),
                     limits.max_tool_retries, assess,
                 )
                 try:
                     result = await planner.run(
-                        prompt, message_history=earlier, event_stream_handler=stream_handler(budget))
+                        prompt, message_history=earlier, event_stream_handler=stream_handler(budget),
+                        capabilities=compact.caps)
                     # Coverage (M7): an item the user asked for is never dropped.
                     attempt = 0
                     while True:
@@ -446,6 +450,7 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
                         steps = None
                         result = await planner.run(
                             coverage.retry_prompt(left_out, assess), message_history=result.all_messages(),
+                            capabilities=compact.caps,
                             event_stream_handler=stream_handler(budget))
                     update["histories"] = next_history(state, "planner", result.all_messages())
                 except Exception as exc:  # noqa: BLE001 - a refusal is handled; anything else goes up
@@ -564,6 +569,8 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
         if not history:
             # The first executor message is preceded by the context message (A12).
             messages = shared.head(state, system_prompt("executor", runtime.policy_for(thread_id), assess)) or []
+        compact = shared.compactor(state, thread_id, budgets, len(history), peers=together)
+        track = compact.track
         try:
             if accepted:
                 # The user took the set-aside reply as it is: it becomes the
@@ -576,6 +583,7 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
                 budget = await budget_for(state, thread_id, "executor", pos, lambda: update.get("reroutes", 0),
                                           peers=together)
                 budgets.append(budget)
+                compact.use(budget, "executor", pos)
                 if assess:
                     budget.before_request = meta.check_before_request
                 executor = build_executor(
@@ -588,6 +596,7 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
                 )
                 try:
                     with capture_run_messages() as captured:
+                        compacted_before = track.compacted
                         try:
                             while True:
                                 result = await executor.run(
@@ -596,6 +605,7 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
                                     deferred_tool_results=results,
                                     deps=deps,
                                     event_stream_handler=stream_handler(budget),
+                                    capabilities=compact.caps,
                                 )
                                 messages = result.all_messages()
                                 if not isinstance(result.output, DeferredToolRequests):
@@ -615,7 +625,7 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
                         except Exception:
                             # Keep what happened before the stop, including tool calls
                             # that already ran.
-                            if len(captured) > len(messages):
+                            if len(captured) > len(messages) or track.compacted > compacted_before:
                                 messages = list(captured)
                             raise
                     break
@@ -630,7 +640,7 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
                     if not isinstance(refused, RateLimited):
                         messages = _drop_reply(messages)
                         prompt, results = None, None
-                    elif len(messages) > len(history):
+                    elif track.grew(messages):
                         prompt, results = None, None  # the prompt is already in the conversation
                     retry_at = await handle_refusal(thread_id, state, refused.info, update, refused)
                     if retry_at is None:
@@ -643,9 +653,13 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
                 update["result"] = str(exc)
             # Stuck: the step ends here and the Monitor decides what follows.
 
-        if len(messages) > len(history):
+        if track.grew(messages):
             update["histories"] = next_history(state, "executor", messages)
-        update["tool_retries"] = _count_retries(messages[len(history):])
+        update["tool_retries"] = track.lost_retries + _count_retries(track.new(messages))
+        for message in track.new(messages):
+            for part in message.parts:
+                if part.part_kind == "retry-prompt" or getattr(part, "retry", None):
+                    note_tool_retry(getattr(part, "tool_name", None), str(getattr(part, "content", "")))
         update |= spend(budgets)
         if deps.taint_sources:
             update["tainted_by_untrusted"] = True
@@ -1032,19 +1046,19 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
         return "Execute" if state.get("verify_feedback") else "Reflect"
 
     graph = StateGraph(AgentState)
-    graph.add_node("RecallMemory", recall_memory)
-    graph.add_node("Plan", plan)
-    graph.add_node("Execute", execute)
-    graph.add_node("ApprovalGate", approval_gate)
-    graph.add_node("TestAndVerify", test_and_verify)
-    graph.add_node("Reflect", reflect)
+    graph.add_node("RecallMemory", traced("RecallMemory", recall_memory))
+    graph.add_node("Plan", traced("Plan", plan))
+    graph.add_node("Execute", traced("Execute", execute))
+    graph.add_node("ApprovalGate", traced("ApprovalGate", approval_gate))
+    graph.add_node("TestAndVerify", traced("TestAndVerify", test_and_verify))
+    graph.add_node("Reflect", traced("Reflect", reflect))
     # The pause for a question. The Monitor uses it when a run is stuck; a
     # refusal with no model left to try uses it in every mode.
-    graph.add_node("AskHuman", ask_human)
+    graph.add_node("AskHuman", traced("AskHuman", ask_human))
     graph.add_edge(START, "RecallMemory")
     graph.add_conditional_edges("RecallMemory", after_recall, ["Plan", END])
     if assess:
-        graph.add_node("Monitor", monitor)
+        graph.add_node("Monitor", traced("Monitor", monitor))
         graph.add_conditional_edges("Plan", after_plan, ["Execute", "Monitor", "AskHuman", END])
         graph.add_conditional_edges("Execute", after_execute_monitored, ["Monitor", END])
         graph.add_conditional_edges(

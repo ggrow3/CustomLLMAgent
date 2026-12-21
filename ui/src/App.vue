@@ -45,6 +45,7 @@ function toggleTheme(): void {
       </RouterLink>
       <RouterLink to="/models" data-testid="nav-models">Models</RouterLink>
       <RouterLink to="/costs" data-testid="nav-costs">Costs</RouterLink>
+      <RouterLink to="/evals" data-testid="nav-evals">Evals</RouterLink>
       <RouterLink to="/memory" data-testid="nav-memory">Memory</RouterLink>
       <RouterLink to="/health" data-testid="nav-health">Health</RouterLink>
       <RouterLink to="/settings" data-testid="nav-settings">Settings</RouterLink>

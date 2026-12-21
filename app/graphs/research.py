@@ -53,6 +53,7 @@ from app.graphs.coding import (
 from app.graphs.common import model_calls
 from app.policy import system_prompt
 from app.llm_factory import Budget, GuardedModel, stream_handler
+from app.telemetry import traced
 from app.state import AgentState, check_history_schema, pack_history
 from app.tools.research import ResearchDeps
 from app.workspace import atomic_write_bytes
@@ -391,23 +392,23 @@ def build_research_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | N
         return "SynthesizeReport" if state.get("status") == RUNNING else END
 
     graph = StateGraph(AgentState)
-    graph.add_node("RecallMemory", recall_memory)
-    graph.add_node("PlanQueries", plan_queries)
-    graph.add_node("ParallelResearch", research_branch)  # type: ignore[arg-type]
-    graph.add_node("VerifyCitations", verify_citations)
-    graph.add_node("SynthesizeReport", synthesize_report)
+    graph.add_node("RecallMemory", traced("RecallMemory", recall_memory))
+    graph.add_node("PlanQueries", traced("PlanQueries", plan_queries))
+    graph.add_node("ParallelResearch", traced("ParallelResearch", research_branch))  # type: ignore[arg-type]
+    graph.add_node("VerifyCitations", traced("VerifyCitations", verify_citations))
+    graph.add_node("SynthesizeReport", traced("SynthesizeReport", synthesize_report))
     graph.add_edge(START, "RecallMemory")
     graph.add_edge("RecallMemory", "PlanQueries")
     graph.add_conditional_edges("PlanQueries", fan_out, ["ParallelResearch", END])
     if assess:
-        graph.add_node("Monitor", monitor)
+        graph.add_node("Monitor", traced("Monitor", monitor))
         graph.add_edge("ParallelResearch", "Monitor")
         graph.add_conditional_edges("Monitor", after_monitor, ["VerifyCitations", END])
     else:
         graph.add_edge("ParallelResearch", "VerifyCitations")
     graph.add_conditional_edges("VerifyCitations", after_verify, ["SynthesizeReport", END])
     # After synthesis: the extra round's branches, or the end.
-    graph.add_node("Reflect", reflect)
+    graph.add_node("Reflect", traced("Reflect", reflect))
     graph.add_conditional_edges("SynthesizeReport", after_synthesis, ["ParallelResearch", "Reflect", END])
     graph.add_edge("Reflect", END)
     return graph.compile(checkpointer=checkpointer)

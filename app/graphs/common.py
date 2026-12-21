@@ -60,10 +60,12 @@ def model_calls(runtime: Any) -> SimpleNamespace:
 
     async def budget_for(
         state: AgentState, thread_id: str, role: str, pos: int, reroutes_so_far: Any = lambda: 0,
-        tag: dict[str, Any] | None = None, peers: list[Budget] | None = None,
+        tag: dict[str, Any] | None = None, peers: list[Budget] | None = None, as_role: str | None = None,
     ) -> Budget:
+        """`as_role`: the name the calls are recorded under, when it is not the role whose model is used."""
         tag = tag or {}
         endpoint = ladder(state, role)[pos][0]
+        ladder_role, role = role, as_role or role
         detector = detector_for(thread_id)
 
         async def notify(type_: str, data: dict[str, Any]) -> None:
@@ -143,7 +145,7 @@ def model_calls(runtime: Any) -> SimpleNamespace:
                 trigger = "soft_rate"
             limits = runtime.limits_for(thread_id)
             done = state.get("reroutes", 0) + reroutes_so_far()
-            can_reroute = pos + 1 < len(ladder(state, role)) and done < limits.max_reroutes
+            can_reroute = pos + 1 < len(ladder(state, ladder_role)) and done < limits.max_reroutes
             # A hard refusal is never passed on as a result. A reply with an
             # unrequested disclaimer still holds the work: it is set aside
             # only when another model can be tried.
@@ -164,6 +166,59 @@ def model_calls(runtime: Any) -> SimpleNamespace:
 
         budget.on_verdict = on_verdict
         return budget
+
+    def compactor(state: AgentState, thread_id: str, budgets: list[Budget], base: int,
+                  tag: dict[str, Any] | None = None, peers: list[Budget] | None = None) -> SimpleNamespace:
+        """Summarisation for one node (`architecture.md` A11): `.track`, `.use(budget, role, pos)`, `.caps`.
+
+        The summary is written by the model that is active for the role, in
+        calls of their own: role `summariser`, under the same limits and the
+        same cost cap as every other call, and counted in the node's spend.
+        """
+        from pydantic_ai.direct import model_request
+        from pydantic_ai.messages import ModelRequest, SystemPromptPart, UserPromptPart
+
+        from app.llm_factory import GuardedModel, estimate_tokens, response_text
+        from app.middleware import compaction
+        from app.telemetry import note_compaction
+
+        track = compaction.Track(base=base)
+        now: dict[str, Any] = {}
+
+        def use(budget: Budget, role: str, pos: int) -> None:
+            now.update(budget=budget, role=role, pos=pos)
+
+        async def summarise(text: str) -> str | None:
+            role, pos = now["role"], now["pos"]
+            budget = await budget_for(state, thread_id, role, pos, tag=tag, peers=peers, as_role="summariser")
+            # The node's own calls so far count towards the step limit of this one.
+            budget.steps_before += sum(b.step_delta for b in budgets)
+            verdicts: list[str] = []
+
+            async def on_verdict(found: dict[str, Any], response: Any, call: dict[str, Any]) -> None:
+                verdicts.append(found["verdict"])
+
+            budget.on_verdict = on_verdict
+            budgets.append(budget)
+            now["call"] = None
+            response = await model_request(GuardedModel(ladder(state, role)[pos][1], budget), [ModelRequest(parts=[
+                SystemPromptPart(content=compaction.SUMMARISER_SYSTEM), UserPromptPart(content=text)])])
+            now["call"] = budget.current_call
+            if any(verdict != refusal.NONE for verdict in verdicts):
+                return None  # a refusal or a hedged reply is not a neutral summary
+            return response_text(response)
+
+        async def report(outcome: Any) -> None:
+            endpoint = now["budget"].endpoint
+            data = {**(tag or {}), **outcome.data(), "role": now["role"], "model": endpoint.model,
+                    "host": endpoint.host, "call": now.get("call")}
+            note_compaction(data)
+            await bus.emit(thread_id, "compaction", data)
+
+        capability = compaction.make_capability(
+            track=track, window=lambda: now["budget"].endpoint.context_window, summarise=summarise,
+            estimate=estimate_tokens, report=report)
+        return SimpleNamespace(track=track, use=use, caps=[capability])
 
     def next_history(state: AgentState, key: str, messages: list[Any]) -> dict[str, str]:
         revision = history_revision((state.get("histories") or {}).get(key))
@@ -199,19 +254,23 @@ def model_calls(runtime: Any) -> SimpleNamespace:
         box.setdefault("messages", start)
         box.setdefault("reroutes", 0)
         sent = False  # has the prompt reached the conversation?
+        compact = compactor(state, thread_id, budgets, len(start), tag=tag, peers=peers)
+        track = box["track"] = compact.track
         while True:
             budget = await budget_for(state, thread_id, role, pos, lambda: box["reroutes"], tag=tag, peers=peers)
             budgets.append(budget)
+            compact.use(budget, role, pos)
             agent = make(GuardedModel(ladder(state, role)[pos][1], budget))
             messages = box["messages"]
             try:
                 with capture_run_messages() as captured:
+                    before = track.compacted
                     try:
                         result = await agent.run(
                             None if sent else prompt, message_history=messages or None, deps=deps,
-                            event_stream_handler=stream_handler(budget))
+                            event_stream_handler=stream_handler(budget), capabilities=compact.caps)
                     except Exception:
-                        if len(captured) > len(messages):
+                        if len(captured) > len(messages) or track.compacted > before:
                             box["messages"] = list(captured)
                         raise
                 box["messages"] = result.all_messages()
@@ -226,7 +285,7 @@ def model_calls(runtime: Any) -> SimpleNamespace:
                 if isinstance(refused, RateLimited):
                     # Nothing was said, so nothing leaves the conversation.
                     box["messages"] = _drop_empty(box["messages"])
-                    sent = len(box["messages"]) > len(start)
+                    sent = track.grew(box["messages"])
                     if pos + 1 >= len(rungs):
                         raise refused.error  # no other model: the rate limit ends the step
                     await rotate(thread_id, role, info, rungs[pos + 1][0], pos + 1, tag)
@@ -236,7 +295,7 @@ def model_calls(runtime: Any) -> SimpleNamespace:
                 # The reply that was set aside leaves the conversation; tool
                 # results before it stay, so nothing is done twice.
                 box["messages"] = _drop_reply(_drop_empty(box["messages"]))
-                sent = len(box["messages"]) > len(start)
+                sent = track.grew(box["messages"])
                 limits = runtime.limits_for(thread_id)
                 done = state.get("reroutes", 0) + box["reroutes"]
                 if pos + 1 >= len(rungs) or done >= limits.max_reroutes:
@@ -409,7 +468,7 @@ def model_calls(runtime: Any) -> SimpleNamespace:
         return facts
 
     return SimpleNamespace(position=position, detector_for=detector_for, budget_for=budget_for,
-                           ladder=ladder, rotate=rotate,
+                           ladder=ladder, rotate=rotate, compactor=compactor,
                            next_history=next_history, spend=spend, run_role=run_role, moved=moved,
                            recall=recall, head=head, reflect=reflect, run_facts=run_facts)
 

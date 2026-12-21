@@ -27,6 +27,7 @@ from app.styles import pick_style
 from app.redact import scrub_text
 from app.graphs.coding import RUN_MIXES, Runtime, validate_decisions
 from app.snapshots import snapshot as take_snapshot
+from app.telemetry import run_span
 from app.state import initial_state
 from app.workspace import validate_id
 
@@ -275,11 +276,22 @@ async def _run_thread(
                                     mix=mix)
 
     runtime.paths(thread_id)
+    with run_span(thread_id, mode=runtime.thread_modes.get(thread_id, "coding"), resumed=resume,
+                  mix=runtime.mix_of(thread_id), user_id=runtime.settings.user_id) as trace_id:
+        return await _run_traced(runtime, graph, thread_id, graph_input, snapshot, approver, pause_requested,
+                                 resume, info, trace_id)
+
+
+async def _run_traced(runtime: Runtime, graph: Any, thread_id: str, graph_input: Any, snapshot: Any,
+                      approver: Any, pause_requested: Any, resume: bool, info: Any,
+                      trace_id: str | None) -> Any:
+    """Drive the graph to its next stop. `trace_id` is this run's trace, when telemetry is on."""
     await runtime.bus.emit(
         thread_id,
         "run_start",
         {"mode": runtime.thread_modes.get(thread_id, "coding"), "safety": runtime.safety_for(thread_id),
          "resumed": resume,
+         **({"trace_id": trace_id} if trace_id else {}),
          **({"style": info.style} if info is not None and info.style else {}),
          **({"mix": runtime.mix_of(thread_id)} if runtime.mix_of(thread_id) else {}),
          **({"from_thread": info.from_thread} if info is not None and info.from_thread else {}),

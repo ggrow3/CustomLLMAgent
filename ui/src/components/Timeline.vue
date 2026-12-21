@@ -79,6 +79,10 @@ function title(event: AgentEvent): string {
       return `Rotated ${d.role}: ${d.from_model} → ${d.to_model}`
     case 'escalation':
       return `Escalated ${d.role}: ${d.from_model} → ${d.to_model}`
+    case 'compaction':
+      return d.compacted
+        ? `Summarised ${d.summarised_messages} older messages: ${d.tokens_before.toLocaleString()} → ${d.tokens_after.toLocaleString()} tokens`
+        : `Older turns were not summarised: ${d.reason}`
     case 'blocked':
       return `Blocked by ${d.guard}: request to ${d.host}`
     case 'critic':
@@ -126,6 +130,10 @@ function sub(event: AgentEvent): string {
     return `the step stalled · escalation ${d.escalations} of ${d.max_escalations} · mix ${d.mix}`
   }
   if (event.type === 'blocked') return `${d.role} · ${d.model} · the request was not sent`
+  if (event.type === 'compaction') {
+    const kept = d.compacted ? ` · ${d.facts} key facts kept, ${d.facts_restored} of them put back word for word` : ''
+    return `${d.role} · ${d.model} · past 70% of ${Number(d.window).toLocaleString()} tokens${kept} · the first message is unchanged`
+  }
   if (event.type === 'critic') return d.reason ?? ''
   if (event.type === 'coverage') return `left out: ${(d.missing ?? []).join('; ')}`
   if (event.type === 'branch_start') return d.question ?? ''
@@ -186,6 +194,7 @@ const LABELS: Record<string, string> = {
   recall: 'memory', handoff: 'handoff', memory: 'memory', lesson: 'lesson', outline: 'outline', draft: 'draft',
   critique: 'critique', saved: 'draft',
   backoff: 'rate limit', rotation: 'rotation', escalation: 'escalation', blocked: 'blocked', critic: 'critic',
+  compaction: 'summary',
 }
 
 // --- filters, kept in the URL ---------------------------------------------

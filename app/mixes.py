@@ -45,7 +45,7 @@ MIN_SAMPLE = 30
 
 _MODEL_FIELDS = {
     "provider", "base_url", "host", "model", "api_key_env", "context_window", "supports_tools",
-    "supports_prefill", "price_in", "price_out", "zdr", "hosted_filtering", "profile", "backends",
+    "supports_prefill", "price_in", "price_out", "price_cache_read", "zdr", "hosted_filtering", "profile", "backends",
 }
 _MIX_FIELDS = {"hosts", "roles", "ladder", "escalation", "description"}
 
@@ -274,6 +274,7 @@ def build_endpoint(name: str, raw: Any, env: Mapping[str, str], result: dict[str
         base_url=base_url, model=model, api_key=key, context_window=window,
         price_in=_number(name, "price_in", raw.get("price_in")),
         price_out=_number(name, "price_out", raw.get("price_out")),
+        price_cache_read=_number(name, "price_cache_read", raw.get("price_cache_read")),
         name=name, provider=provider,
         supports_tools=raw.get("supports_tools", True),
         supports_prefill=raw.get("supports_prefill", False),

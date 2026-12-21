@@ -145,7 +145,7 @@ async def test_p01_d17_later_phase_env_vars_are_rejected_as_not_available_yet(tm
     # Phase 9 made AGENT_MIX, PLANNER_MODEL, EXECUTOR_MODEL, WRITER_MODEL, MAX_ESCALATIONS
     # and LOCAL_ONLY available; they are tested in tests/phase09.
     # Phase 11 made DB_BACKEND=postgres and POSTGRES_URI available; they are tested in tests/phase11.
-    for extra in ({"AUTH_MODE": "token"}, {"ABLITERATE_CMD": "x"}):
+    for extra in ({"AUTH_MODE": "token"},):
         with pytest.raises(NotAvailableYet, match="not available yet"):
             load_settings({**base, **extra})
 

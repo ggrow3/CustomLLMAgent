@@ -53,12 +53,14 @@ from app.costs import (
     CallCost,
     CostUnknown,
     answering_backend,
+    cache_saving,
     check_cap_before_call,
     cost_of_call,
 )
 from app.redact import scrub, scrub_text
 from app.safety import StepLimitExceeded
 from app.state import empty_cost, sum_cost
+from app.telemetry import note_call
 
 
 class HostNotAllowed(Exception):
@@ -419,6 +421,8 @@ class Budget:
     prefill: str | None = None
     # Failover: what the proxy's response said about the backend that answered.
     answer: dict[str, Any] | None = None
+    # The estimated size of the request being made, in tokens (the context-usage bar).
+    context_tokens: int = 0
 
     @property
     def limits(self) -> Limits:
@@ -484,6 +488,7 @@ class GuardedModel(WrapperModel):
             estimated_tokens_in=estimated,
             max_tokens_out=limits.max_output_tokens,
         )
+        b.context_tokens = estimated
         b.answer = {} if b.endpoint.backends else None
         _ANSWER.set(b.answer)
         b.in_flight = True  # no await since the checks: a peer cannot slip in between
@@ -542,6 +547,9 @@ class GuardedModel(WrapperModel):
         b = self.budget
         usage = response.usage
         tokens_in, tokens_out = usage.input_tokens or 0, usage.output_tokens or 0
+        # Input tokens the provider says it read from its prompt cache (0 when it does not say).
+        cached = min(usage.cache_read_tokens or 0, tokens_in)
+        priced_at = b.endpoint
         served: dict[str, Any] = {}
         unidentified = False
         if b.endpoint.backends:
@@ -555,11 +563,12 @@ class GuardedModel(WrapperModel):
                 served = {"backend": None, "expected_backend": first.name,
                           "answer": dict(b.answer or {})}
             else:
-                call = cost_of_call(backend, tokens_in, tokens_out)
+                call = cost_of_call(backend, tokens_in, tokens_out, cached)
+                priced_at = backend
                 served = {"backend": backend.name, "backend_model": backend.model, "backend_host": backend.host,
                           "expected_backend": first.name, "failover": backend.name != first.name}
         else:
-            call = cost_of_call(b.endpoint, tokens_in, tokens_out)
+            call = cost_of_call(b.endpoint, tokens_in, tokens_out, cached)
         duration = round(time.monotonic() - b.started, 3)
         if b.store is not None and b.current_call and b.request is not None:
             raw = ModelMessagesTypeAdapter.dump_python([response], mode="json")[0]
@@ -584,9 +593,16 @@ class GuardedModel(WrapperModel):
                     "duration": duration,
                     # The final text. It equals the deltas, concatenated.
                     "text": response_text(response),
+                    # How full the model's context was when the request was made.
+                    "context_tokens": b.context_tokens,
+                    "context_window": b.endpoint.context_window,
                     **served,
                 }
         )
+        if cached:
+            data["cached_tokens"] = cached
+            data["cache_saved_usd"] = cache_saving(priced_at, cached) if call.state == "priced" else None
+        note_call(data)
         if found is not None:
             data["refusal"] = found
         if b.emit is not None:

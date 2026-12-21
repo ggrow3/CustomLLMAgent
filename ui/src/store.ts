@@ -1,6 +1,8 @@
 import { reactive, watch } from 'vue'
 import { Dark } from 'quasar'
-import { api, ApiError, openSession, type DatabaseView, type InboxItem, type ThreadSummary } from './api'
+import {
+  api, ApiError, openSession, type DatabaseView, type InboxItem, type TelemetryView, type ThreadSummary,
+} from './api'
 
 type Theme = 'light' | 'dark'
 
@@ -19,6 +21,8 @@ export const store = reactive({
   mix: null as string | null,
   // Which database holds checkpoints and memory.
   database: null as DatabaseView | null,
+  // Where traces go (the local Phoenix), when telemetry is on.
+  telemetry: null as TelemetryView | null,
 })
 
 // The tab title carries the number of items waiting on the user.
@@ -69,6 +73,7 @@ export async function start(): Promise<void> {
     const session = await openSession()
     store.mix = session.mix
     store.database = session.database
+    store.telemetry = session.telemetry
     store.signedOut = false
   } catch (error) {
     store.signedOut = error instanceof ApiError && error.status === 401

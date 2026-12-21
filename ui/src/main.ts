@@ -12,6 +12,7 @@ import InboxPage from './pages/InboxPage.vue'
 import MemoryPage from './pages/MemoryPage.vue'
 import ModelsPage from './pages/ModelsPage.vue'
 import CostsPage from './pages/CostsPage.vue'
+import EvalsPage from './pages/EvalsPage.vue'
 import ComparePage from './pages/ComparePage.vue'
 import SettingsPage from './pages/SettingsPage.vue'
 import ThreadPage from './pages/ThreadPage.vue'
@@ -27,6 +28,7 @@ const router = createRouter({
     { path: '/memory', component: MemoryPage },
     { path: '/models', component: ModelsPage },
     { path: '/costs', component: CostsPage },
+    { path: '/evals', component: EvalsPage },
     { path: '/compare', component: ComparePage },
     { path: '/settings', component: SettingsPage },
     { path: '/threads/:id', component: ThreadPage, props: true },

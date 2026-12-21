@@ -115,9 +115,19 @@ def worst_case(endpoint: Endpoint) -> Endpoint | None:
     return max(priced, key=lambda e: (e.price_in or 0) + (e.price_out or 0)) if priced else None
 
 
-def cost_of_call(endpoint: Endpoint, tokens_in: int, tokens_out: int) -> CallCost:
+def cache_saving(endpoint: Endpoint, cached: int) -> float | None:
+    """What the prompt cache saved on a call, in USD. None: the cached rate is not known."""
+    if not cached or endpoint.price_in is None or endpoint.price_cache_read is None:
+        return None
+    return max(0.0, cached * (endpoint.price_in - endpoint.price_cache_read) / 1_000_000)
+
+
+def cost_of_call(endpoint: Endpoint, tokens_in: int, tokens_out: int, cached: int = 0) -> CallCost:
+    """`cached` is the part of `tokens_in` the provider read from its prompt cache."""
     state = cost_state(endpoint)
     usd = price(endpoint, tokens_in, tokens_out) if state == "priced" else None
+    if usd is not None:
+        usd -= cache_saving(endpoint, min(cached, tokens_in)) or 0.0
     return CallCost(state=state, usd=usd, tokens_in=tokens_in, tokens_out=tokens_out)
 
 

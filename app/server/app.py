@@ -102,6 +102,14 @@ def create_app(
             return {"backend": "postgres", **pgstore.describe(s.postgres_uri)}
         return {"backend": "sqlite", "file": str(s.data_dir / "agent.sqlite")}
 
+    def telemetry_view() -> dict[str, Any]:
+        """Where a run's trace can be opened. `trace_url` has `{trace_id}` in it; None: telemetry is off."""
+        from app import telemetry
+
+        url = runtime.settings.phoenix_url
+        return {"enabled": bool(url), "url": url,
+                "trace_url": url + telemetry.TRACE_ROUTE if url else None}
+
     async def get_health() -> list[dict[str, Any]]:
         rows = list(await (health() if health else health_checks.run_checks(runtime.settings)))
         # The rows of Phase 11, whoever supplied the others.
@@ -117,6 +125,8 @@ def create_app(
             more.insert(0, await health_checks.check_litellm(proxy, runtime.transport))
         if runtime.settings.db_backend == "postgres":
             more.insert(0, await health_checks.check_postgres(runtime.settings))
+        if runtime.settings.phoenix_url:
+            more.append(await health_checks.check_phoenix(runtime.settings, runtime.transport))
         return [*rows, *(row for row in more if row["id"] not in have)]
 
     @app.middleware("http")
@@ -162,7 +172,7 @@ def create_app(
         return {"csrf": security.sessions[security.session_of(request)], "user": runtime.settings.user_id,
                 # The mix a run gets when none is chosen. None: the endpoint from .env.
                 "mix": runtime.settings.mix,
-                "database": database_view()}
+                "database": database_view(), "telemetry": telemetry_view()}
 
     # --- threads -----------------------------------------------------------
 
@@ -1271,6 +1281,47 @@ def create_app(
         return {"totals": await costview.totals(runtime.threads.db, user),
                 "cap": runtime.settings.limits.max_cost_usd,
                 "threads": sorted(rows, key=lambda r: -r["created"])}
+
+    # --- evals, trends and calibration (`phase-12.md`) -----------------------
+
+    @app.get("/api/evals")
+    async def evals_view():
+        """What the Evals page shows. Everything is read from files and tables under DATA_DIR."""
+        from evals import mixeval
+        from evals import qualify as q
+
+        reports = await asyncio.to_thread(mixeval.load_reports, data_dir)
+        latest: dict[str, dict[str, Any]] = {}
+        for report in reports:  # newest first
+            latest.setdefault(report["mix"], report)
+        history = await asyncio.to_thread(q.load_history, data_dir)
+        trend: dict[str, dict[str, Any]] = {}
+        for row in history:
+            model = trend.setdefault(row["key"], {"key": row["key"], "model": row["model"], "host": row["host"],
+                                                  "points": []})
+            model["points"].append({"ts": row["ts"], "source": row.get("source"), "hard": row["hard"],
+                                    "soft": row["soft"], "tool_calls": row["tool_calls"],
+                                    "cost_text": row.get("cost_text")})
+        return {
+            "checks": list(mixeval.CHECKS),
+            # One row per mix: its latest eval run.
+            "grid": sorted(latest.values(), key=lambda r: r["mix"]),
+            "runs": [{"mix": r["mix"], "ts": r["ts"], "duration": r.get("duration"), "cost": r["cost"],
+                      "cost_text": r["cost_text"], "models": len(r["models"])} for r in reports],
+            "trend": sorted(trend.values(), key=lambda m: m["key"]),
+            "calibration": await runtime.calibration.summary() if runtime.calibration is not None else [],
+            "min_records": calibration_min(),
+            "cache": await costview.cache_stats(runtime.threads.db, runtime.settings.user_id),
+            "searches": await asyncio.to_thread(q.load_searches, data_dir),
+            "qualifications": [{k: v for k, v in row.items() if k not in ("samples", "probes")}
+                               for row in await asyncio.to_thread(q.load_results, data_dir)],
+            "command": "uv run pytest evals/ --mix <mix>",
+        }
+
+    def calibration_min() -> int:
+        from app.calibration import MIN_RECORDS
+
+        return MIN_RECORDS
 
     @app.get("/api/costs/estimate")
     async def costs_estimate(mode: str = "coding", mix: str = ""):

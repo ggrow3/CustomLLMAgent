@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import ApprovalPanel from '../components/ApprovalPanel.vue'
 import CheckpointsTab from '../components/CheckpointsTab.vue'
+import ContextBar from '../components/ContextBar.vue'
 import ResultTab from '../components/ResultTab.vue'
 import SandboxTab from '../components/SandboxTab.vue'
 import FanOut from '../components/FanOut.vue'
@@ -51,6 +52,17 @@ function filterNode(name: string): void {
 function filterBranch(id: string): void {
   show('timeline', { q: `"branch":"${id}"` })
 }
+// One trace per run of the thread (a resume is a run of its own), opened in the local Phoenix.
+const traces = computed(() => {
+  const pattern = store.telemetry?.trace_url
+  if (!pattern) return []
+  return view.events
+    .filter((e) => e.type === 'run_start' && e.data.trace_id)
+    .map((e, index) => ({
+      id: e.data.trace_id as string, run: index + 1, resumed: !!e.data.resumed,
+      url: pattern.replace('{trace_id}', encodeURIComponent(e.data.trace_id)),
+    }))
+})
 const visited = computed(() => view.events.filter((e) => e.type === 'node').map((e) => e.data.name as string))
 </script>
 
@@ -68,7 +80,17 @@ const visited = computed(() => view.events.filter((e) => e.type === 'node').map(
           <span class="mono">{{ view.id }}</span> · {{ view.detail.mode }} ·
           <span data-testid="run-status">{{ statusLabel(view.detail.status) }}</span>
           <span v-if="view.detail.error" data-testid="run-error"> · {{ view.detail.error }}</span>
+          <span v-if="traces.length" data-testid="trace-links">
+            · trace<template v-if="traces.length > 1">s</template>:
+            <template v-for="(trace, index) in traces" :key="trace.id">
+              <template v-if="index">, </template>
+              <a :href="trace.url" target="_blank" rel="noopener" data-testid="trace-link" :data-trace="trace.id"
+                :title="`Open the trace of ${trace.resumed ? 'this resumed run' : 'this run'} in Phoenix, on this machine`"
+                >run {{ trace.run }}</a>
+            </template>
+          </span>
         </div>
+        <ContextBar :events="view.events" />
       </div>
       <div class="tabbar">
         <q-tabs :model-value="tab" dense no-caps align="left" active-color="primary" indicator-color="primary"

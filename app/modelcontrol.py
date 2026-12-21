@@ -56,7 +56,7 @@ AUDIT_FILE = "model_audit.jsonl"
 # What an endpoint entry may hold when it comes from the UI. There is no field for a key value.
 ENTRY_FIELDS = (
     "provider", "base_url", "host", "model", "api_key_env", "context_window", "supports_tools",
-    "supports_prefill", "price_in", "price_out", "zdr", "hosted_filtering",
+    "supports_prefill", "price_in", "price_out", "price_cache_read", "zdr", "hosted_filtering",
 )
 PROFILE_FIELDS = ("system_variant", "sampling", "prefill")
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")

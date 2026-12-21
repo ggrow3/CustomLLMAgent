@@ -27,7 +27,7 @@ from app.graphs import Graphs
 from app.graphs.coding import AWAITING_APPROVAL, Runtime, build_coding_graph
 from app.graphs.research import build_research_graph
 from app.graphs.writing import build_writing_graph
-from app import policy
+from app import policy, telemetry
 from app.mcp import McpHub
 from app.memory import HttpEmbedder, MemoryStore
 from app.tools.cache import CACHE_FILE, Cache
@@ -119,6 +119,10 @@ async def open_runtime(
             runtime.web = Web(settings.web, cache, no_web=settings.no_web)
         elif getattr(runtime.web, "cache", None) is None:
             runtime.web.cache = cache  # a test's client, on this run's cache
+        # Traces go to the local Phoenix when PHOENIX_URL is set (app/telemetry.py).
+        tracing = telemetry.from_settings(settings) if telemetry.active() is None else None
+        if tracing is not None:
+            tracing.start()
         try:
             yield runtime, Graphs(runtime, {
                 "coding": build_coding_graph(runtime, saver),
@@ -126,6 +130,8 @@ async def open_runtime(
                 "writing": build_writing_graph(runtime, saver),
             })
         finally:
+            if tracing is not None:
+                await asyncio.to_thread(tracing.stop)  # sends what is still queued
             if own_web:
                 await runtime.web.close()
             if own_mcp:

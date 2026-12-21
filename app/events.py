@@ -58,6 +58,8 @@ EventType = Literal[
     "backoff",
     "rotation",
     "escalation",
+    # Summarisation of older turns (`phase-12.md`).
+    "compaction",
     "blocked",
     "critic",
     # Transient (never persisted, id 0): live model output.
@@ -346,6 +348,12 @@ def format_event(event: Event) -> str:
         case "rotation":
             return (f"[rotation] {d.get('role')}: {d.get('from_model')} -> {d.get('to_model')} "
                     f"({d.get('reason')})")
+        case "compaction":
+            if d.get("compacted"):
+                return (f"[summary] {d.get('role')}: {d.get('summarised_messages')} older messages summarised, "
+                        f"{d.get('tokens_before')} -> {d.get('tokens_after')} tokens "
+                        f"(past 70% of {d.get('window')}); the first message is unchanged")
+            return f"[summary] {d.get('role')}: older turns were not summarised: {d.get('reason')}"
         case "escalation":
             return (f"[escalation] {d.get('role')}: {d.get('from_model')} -> {d.get('to_model')} "
                     f"({d.get('escalations')} of {d.get('max_escalations')})")

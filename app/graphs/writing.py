@@ -38,6 +38,7 @@ from app.graphs.coding import DONE, RUNNING, Runtime, _thread_id
 from app.graphs.common import HandoffError, brief_text, limit_status, model_calls, read_brief
 from app.llm_factory import Budget, role_prefill
 from app.policy import system_prompt
+from app.telemetry import traced
 from app.state import AgentState, check_history_schema
 from app.styles import check_style, pick_style
 from app.tools.writing import WritingDeps
@@ -377,18 +378,18 @@ def build_writing_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | No
         return "CritiqueAndEdit" if state.get("needs_critique") else "SaveDraft"
 
     graph = StateGraph(AgentState)
-    graph.add_node("RecallMemory", recall_memory)
-    graph.add_node("Outline", outline)
-    graph.add_node("Draft", draft)
-    graph.add_node("CritiqueAndEdit", critique_and_edit)
-    graph.add_node("SaveDraft", save_draft)
-    graph.add_node("Reflect", reflect)
+    graph.add_node("RecallMemory", traced("RecallMemory", recall_memory))
+    graph.add_node("Outline", traced("Outline", outline))
+    graph.add_node("Draft", traced("Draft", draft))
+    graph.add_node("CritiqueAndEdit", traced("CritiqueAndEdit", critique_and_edit))
+    graph.add_node("SaveDraft", traced("SaveDraft", save_draft))
+    graph.add_node("Reflect", traced("Reflect", reflect))
     graph.add_edge(START, "RecallMemory")
     graph.add_conditional_edges("RecallMemory", running("Outline"), ["Outline", END])
     graph.add_conditional_edges("Outline", running("Draft"), ["Draft", END])
     graph.add_conditional_edges("Draft", running("CritiqueAndEdit"), ["CritiqueAndEdit", END])
     if assess:
-        graph.add_node("Monitor", monitor)
+        graph.add_node("Monitor", traced("Monitor", monitor))
         graph.add_conditional_edges("CritiqueAndEdit", running("Monitor"), ["Monitor", END])
         graph.add_conditional_edges("Monitor", after_revision, ["CritiqueAndEdit", "SaveDraft", END])
     else:

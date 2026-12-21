@@ -77,5 +77,28 @@ services:
       - CRAWL4AI_API_TOKEN=${CRAWL4AI_API_TOKEN:-}
     restart: unless-stopped
 
+  # Traces (`phase-12.md`): Arize Phoenix, on this machine only. The agent sends
+  # spans to it when PHOENIX_URL=http://127.0.0.1:6006 is set in .env, and to
+  # nothing else. The port is bound to 127.0.0.1, so nothing outside this
+  # machine can read the traces either.
+  phoenix:
+    image: arizephoenix/phoenix:version-23.2.0
+    ports:
+      - "127.0.0.1:6006:6006"   # the UI and the OTLP/HTTP collector (/v1/traces)
+    environment:
+      - PHOENIX_WORKING_DIR=/mnt/data
+      # No login: inside the container Phoenix listens on every interface, which
+      # would switch its login on, but the port is published on 127.0.0.1 only.
+      - PHOENIX_ENABLE_AUTH=false
+      # Phoenix itself stays offline: no usage analytics from its web page, no
+      # fonts or other files from the internet, no price list fetched from GitHub.
+      - PHOENIX_TELEMETRY_ENABLED=false
+      - PHOENIX_ALLOW_EXTERNAL_RESOURCES=false
+      - PHOENIX_DISABLE_MODEL_COST_AUTO_UPDATE=true
+    volumes:
+      - agent-phoenix:/mnt/data
+    restart: unless-stopped
+
 volumes:
+  agent-phoenix:
   agent-postgres:

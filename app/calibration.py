@@ -74,7 +74,11 @@ class Calibration:
         by_model: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for row in await self.records():
             by_model.setdefault((row["model"], row["host"]), []).append(row)
-        return [summarise(model, host, rows) for (model, host), rows in by_model.items()]
+        return [summarise(model, host, rows) | {"curve": curve(rows)} for (model, host), rows in by_model.items()]
+
+
+# How much higher the mean confidence before a success must be than before a failure.
+MIN_GAP = 0.05
 
 
 def summarise(model: str, host: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -83,8 +87,9 @@ def summarise(model: str, host: str, rows: list[dict[str, Any]]) -> dict[str, An
     mean = lambda values: round(sum(values) / len(values), 4) if values else None  # noqa: E731
     flagged = None
     if len(rows) >= MIN_RECORDS and good and bad:
-        # Confidence that is no higher before a success than before a failure tells nothing.
-        flagged = mean(good) <= mean(bad)
+        # Confidence that is not clearly higher before a success than before a failure tells nothing.
+        # "Clearly" matters: a model that says 1.00 when right and 0.99 when wrong is not tracking anything.
+        flagged = mean(good) - mean(bad) < MIN_GAP
     return {
         "model": model, "host": host, "records": len(rows),
         "success_rate": round(len(good) / len(rows), 4) if rows else None,
@@ -92,3 +97,23 @@ def summarise(model: str, host: str, rows: list[dict[str, Any]]) -> dict[str, An
         # None: too few records, or only one kind of outcome, to say.
         "flagged": flagged,
     }
+
+
+# The confidence ranges of the calibration chart: [low, high), the last one closed.
+BUCKETS = ((0.0, 0.2), (0.2, 0.4), (0.4, 0.6), (0.6, 0.8), (0.8, 1.0))
+
+
+def curve(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Stated confidence against actual success: per confidence range, how many records and how many went well.
+
+    A calibrated model's success rate in a range is near the range's middle.
+    """
+    out = []
+    for low, high in BUCKETS:
+        inside = [r for r in rows if r.get("confidence") is not None
+                  and (low <= r["confidence"] < high or (high == 1.0 and r["confidence"] == 1.0))]
+        good = sum(1 for r in inside if r["outcome"])
+        out.append({"low": low, "high": high, "n": len(inside), "success": good,
+                    "mean_confidence": round(sum(r["confidence"] for r in inside) / len(inside), 4) if inside else None,
+                    "success_rate": round(good / len(inside), 4) if inside else None})
+    return out

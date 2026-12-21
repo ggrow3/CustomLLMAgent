@@ -133,7 +133,7 @@ export function openThread(id: string) {
     'monitor', 'ask_human', 'human_answer', 'refusal', 'reroute', 'coverage',
     'branch_start', 'branch_end', 'search', 'source', 'verify', 'round', 'report',
     'recall', 'handoff', 'memory', 'lesson', 'outline', 'draft', 'critique', 'saved',
-    'backoff', 'rotation', 'escalation', 'blocked', 'critic',
+    'backoff', 'rotation', 'escalation', 'blocked', 'critic', 'compaction',
   ]
 
   function connect(): void {

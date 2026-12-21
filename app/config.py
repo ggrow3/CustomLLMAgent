@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
-CURRENT_PHASE = 11
+CURRENT_PHASE = 12
 
 
 class ConfigError(Exception):
@@ -31,7 +31,6 @@ class NotAvailableYet(ConfigError):
 # setting can never be silently ignored.
 _LATER_ENV = (
     "AUTH_MODE",
-    "ABLITERATE_CMD",
 )
 
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
@@ -68,6 +67,9 @@ class Endpoint:
     context_window: int
     price_in: float | None = None  # USD per million input tokens
     price_out: float | None = None  # USD per million output tokens
+    # USD per million input tokens read from the provider's prompt cache. None:
+    # not known, so cached tokens are priced as ordinary input and no saving is claimed.
+    price_cache_read: float | None = None
     # From Phase 9 a model is an entry in config/mixes.yaml; these are its other fields.
     name: str = ""  # the entry's name in mixes.yaml; empty for the endpoint from .env
     provider: str = "openai_compatible"
@@ -194,6 +196,10 @@ class Settings:
     db_backend: str = field(default_factory=lambda: default_database()[0])
     # Holds a password: never shown, logged or sent to the UI.
     postgres_uri: str | None = field(default_factory=lambda: default_database()[1], repr=False)
+    # --- telemetry (Phase 12) ---
+    # Where the local Phoenix container listens. None: no traces are produced.
+    # Only a URL on this machine is accepted (app/telemetry.py).
+    phoenix_url: str | None = None
     # MCP servers and the classification of their tools.
     mcp_file: Path = field(default_factory=lambda: Path("config/mcp.json").resolve())
 
@@ -491,7 +497,13 @@ def load_settings(
         value = _fraction(env, f"SOFT_REFUSAL_TOLERANCE_{role.upper()}", None)
         if value is not None:
             by_role[role] = value
+    phoenix_url = (env.get("PHOENIX_URL") or "").strip() or None
+    if phoenix_url:
+        from app.telemetry import require_local
+
+        phoenix_url = require_local(phoenix_url)  # ConfigError unless it is this machine
     return Settings(
+        phoenix_url=phoenix_url,
         data_dir=Path((env.get("DATA_DIR") or "./data").strip()).resolve(),
         endpoint=endpoint,
         limits=limits,

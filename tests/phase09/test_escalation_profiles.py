@@ -7,7 +7,7 @@ from dataclasses import replace
 from typing import Any
 
 import pytest
-from pydantic_ai.messages import ModelResponse
+from pydantic_ai.messages import ModelResponse, ToolCallPart
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.tools import ToolDefinition
@@ -203,7 +203,10 @@ async def test_p09_d15_a_model_with_a_smaller_context_window_lowers_the_context_
     async def run(sub: str, **env: str):
         settings = mix_settings(tmp_path / sub, path, "free_local", MAX_OUTPUT_TOKENS="500",
                                 TOOL_OUTPUT_LIMIT="100000", **env)
-        script = Script(*[call("read_file", path=name) for name in names], text("read them all"))
+        # One reply that reads all six files: their outputs come back in a single turn, which summarising
+        # older turns (Phase 12) cannot shrink.
+        script = Script(ModelResponse(parts=[ToolCallPart("read_file", {"path": name}) for name in names]),
+                        text("read them all"))
         async with mix_harness(settings, {"big": script.model, "small": script.model}) as h:
             for name in names:
                 h.workspace().joinpath(name).write_text("x" * 9000, encoding="utf-8")
@@ -250,6 +253,7 @@ async def test_p09_d16_each_confidence_is_stored_with_its_outcome_per_model(tmp_
             ("bad", "model-a", 0.9, False), ("bad", "model-b", 0.95, False)]
         assert [r["model"] for r in await store.records("model-b")] == ["model-b", "model-b"]
         by_model = {row["model"]: row for row in await store.summary()}
+        by_model["model-b"].pop("curve")  # the chart data of Phase 12
         assert by_model["model-b"] == {
             "model": "model-b", "host": "127.0.0.1", "records": 2, "success_rate": 0.5,
             "mean_confidence_success": 0.8, "mean_confidence_failure": 0.95, "flagged": None}

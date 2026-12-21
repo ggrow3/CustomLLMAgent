@@ -143,6 +143,24 @@ async def check_postgres(settings: Settings) -> dict[str, Any]:
     return _row("postgres", name, True, f"{at} is reachable (Postgres {version})")
 
 
+async def check_phoenix(settings: Settings, transport: Any = None) -> dict[str, Any]:
+    """Is the local Phoenix answering? Only asked when PHOENIX_URL is set. It never stops a run."""
+    name = "Phoenix (traces)"
+    url = settings.phoenix_url
+    if not url:
+        return _row("phoenix", name, True, "not used: PHOENIX_URL is not set, so no traces are produced")
+    fix = "Start it: docker compose up -d phoenix. Runs work without it; their traces are then lost."
+    host = urlsplit(url).hostname or ""
+    try:
+        async with guarded_http_client({host}, transport) as client:
+            response = await client.get(url + "/healthz", timeout=4.0)
+    except Exception as exc:  # noqa: BLE001 - any failure is "not reachable"
+        return _row("phoenix", name, False, f"{url}: {type(exc).__name__}", fix)
+    if response.status_code >= 400:
+        return _row("phoenix", name, False, f"{url} answered HTTP {response.status_code}", fix)
+    return _row("phoenix", name, True, f"{url} is reachable; traces stay on this machine")
+
+
 def failover_proxy(mix: Any) -> Endpoint | None:
     """The failover proxy the mix sends its requests through, if it has one."""
     for endpoint in (mix.endpoints.values() if mix is not None else ()):

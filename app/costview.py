@@ -128,6 +128,44 @@ async def totals(db: Any, user_id: str, now: float | None = None) -> dict[str, A
             for name in starts}
 
 
+async def cache_stats(db: Any, user_id: str) -> list[dict[str, Any]]:
+    """Prompt-cache use per model, over this user's threads: the hit rate and what it saved.
+
+    Only models whose provider reported cached tokens on at least one call
+    are listed: without that report nothing is known, and nothing is shown.
+    `saved_usd` is None when the model has no cached-token price
+    (`price_cache_read` in mixes.yaml): a saving is never estimated.
+    """
+    cur = await db.execute(
+        "SELECT e.data FROM events e JOIN threads t ON t.thread_id = e.thread_id "
+        "WHERE t.user_id = ? AND e.type = 'model_call'", (user_id,))
+    by_model: dict[tuple[str, str], dict[str, Any]] = {}
+    for (raw,) in await cur.fetchall():
+        data = json.loads(raw)
+        key = (str(data.get("backend_model") or data.get("model")), str(data.get("backend_host") or data.get("host")))
+        row = by_model.setdefault(key, {"model": key[0], "host": key[1], "calls": 0, "hits": 0, "tokens_in": 0,
+                                        "cached_tokens": 0, "saved_usd": 0.0, "unpriced_hits": 0})
+        cached = int(data.get("cached_tokens") or 0)
+        row["calls"] += 1
+        row["tokens_in"] += data.get("tokens_in") or 0
+        if cached:
+            row["hits"] += 1
+            row["cached_tokens"] += cached
+            if data.get("cache_saved_usd") is None:
+                row["unpriced_hits"] += 1
+            else:
+                row["saved_usd"] += data["cache_saved_usd"]
+    rows = []
+    for row in by_model.values():
+        if not row["hits"]:
+            continue
+        known = row["unpriced_hits"] < row["hits"]
+        rows.append({**row, "hit_rate": row["hits"] / row["calls"],
+                     "token_share": row["cached_tokens"] / row["tokens_in"] if row["tokens_in"] else 0.0,
+                     "saved_usd": round(row["saved_usd"], 6) if known else None})
+    return sorted(rows, key=lambda r: (-(r["saved_usd"] or 0.0), -r["cached_tokens"], r["model"]))
+
+
 async def estimate(db: Any, user_id: str, mode: str, name: str | None, slots: Mapping[str, Endpoint],
                    cap: float | None, exclude: str | None = None) -> dict[str, Any]:
     """What a run of this mode on this mix is likely to cost. An estimate, never a quote.
