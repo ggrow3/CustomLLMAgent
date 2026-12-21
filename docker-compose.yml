@@ -1,10 +1,57 @@
-# The two services Research uses. Both listen on this machine only.
+# The services the agent can use. All listen on this machine only.
 #
-#   docker compose up -d
+#   docker compose up -d searxng crawl4ai    Research: web search and page fetch
+#   docker compose up -d postgres            DB_BACKEND=postgres
+#   docker compose up -d litellm             --mix hybrid_failover
 #
-# Research still reaches the internet through them, also when the model
-# itself is local. Start the agent with --no-web to make no request at all.
+# Research still reaches the internet through searxng and crawl4ai, also when
+# the model itself is local. Start the agent with --no-web to make no request
+# at all.
 services:
+  # The database for DB_BACKEND=postgres: checkpoints and the memory store.
+  # Run data and the snapshot repository stay on disk under DATA_DIR.
+  # Port 5433 on this machine, so it does not collide with a Postgres of your own:
+  #   POSTGRES_URI=postgresql://agent:<POSTGRES_PASSWORD>@127.0.0.1:5433/agent
+  postgres:
+    image: postgres:18.6
+    ports:
+      - "127.0.0.1:5433:5432"
+    environment:
+      - POSTGRES_USER=agent
+      - POSTGRES_DB=agent
+      # Set POSTGRES_PASSWORD in .env. The default is only fit for a database
+      # that, like this one, listens on 127.0.0.1 alone.
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-agent}
+    volumes:
+      - agent-postgres:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agent -d agent"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  # The failover proxy for --mix hybrid_failover: the local model first, the
+  # cloud model when it fails. Configured in litellm_config.yaml, which enables
+  # no guardrail and no moderation hook.
+  litellm:
+    image: docker.litellm.ai/berriai/litellm:latest
+    command: ["--config", "/app/config.yaml"]
+    ports:
+      - "127.0.0.1:4000:4000"
+    volumes:
+      - ./litellm_config.yaml:/app/config.yaml:ro
+    environment:
+      # The agent sends the same value as its key (api_key_env of the
+      # `failover` model in config/mixes.yaml).
+      - LITELLM_MASTER_KEY=${LITELLM_MASTER_KEY:-}
+      # The cloud backend's key. Only the proxy reads it.
+      - PAID_CLOUD_API_KEY=${PAID_CLOUD_API_KEY:-}
+    extra_hosts:
+      # So the proxy can reach a model server on this machine.
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+
   # Web search. Safe search is off in searxng/settings.yml, and the agent
   # sends safesearch=0 with every request unless SEARXNG_SAFESEARCH says otherwise.
   searxng:
@@ -14,8 +61,8 @@ services:
     volumes:
       - ./searxng:/etc/searxng:rw
     environment:
-      # Set SEARXNG_SECRET in .env to any long random string.
-      - SEARXNG_SECRET=${SEARXNG_SECRET:?set SEARXNG_SECRET in .env}
+      # Set SEARXNG_SECRET in .env to any long random string before starting it.
+      - SEARXNG_SECRET=${SEARXNG_SECRET:-}
     restart: unless-stopped
 
   # Page fetch: HTML and PDF to Markdown.
@@ -25,6 +72,10 @@ services:
       - "127.0.0.1:11235:11235"
     shm_size: 1g
     environment:
-      # The agent sends the same value as a bearer token.
-      - CRAWL4AI_API_TOKEN=${CRAWL4AI_API_TOKEN:?set CRAWL4AI_API_TOKEN in .env}
+      # Set CRAWL4AI_API_TOKEN in .env before starting it. The agent sends the
+      # same value as a bearer token.
+      - CRAWL4AI_API_TOKEN=${CRAWL4AI_API_TOKEN:-}
     restart: unless-stopped
+
+volumes:
+  agent-postgres:

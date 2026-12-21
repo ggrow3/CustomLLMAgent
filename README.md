@@ -257,7 +257,7 @@ content.
 |---|---|
 | host allowlist | a model request to a host that is not in the mix's `hosts` raises before anything is sent |
 | free mix | a mix whose name starts with `free_` accepts only models priced at 0, and the keys of other models are never read |
-| `LOCAL_ONLY=true` | every model and embedding request to another machine raises. Web search still reaches the internet unless you pass `--no-web` |
+| `LOCAL_ONLY=true` | every model and embedding request to another machine raises, and the `hybrid_failover` mix is refused. Web search still reaches the internet unless you pass `--no-web` |
 | `--require-zdr` | a model not marked `zdr: true` cannot be used. The mark is your statement about the provider; the agent cannot verify it |
 | `MAX_COST_USD` | stops a run mid-flight, each call priced at its own model's rates |
 
@@ -467,6 +467,86 @@ adds up what the whole pipeline cost.
 - **Looking and deleting.** The Memory page in the UI lists both, with a badge on tainted memories and a
   Delete button on every row. `agent --clear-memory` deletes all of the current user's memories and lessons.
 
+## Postgres instead of SQLite
+
+By default checkpoints and the memory store are in `agent.sqlite`. To keep them in Postgres:
+
+```powershell
+docker compose up -d postgres
+```
+
+and in `.env`:
+
+```
+DB_BACKEND=postgres
+POSTGRES_URI=postgresql://agent:<password>@127.0.0.1:5433/agent
+```
+
+The compose database listens on this machine only (port 5433); its password is `POSTGRES_PASSWORD`
+(default `agent`). The tables are created on first use. Only checkpoints, memories and lessons move:
+the event log, workspaces, drafts, caches and the snapshot repository stay on disk under `DATA_DIR`.
+Each `DATA_DIR` gets a schema of its own in the database (named in `DATA_DIR/postgres_schema`), so two
+data directories on one database never see each other's threads. Nothing is copied from an existing
+`agent.sqlite`: threads started on SQLite stay there.
+
+The sidebar shows which database is in use, Settings shows where it is (never the password), and Health
+has a row for it while it is in use. A database that cannot be reached stops the agent at the start with a message saying so.
+
+## Failover from a local model to a cloud model
+
+`--mix hybrid_failover` sends every model request to a LiteLLM proxy on this machine. The proxy answers
+from your local model and, when that fails, from a cloud model.
+
+1. In `litellm_config.yaml`, replace the two `REPLACE_ME` model names and the cloud address.
+2. In `config/mixes.local.yaml`, give the same model names, the cloud model's address and its prices to the
+   `local-main` and `cloud-paid` entries, and put the cloud host in the `hybrid_failover` mix's `hosts`.
+3. Set `LITELLM_MASTER_KEY` and `PAID_CLOUD_API_KEY` in `.env`, then `docker compose up -d litellm`.
+
+The `model_info.id` of each entry in `litellm_config.yaml` must be the name of that model in the mixes file:
+that is how the agent knows who answered. It reads the answering backend from each response (the
+`x-litellm-model-id` header), shows it on that model call, and prices the call at that backend's rates. A
+failover shows on the timeline as "failover: answered by ..." with the cloud price.
+
+- `MAX_COST_USD` is checked before each call against the dearest backend, since any call may fail over, and
+  the spend counts what the answering backend really cost.
+- A reply that does not say which backend answered is recorded with unknown cost, never as free. With a cap
+  set, the run stops there.
+- `LOCAL_ONLY=true` refuses this mix: it can send a request to another machine.
+- `litellm_config.yaml` enables no guardrail and no moderation hook. Content passes through the proxy untouched.
+
+## External tools (MCP)
+
+`config/mcp.json` lists MCP servers in the usual `mcpServers` shape, with two more keys per server:
+
+```json
+{
+  "mcpServers": {
+    "notes": {
+      "command": "python",
+      "args": ["path/to/server.py"],
+      "modes": ["coding", "research"],
+      "tools": { "lookup": "read", "add_note": "write" }
+    }
+  }
+}
+```
+
+- `modes`: the modes the server's tools are offered in (`coding`, `research`). Without it the server is
+  listed but not started. Editing this file is all it takes; restart the agent afterwards.
+- `tools`: each tool's classification, `read` or `write`. **A tool that is not listed is treated as `write`.**
+
+The shipped file names no server. What the gates do with MCP tools:
+
+- A `write` tool goes through the same approval decision as a file write: asked in `safe`, asked in
+  `sandboxed` once the thread is tainted, never asked in `autonomous`.
+- Research is offered `read` tools only. Writing is offered none.
+- Whatever a server returns, including its error messages, marks the thread as tainted (source: `mcp`, with
+  the server's name) and reaches the model inside `<untrusted_source>` tags.
+
+A server's command runs on this machine with your rights, not in the sandbox: list only servers you trust.
+Settings shows every server and tool with its classification, and Health has a row per enabled server. A
+server that cannot be started stops runs in its modes until it is fixed or taken out of them.
+
 ## Custom content policy
 
 `--content-policy custom` adds the rules in `policy.yaml` to every system prompt, exactly as you wrote them,
@@ -488,6 +568,7 @@ Everything a run produces is under `DATA_DIR` (default `./data`):
 - `<user>/artifacts/<thread>/`: `report.md` and `brief.json` of a research run
 - `<user>/drafts/<thread>/`: the versions of a writing run's draft (`v1.md`, `v2.md`, ...)
 - memories and lessons are in `agent.sqlite`, per user
+- `postgres_schema`: with `DB_BACKEND=postgres`, the schema that holds this directory's checkpoints and memory
 
 Outside `DATA_DIR`: `references/` (your notes, read by Writing), `config/styles.yaml`, `policy.yaml`.
 
@@ -507,5 +588,7 @@ deletes files created after it. It does **not** undo:
 ## Checking a phase
 
 ```powershell
-powershell -File scripts/check.ps1 -Phase 10
+powershell -File scripts/check.ps1 -Phase 11
 ```
+
+From Phase 11 on the check needs the Postgres of `docker-compose.yml`: `docker compose up -d postgres`.

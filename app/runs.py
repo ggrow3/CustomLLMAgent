@@ -237,6 +237,8 @@ async def _run_thread(
         info = await runtime.threads.get(thread_id)
         runtime.load_thread(info)
         runtime.mix(runtime.mix_of(thread_id))  # the thread's mix must still pass every guard
+        if runtime.mcp is not None:
+            runtime.mcp.require(snapshot.values.get("mode") or "coding")
         if info is not None and info.control:
             await _control(runtime, thread_id, None, "resumed")
     else:
@@ -249,6 +251,8 @@ async def _run_thread(
             style = pick_style(runtime.settings.styles_file, style).name
         mix = mix or runtime.settings.mix
         runtime.mix(mix)  # ConfigError before anything is recorded
+        if runtime.mcp is not None:
+            runtime.mcp.require(mode)  # an MCP server the mode needs must be up
         info = await runtime.threads.register(
             thread_id,
             runtime.settings.user_id,

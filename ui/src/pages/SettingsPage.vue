@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { api } from '../api'
+import ExternalTools from '../components/ExternalTools.vue'
 
 interface Endpoint {
   base_url: string
@@ -399,6 +400,7 @@ onMounted(load)
           </q-card>
         </q-dialog>
       </template>
+      <ExternalTools />
     </div>
   </div>
 </template>

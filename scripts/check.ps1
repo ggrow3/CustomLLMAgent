@@ -70,6 +70,21 @@ if ($Phase -ge 2) {
     }
 }
 
+# From Phase 11 on, the Postgres tests need the database of docker-compose.yml.
+if ($Phase -ge 11) {
+    Write-Host '== postgres is running'
+    $ErrorActionPreference = 'Continue'
+    Invoke-Python scripts/pgcheck.py
+    $pgUp = ($LASTEXITCODE -eq 0)
+    $ErrorActionPreference = 'Stop'
+    if (-not $pgUp) {
+        Write-Host 'Postgres is not reachable. Start it: docker compose up -d postgres'
+        Write-Host 'The tests use postgresql://agent:agent@127.0.0.1:5433/agent; set TEST_POSTGRES_URI to use another.'
+        Write-Host 'CHECK FAILED at: postgres is running'
+        exit 1
+    }
+}
+
 # 4. The full test suite.
 Step 'pytest' { Invoke-Python -m pytest tests -q }
 

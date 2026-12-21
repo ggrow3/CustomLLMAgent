@@ -43,6 +43,9 @@ export interface PendingCall {
   kind?: string
   // `--metacognition full`: what the critic said about this call before it was put to you.
   critic?: { verdict: string; reason: string }
+  // Set for a tool of an MCP server. `classified` false: mcp.json does not
+  // classify it, so it is held to `write`.
+  mcp?: { server: string; name: string; kind: string; classified: boolean }
 }
 
 export interface Assessment {
@@ -200,10 +203,17 @@ export async function api<T = any>(path: string, method = 'GET', body?: unknown)
   return data as T
 }
 
-export async function openSession(): Promise<string | null> {
-  const session = await api<{ csrf: string; mix: string | null }>('/api/session')
+// Which database holds checkpoints and memory. The connection string is never sent.
+export interface DatabaseView {
+  backend: 'sqlite' | 'postgres'
+  file?: string
+  host?: string; port?: number; database?: string; user?: string
+}
+
+export async function openSession(): Promise<{ mix: string | null; database: DatabaseView | null }> {
+  const session = await api<{ csrf: string; mix: string | null; database?: DatabaseView }>('/api/session')
   csrf = session.csrf
-  return session.mix
+  return { mix: session.mix, database: session.database ?? null }
 }
 
 // A mix a run can be started on, or forked onto.
@@ -265,6 +275,14 @@ export function weakeningLabel(state: string | undefined): string {
     weakened: 'checked by the judge: weakened',
     not_applicable: 'not applicable to this reply',
   }[state ?? ''] ?? 'not checked'
+}
+
+// In failover mode: which backend answered the call, in words. '' for any other call.
+export function backendText(data: Record<string, any>): string {
+  if (!('backend' in data)) return ''
+  if (!data.backend) return 'the proxy did not say which backend answered'
+  const where = `${data.backend} (${data.backend_model} @ ${data.backend_host})`
+  return data.failover ? `failover: answered by ${where} instead of ${data.expected_backend}` : `answered by ${where}`
 }
 
 export function formatCallCost(data: Record<string, any>): string {

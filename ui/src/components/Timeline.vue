@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { formatCallCost, gateReason, sourceHow, type AgentEvent } from '../api'
+import { backendText, formatCallCost, gateReason, sourceHow, type AgentEvent } from '../api'
 import type { ThreadView } from '../thread'
 
 const props = defineProps<{ view: ThreadView }>()
@@ -103,7 +103,11 @@ function title(event: AgentEvent): string {
 }
 function sub(event: AgentEvent): string {
   const d = event.data
-  if (event.type === 'model_call') return `${d.tokens_in} in / ${d.tokens_out} out · ${formatCallCost(d)}`
+  if (event.type === 'model_call') {
+    // In failover mode the call says which backend answered; the price is that backend's.
+    const backend = backendText(d)
+    return `${d.tokens_in} in / ${d.tokens_out} out · ${formatCallCost(d)}${backend ? ' · ' + backend : ''}`
+  }
   if (event.type === 'model_error') return d.error ?? ''
   if (event.type === 'approval_request') return gateReason(d.reasons, props.view.detail?.taint_sources?.[0])
   if (event.type === 'run_end' && d.error) return d.error
@@ -299,6 +303,7 @@ onMounted(() => (selected.value ? reveal() : jump()))
       <div v-for="{ event } in shown" :key="event.id" class="ev" :class="[event.type, { selected: event.id === selected }]"
         role="button" tabindex="0" :aria-pressed="event.id === selected"
         data-testid="event" :data-type="event.type" :data-id="event.id"
+        :data-backend="event.data.backend || null" :data-failover="event.data.failover ? 'true' : null"
         @click="setQuery({ event: String(event.id) })" @keydown.enter="setQuery({ event: String(event.id) })">
         <div class="kind">
           <q-btn v-if="event.type === 'node'" flat round dense size="xs"

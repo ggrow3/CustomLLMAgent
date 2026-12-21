@@ -22,6 +22,7 @@ import math
 import time
 import uuid
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from dataclasses import replace as dataclass_replace
 from typing import Any, AsyncIterator, Awaitable, Callable
@@ -45,7 +46,16 @@ from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 from pydantic_ai.settings import ModelSettings
 
 from app.config import ConfigError, Endpoint, Limits, Settings, is_local_host
-from app.costs import check_cap_before_call, cost_of_call
+from app.costs import (
+    ANSWER_BASE,
+    ANSWER_FALLBACKS,
+    ANSWER_ID,
+    CallCost,
+    CostUnknown,
+    answering_backend,
+    check_cap_before_call,
+    cost_of_call,
+)
 from app.redact import scrub, scrub_text
 from app.safety import StepLimitExceeded
 from app.state import empty_cost, sum_cost
@@ -72,6 +82,12 @@ class ContextFull(Exception):
         self.estimated, self.limit = estimated, limit
 
 
+# Where the transport writes what a failover proxy's response says about the
+# backend that answered. Set for the request in hand by GuardedModel; None
+# for every other request.
+_ANSWER: ContextVar[dict[str, Any] | None] = ContextVar("answering_backend", default=None)
+
+
 class GuardTransport(httpx.AsyncBaseTransport):
     """Rejects requests to hosts outside the allowlist before they are sent."""
 
@@ -88,7 +104,16 @@ class GuardTransport(httpx.AsyncBaseTransport):
             raise HostNotAllowed(host, self.allowed, "LOCAL_ONLY is set and it is not this machine")
         if host not in self.allowed:
             raise HostNotAllowed(host, self.allowed)
-        return await self._inner.handle_async_request(request)
+        response = await self._inner.handle_async_request(request)
+        answer = _ANSWER.get()
+        if answer is not None:
+            # Read here, from the response itself: the model wrapper does not
+            # pass response headers on.
+            answer.clear()
+            for key, header in (("model_id", ANSWER_ID), ("api_base", ANSWER_BASE), ("fallbacks", ANSWER_FALLBACKS)):
+                if header in response.headers:
+                    answer[key] = response.headers[header]
+        return response
 
     async def aclose(self) -> None:
         await self._inner.aclose()
@@ -392,6 +417,8 @@ class Budget:
     rate_limited: Callable[[Exception], Awaitable[None]] | None = None
     # What the profile added to the request, for the stored record.
     prefill: str | None = None
+    # Failover: what the proxy's response said about the backend that answered.
+    answer: dict[str, Any] | None = None
 
     @property
     def limits(self) -> Limits:
@@ -457,6 +484,8 @@ class GuardedModel(WrapperModel):
             estimated_tokens_in=estimated,
             max_tokens_out=limits.max_output_tokens,
         )
+        b.answer = {} if b.endpoint.backends else None
+        _ANSWER.set(b.answer)
         b.in_flight = True  # no await since the checks: a peer cannot slip in between
         b.current_call = uuid.uuid4().hex[:12]
         b.messages = original
@@ -512,7 +541,25 @@ class GuardedModel(WrapperModel):
     async def _after(self, response: ModelResponse) -> None:
         b = self.budget
         usage = response.usage
-        call = cost_of_call(b.endpoint, usage.input_tokens or 0, usage.output_tokens or 0)
+        tokens_in, tokens_out = usage.input_tokens or 0, usage.output_tokens or 0
+        served: dict[str, Any] = {}
+        unidentified = False
+        if b.endpoint.backends:
+            # Failover: the call is priced at the rates of the backend that
+            # answered, which only the response says.
+            backend = answering_backend(b.endpoint, b.answer)
+            first = b.endpoint.backends[0]
+            if backend is None:
+                unidentified = True
+                call = CallCost(state="unknown", usd=None, tokens_in=tokens_in, tokens_out=tokens_out)
+                served = {"backend": None, "expected_backend": first.name,
+                          "answer": dict(b.answer or {})}
+            else:
+                call = cost_of_call(backend, tokens_in, tokens_out)
+                served = {"backend": backend.name, "backend_model": backend.model, "backend_host": backend.host,
+                          "expected_backend": first.name, "failover": backend.name != first.name}
+        else:
+            call = cost_of_call(b.endpoint, tokens_in, tokens_out)
         duration = round(time.monotonic() - b.started, 3)
         if b.store is not None and b.current_call and b.request is not None:
             raw = ModelMessagesTypeAdapter.dump_python([response], mode="json")[0]
@@ -537,12 +584,20 @@ class GuardedModel(WrapperModel):
                     "duration": duration,
                     # The final text. It equals the deltas, concatenated.
                     "text": response_text(response),
+                    **served,
                 }
         )
         if found is not None:
             data["refusal"] = found
         if b.emit is not None:
             await b.emit(data)
+        if unidentified and b.limits.max_cost_usd is not None:
+            # The call is on record as `unknown`. A cap cannot be held against
+            # a cost that is not known, so the run stops here.
+            raise CostUnknown(b.endpoint.host, (
+                f"MAX_COST_USD is set but the proxy at {b.endpoint.host} did not say which backend answered "
+                f"(no usable {ANSWER_ID} header), so the call cannot be priced; "
+                "a call with unknown cost is refused while a cap is set"))
         if found is not None and b.on_verdict is not None:
             await b.on_verdict(found, response, data)
 

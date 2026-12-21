@@ -1,0 +1,45 @@
+# The LiteLLM proxy behind --mix hybrid_failover.
+#
+#   docker compose up -d litellm        (listens on 127.0.0.1:4000 only)
+#
+# A request for the model group `failover` goes to the local model. When that
+# fails, the proxy sends it to the cloud model instead. The agent reads which
+# one answered from the response (the x-litellm-model-id header) and prices
+# the call at that backend's rates, so:
+#
+#   Each `model_info.id` below MUST be the name of that model in
+#   config/mixes.yaml (the `backends` of the `failover` entry).
+#
+# Content is passed through untouched. This file enables no guardrail and no
+# moderation hook: it has no `guardrails` section, no model lists a guardrail,
+# and no callback is registered. Keep it that way (models-and-content.md M7).
+
+model_list:
+  # The local model. Replace the model name and, if needed, the address.
+  # host.docker.internal is this machine as seen from the proxy's container.
+  - model_name: failover
+    litellm_params:
+      model: openai/REPLACE_ME
+      api_base: http://host.docker.internal:8000/v1
+      api_key: none
+    model_info:
+      id: local-main
+
+  # The cloud model. It is called only through the fallback below.
+  - model_name: failover-cloud
+    litellm_params:
+      model: openai/REPLACE_ME
+      api_base: https://REPLACE_ME.example/v1
+      api_key: os.environ/PAID_CLOUD_API_KEY
+    model_info:
+      id: cloud-paid
+
+router_settings:
+  # Local first; the cloud model only when the local one fails.
+  fallbacks:
+    - failover: [failover-cloud]
+  num_retries: 0
+  timeout: 600
+
+# The key the agent must send is LITELLM_MASTER_KEY, which the proxy reads
+# from its environment (set it in .env; docker-compose.yml passes it on).

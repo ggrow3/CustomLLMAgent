@@ -33,15 +33,20 @@ class CostCapExceeded(Exception):
 class CostUnknown(Exception):
     """A cap is set but the endpoint has no prices, so the cap cannot be enforced."""
 
-    def __init__(self, host: str) -> None:
-        super().__init__(
+    def __init__(self, host: str, message: str | None = None) -> None:
+        super().__init__(message or (
             f"MAX_COST_USD is set but {host} has no PRICE_IN / PRICE_OUT; "
             "a call with unknown cost is refused while a cap is set"
-        )
+        ))
         self.host = host
 
 
 def cost_state(endpoint: Endpoint) -> CostState:
+    if endpoint.backends:
+        # Before a call through a failover proxy, any of its backends may
+        # answer: the state is the least known of theirs.
+        states = {cost_state(backend) for backend in endpoint.backends}
+        return "unknown" if "unknown" in states else "priced" if "priced" in states else "local"
     if endpoint.is_local:
         return "local"
     if endpoint.priced:
@@ -72,6 +77,44 @@ class CallCost:
         return delta
 
 
+# What a LiteLLM proxy says about the deployment that answered (its response headers).
+ANSWER_ID = "x-litellm-model-id"
+ANSWER_BASE = "x-litellm-model-api-base"
+ANSWER_FALLBACKS = "x-litellm-attempted-fallbacks"
+
+
+def answering_backend(endpoint: Endpoint, answer: dict[str, Any] | None) -> Endpoint | None:
+    """The backend that answered a call through a failover proxy, read from the response.
+
+    The proxy names the deployment in `x-litellm-model-id` (the `model_info.id`
+    of litellm_config.yaml, which is the backend's name in mixes.yaml). When
+    that header is absent, `x-litellm-model-api-base` decides, if exactly one
+    backend is at that host. None: the response does not say.
+    """
+    answer = answer or {}
+    named = str(answer.get("model_id") or "").strip()
+    for backend in endpoint.backends:
+        if named and backend.name == named:
+            return backend
+    if named:
+        return None  # it names a deployment this mix does not know: never guess
+    base = str(answer.get("api_base") or "").strip()
+    if base:
+        from urllib.parse import urlparse
+
+        host = (urlparse(base if "://" in base else f"http://{base}").hostname or "").lower()
+        at_host = [b for b in endpoint.backends if b.host.lower() == host]
+        if len(at_host) == 1:
+            return at_host[0]
+    return None
+
+
+def worst_case(endpoint: Endpoint) -> Endpoint | None:
+    """The dearest priced model a call to this endpoint could be answered by, or None."""
+    priced = [e for e in (endpoint.backends or (endpoint,)) if cost_state(e) == "priced"]
+    return max(priced, key=lambda e: (e.price_in or 0) + (e.price_out or 0)) if priced else None
+
+
 def cost_of_call(endpoint: Endpoint, tokens_in: int, tokens_out: int) -> CallCost:
     state = cost_state(endpoint)
     usd = price(endpoint, tokens_in, tokens_out) if state == "priced" else None
@@ -93,6 +136,13 @@ def check_cap_before_call(
     spend rather than after it.
     """
     if cap_usd is None:
+        return
+    if endpoint.backends:
+        # Which backend answers is known only from the response, so the call
+        # must fit under the cap whichever one it is.
+        for backend in endpoint.backends:
+            check_cap_before_call(backend, spent_usd=spent_usd, cap_usd=cap_usd,
+                                  estimated_tokens_in=estimated_tokens_in, max_tokens_out=max_tokens_out)
         return
     state = cost_state(endpoint)
     if state == "local":

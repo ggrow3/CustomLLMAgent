@@ -27,10 +27,11 @@ def build_query_planner(model: Model, policy: str, retries: int) -> Agent[None, 
                  retries=retries)
 
 
-def build_researcher(model: Model, policy: str, retries: int) -> Agent[ResearchDeps, str]:
-    """A research agent. Its tools are the read-only web tools and nothing else."""
+def build_researcher(model: Model, policy: str, retries: int, mcp_tools: Any = ()) -> Agent[ResearchDeps, str]:
+    """A research agent. Its tools are the read-only web tools, and the MCP
+    tools that mcp.json classifies as `read`. Nothing else."""
     return Agent(model, deps_type=ResearchDeps, output_type=str, system_prompt=system_prompt("researcher", policy),
-                 tools=research_tools(), retries=retries)
+                 tools=[*research_tools(), *mcp_tools], retries=retries)
 
 
 def build_synthesizer(model: Model, policy: str, retries: int) -> Agent[None, str]:

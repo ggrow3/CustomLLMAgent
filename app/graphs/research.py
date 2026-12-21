@@ -173,7 +173,9 @@ def build_research_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | N
         try:
             output, refused = await run_role(
                 state, thread_id, "researcher",  # type: ignore[arg-type]
-                lambda model: build_researcher(model, runtime.policy_for(thread_id), limits.max_tool_retries),
+                lambda model: build_researcher(
+                    model, runtime.policy_for(thread_id), limits.max_tool_retries,
+                    runtime.mcp.research_tools() if runtime.mcp is not None else ()),
                 researcher_prompt(state["task"], branch["question"], runtime.web.no_web),
                 budgets=budgets, box=box, deps=deps, tag=tag, peers=peers_for(thread_id, state))  # type: ignore[arg-type]
             if refused is not None:

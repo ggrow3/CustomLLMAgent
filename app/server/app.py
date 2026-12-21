@@ -26,6 +26,7 @@ from app.llm_factory import allowed_hosts, build_endpoint_model, model_judge
 from app.redact import scrub_text
 from app.runs import LimitRaised, RunManager, UsageError, effective_status, pending_calls, thread_config, tighten_limits
 from app.safety import TIERS
+from app import pgstore
 from app.server import health as health_checks
 from app.server.security import COOKIE, Security
 from app.snapshots import SnapshotError
@@ -94,8 +95,29 @@ def create_app(
     audit = modelcontrol.Audit(data_dir)
     app.state.closing = asyncio.Event()  # set when the server is shutting down
 
+    def database_view() -> dict[str, Any]:
+        """Which database holds checkpoints and memory. Never the URI: it holds a password."""
+        s = runtime.settings
+        if s.db_backend == "postgres":
+            return {"backend": "postgres", **pgstore.describe(s.postgres_uri)}
+        return {"backend": "sqlite", "file": str(s.data_dir / "agent.sqlite")}
+
     async def get_health() -> list[dict[str, Any]]:
-        return await (health() if health else health_checks.run_checks(runtime.settings))
+        rows = list(await (health() if health else health_checks.run_checks(runtime.settings)))
+        # The rows of Phase 11, whoever supplied the others.
+        have = {row["id"] for row in rows}
+        try:
+            proxy = health_checks.failover_proxy(runtime.mix())
+        except ConfigError:
+            proxy = None
+        # Each appears only when it is in use: Postgres with DB_BACKEND=postgres, the
+        # proxy when the active mix fails over through it, a row per enabled MCP server.
+        more = [*health_checks.mcp_rows(runtime.mcp)]
+        if proxy is not None:
+            more.insert(0, await health_checks.check_litellm(proxy, runtime.transport))
+        if runtime.settings.db_backend == "postgres":
+            more.insert(0, await health_checks.check_postgres(runtime.settings))
+        return [*rows, *(row for row in more if row["id"] not in have)]
 
     @app.middleware("http")
     async def guard(request: Request, call_next):
@@ -139,7 +161,8 @@ def create_app(
     async def session(request: Request):
         return {"csrf": security.sessions[security.session_of(request)], "user": runtime.settings.user_id,
                 # The mix a run gets when none is chosen. None: the endpoint from .env.
-                "mix": runtime.settings.mix}
+                "mix": runtime.settings.mix,
+                "database": database_view()}
 
     # --- threads -----------------------------------------------------------
 
@@ -950,6 +973,13 @@ def create_app(
                 # Fixed when the server starts: it decides the shape of the graph.
                 "metacognition": runtime.settings.metacognition}
 
+    @app.get("/api/mcp")
+    async def mcp_view():
+        """The MCP servers of config/mcp.json and each tool's classification. Read-only."""
+        hub = runtime.mcp
+        return {"file": str(runtime.settings.mcp_file), "exists": runtime.settings.mcp_file.is_file(),
+                "servers": hub.catalog() if hub is not None else []}
+
     @app.get("/api/health")
     async def health_view():
         rows = await get_health()
@@ -974,6 +1004,7 @@ def create_app(
         return {
             # The active mix and each role's model. Read-only here: no key value is in it.
             "mix": describe(active) if active is not None else None,
+            "database": database_view(),
             "local_only": runtime.settings.local_only,
             "require_zdr": runtime.settings.require_zdr,
             "metacognition": runtime.settings.metacognition,

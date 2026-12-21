@@ -1,6 +1,6 @@
 """Long-term memory and lessons (`phase-08.md`, `architecture.md` A9, `metacognition.md` G4).
 
-Two stores per user, both in `agent.sqlite`:
+Two stores per user, both in `agent.sqlite` (or in Postgres with `DB_BACKEND=postgres`):
 
 - `memories`: what an agent saved with `save_memory`. A memory saved by a
   tainted thread is stored with `tainted: true`, and recalling it taints the
@@ -44,6 +44,20 @@ CREATE TABLE IF NOT EXISTS store (
     embed_model TEXT,
     PRIMARY KEY (user_id, kind, id)
 );
+"""
+
+# The same table on Postgres (`DB_BACKEND=postgres`), created on first use.
+_PG_SCHEMA = """
+CREATE TABLE IF NOT EXISTS store (
+    user_id     TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    id          TEXT NOT NULL,
+    value       TEXT NOT NULL,
+    created     DOUBLE PRECISION NOT NULL,
+    vector      TEXT,
+    embed_model TEXT,
+    PRIMARY KEY (user_id, kind, id)
+)
 """
 
 
@@ -160,16 +174,64 @@ def parse_lessons(text: str, limit: int = 3) -> list[str]:
     return found[:limit]
 
 
+_FROM_ENV: Any = object()
+
+
+class _SqliteDb:
+    """The store's statements on the SQLite file under DATA_DIR."""
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._conn: aiosqlite.Connection | None = None
+
+    async def open(self, schema: str) -> None:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = await aiosqlite.connect(self._path)
+        await self._conn.executescript(schema)
+        await self._conn.commit()
+
+    async def close(self) -> None:
+        if self._conn is not None:
+            await self._conn.close()
+            self._conn = None
+
+    async def run(self, sql: str, params: tuple[Any, ...] = ()) -> tuple[list[tuple[Any, ...]], int]:
+        """Run one statement. Returns (rows, rows affected)."""
+        assert self._conn is not None
+        cur = await self._conn.execute(sql, params)
+        rows = [tuple(row) for row in await cur.fetchall()] if cur.description is not None else []
+        await self._conn.commit()
+        return rows, cur.rowcount
+
+
 class MemoryStore:
-    def __init__(self, db_path: Path, embedder: Embedder | None = None) -> None:
+    """Memories and lessons, in `agent.sqlite` or, with `DB_BACKEND=postgres`, in Postgres.
+
+    `postgres_uri` says which: a URI is Postgres, None is the SQLite file.
+    Left out, it follows DB_BACKEND and POSTGRES_URI of the environment, as
+    the rest of the process does.
+    """
+
+    def __init__(self, db_path: Path, embedder: Embedder | None = None, *,
+                 postgres_uri: Any = _FROM_ENV) -> None:
         self._db_path, self.embedder = db_path, embedder
-        self._db: aiosqlite.Connection | None = None
+        if postgres_uri is _FROM_ENV:
+            from app.config import default_database
+
+            postgres_uri = default_database()[1]
+        self.postgres_uri: str | None = postgres_uri
+        self._db: Any = None
 
     async def __aenter__(self) -> "MemoryStore":
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._db = await aiosqlite.connect(self._db_path)
-        await self._db.executescript(_SCHEMA)
-        await self._db.commit()
+        if self.postgres_uri:
+            from app.pgstore import PostgresDb
+
+            db: Any = PostgresDb(self.postgres_uri, self._db_path.parent)
+            await db.open(_PG_SCHEMA)
+        else:
+            db = _SqliteDb(self._db_path)
+            await db.open(_SCHEMA)
+        self._db = db
         return self
 
     async def __aexit__(self, *exc: object) -> None:
@@ -182,10 +244,9 @@ class MemoryStore:
     async def _put(self, user_id: str, kind: str, prefix: str, value: dict[str, Any]) -> dict[str, Any]:
         assert self._db is not None and kind in KINDS
         item = {"id": f"{prefix}-{uuid.uuid4().hex[:8]}", "created": time.time(), **value}
-        await self._db.execute(
+        await self._db.run(
             "INSERT INTO store (user_id, kind, id, value, created) VALUES (?, ?, ?, ?, ?)",
             (user_id, kind, item["id"], json.dumps(item, ensure_ascii=False), item["created"]))
-        await self._db.commit()
         return item
 
     async def save_memory(self, user_id: str, text: str, *, tainted: bool, thread_id: str | None = None,
@@ -212,52 +273,56 @@ class MemoryStore:
 
     async def delete(self, user_id: str, kind: str, item_id: str) -> bool:
         assert self._db is not None
-        cur = await self._db.execute(
+        _, count = await self._db.run(
             "DELETE FROM store WHERE user_id = ? AND kind = ? AND id = ?", (user_id, kind, item_id))
-        await self._db.commit()
-        return cur.rowcount > 0
+        return count > 0
 
     async def clear(self, user_id: str, kind: str | None = None) -> int:
         assert self._db is not None
         if kind is None:
-            cur = await self._db.execute("DELETE FROM store WHERE user_id = ?", (user_id,))
+            _, count = await self._db.run("DELETE FROM store WHERE user_id = ?", (user_id,))
         else:
-            cur = await self._db.execute("DELETE FROM store WHERE user_id = ? AND kind = ?", (user_id, kind))
-        await self._db.commit()
-        return cur.rowcount
+            _, count = await self._db.run("DELETE FROM store WHERE user_id = ? AND kind = ?", (user_id, kind))
+        return count
 
     # --- reading ------------------------------------------------------------
 
     async def items(self, user_id: str, kind: str) -> list[dict[str, Any]]:
         """Everything of one kind for one user, oldest first. Never another user's."""
         assert self._db is not None
-        cur = await self._db.execute(
+        rows, _ = await self._db.run(
             "SELECT value FROM store WHERE user_id = ? AND kind = ? ORDER BY created, id", (user_id, kind))
-        return [json.loads(raw) for (raw,) in await cur.fetchall()]
+        return [json.loads(raw) for (raw,) in rows]
 
     async def get(self, user_id: str, kind: str, item_id: str) -> dict[str, Any] | None:
         assert self._db is not None
-        cur = await self._db.execute(
+        rows, _ = await self._db.run(
             "SELECT value FROM store WHERE user_id = ? AND kind = ? AND id = ?", (user_id, kind, item_id))
-        row = await cur.fetchone()
-        return json.loads(row[0]) if row else None
+        return json.loads(rows[0][0]) if rows else None
 
     async def stale(self, user_id: str, kind: str = MEMORIES) -> int:
         """How many stored vectors were not made by the current embedding model."""
         assert self._db is not None
         if self.embedder is None:
             return 0
-        cur = await self._db.execute(
+        rows, _ = await self._db.run(
             "SELECT COUNT(*) FROM store WHERE user_id = ? AND kind = ? AND (embed_model IS NULL OR embed_model != ?)",
             (user_id, kind, self.embedder.model))
-        return (await cur.fetchone())[0]
+        return int(rows[0][0])
+
+    async def embeddings(self, user_id: str, kind: str = MEMORIES) -> list[tuple[str | None, int | None]]:
+        """Each stored item's embedding model and vector length, oldest first."""
+        assert self._db is not None
+        rows, _ = await self._db.run(
+            "SELECT embed_model, vector FROM store WHERE user_id = ? AND kind = ? ORDER BY created, id",
+            (user_id, kind))
+        return [(model, len(json.loads(vector)) if vector is not None else None) for model, vector in rows]
 
     async def _vectors(self, user_id: str, kind: str) -> tuple[dict[str, list[float]], int]:
         """Each item's vector from the current model. Missing and stale ones are made now."""
         assert self._db is not None and self.embedder is not None
-        cur = await self._db.execute(
+        rows, _ = await self._db.run(
             "SELECT id, value, vector, embed_model FROM store WHERE user_id = ? AND kind = ?", (user_id, kind))
-        rows = await cur.fetchall()
         vectors: dict[str, list[float]] = {}
         todo: list[tuple[str, str]] = []
         for item_id, raw, vector, model in rows:
@@ -269,10 +334,9 @@ class MemoryStore:
             made = await self.embedder.embed([text for _, text in todo])
             for (item_id, _), vector in zip(todo, made):
                 vectors[item_id] = vector
-                await self._db.execute(
+                await self._db.run(
                     "UPDATE store SET vector = ?, embed_model = ? WHERE user_id = ? AND kind = ? AND id = ?",
                     (json.dumps(vector), self.embedder.model, user_id, kind, item_id))
-            await self._db.commit()
         return vectors, len(todo)
 
     async def recall(self, user_id: str, query: str, k: int = RECALL_K, kind: str = MEMORIES) -> dict[str, Any]:

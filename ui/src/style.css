@@ -362,3 +362,6 @@ table.plain tfoot th { border-top: 2px solid var(--line); border-bottom: 0; }
 .facts dd { margin: 0; overflow-wrap: anywhere; }
 .compare pre.text { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--ground); border: 1px solid var(--line);
   border-radius: 4px; padding: 0.5rem 0.6rem; max-height: 26rem; overflow: auto; }
+
+.dbfoot { position: sticky; bottom: 0; margin-top: 0.75rem; padding: 0.5rem 0.75rem; background: var(--panel);
+  border-top: 1px solid var(--line); }

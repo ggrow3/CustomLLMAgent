@@ -135,6 +135,8 @@ class Runtime:
     calibration: Any = None
     # Waits out a rate limit. Tests replace it.
     sleep: Any = None
+    # The MCP servers of config/mcp.json (app.mcp.McpHub). None: no MCP tools.
+    mcp: Any = None
     _mixes: dict[str, Any] = field(default_factory=dict, repr=False)
     _built: dict[Any, Model] = field(default_factory=dict, repr=False)
     _clients: dict[Any, Any] = field(default_factory=dict, repr=False)
@@ -580,7 +582,8 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
                     GuardedModel(shared.ladder(state, "executor")[pos][1], budget),
                     runtime.policy_for(thread_id),
                     limits.max_tool_retries,
-                    [*shell_tools(), *memory_tools(), *runtime.extra_tools],
+                    [*shell_tools(), *memory_tools(), *runtime.extra_tools,
+                     *(runtime.mcp.coding_tools() if runtime.mcp is not None else [])],
                     assess,
                 )
                 try:
@@ -794,7 +797,11 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
     def _pending_calls(requests: DeferredToolRequests, tainted: bool, safety: str) -> list[dict[str, Any]]:
         calls = []
         for part in requests.approvals:
-            kind = runtime.extra_tool_kinds.get(part.tool_name) or tool_kind(part.tool_name)
+            # An MCP tool's kind is its classification in mcp.json; one that
+            # is not classified there is held to `write`.
+            external = runtime.mcp.find(part.tool_name) if runtime.mcp is not None else None
+            kind = (external.kind if external is not None else None) \
+                or runtime.extra_tool_kinds.get(part.tool_name) or tool_kind(part.tool_name)
             args = part.args_as_dict()
             network = kind == "shell" and bool(args.get("network"))
             decision = decide(safety, kind, tainted=tainted, network=network)  # type: ignore[arg-type]
@@ -807,6 +814,7 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
                     "needs_approval": decision.needs_approval,
                     "reason": decision.reason,
                     "reasons": list(decision.reasons),
+                    **({"mcp": external.row()} if external is not None else {}),
                 }
             )
         return calls
@@ -838,6 +846,7 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
                     "reason": call["reason"],
                     "reasons": call["reasons"],
                     **({"critic": call["critic"]} if call.get("critic") else {}),
+                    **({"mcp": call["mcp"]} if call.get("mcp") else {}),
                 },
                 dedup_key=f"{epoch}:request:{call['tool_call_id']}",
             )

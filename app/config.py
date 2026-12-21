@@ -7,12 +7,12 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
-CURRENT_PHASE = 10
+CURRENT_PHASE = 11
 
 
 class ConfigError(Exception):
@@ -30,7 +30,6 @@ class NotAvailableYet(ConfigError):
 # Env vars introduced by later phases. Setting one now is an error, so a
 # setting can never be silently ignored.
 _LATER_ENV = (
-    "POSTGRES_URI",
     "AUTH_MODE",
     "ABLITERATE_CMD",
 )
@@ -79,6 +78,10 @@ class Endpoint:
     profile: Profile | None = None
     # Where a provider without a base_url of its own sends its requests.
     host_name: str | None = None
+    # Failover (`phase-11.md`): this endpoint is a local proxy, and these are
+    # the models that may answer through it, the preferred one first. Each is
+    # priced at its own rates. Empty for an ordinary model.
+    backends: tuple["Endpoint", ...] = ()
 
     @property
     def host(self) -> str:
@@ -186,6 +189,13 @@ class Settings:
     # The environment a mix reads its keys from, by the names in `api_key_env`.
     # A key is read only for a model of the mix that is being used.
     env: dict[str, str] = field(default_factory=dict, repr=False, compare=False)
+    # --- storage (Phase 11) ---
+    # Where checkpoints and the memory store live. Run data stays under data_dir either way.
+    db_backend: str = field(default_factory=lambda: default_database()[0])
+    # Holds a password: never shown, logged or sent to the UI.
+    postgres_uri: str | None = field(default_factory=lambda: default_database()[1], repr=False)
+    # MCP servers and the classification of their tools.
+    mcp_file: Path = field(default_factory=lambda: Path("config/mcp.json").resolve())
 
     def tolerance_for(self, role: str) -> float:
         return self.soft_tolerance_by_role.get(role, self.soft_tolerance)
@@ -209,8 +219,34 @@ def check_env_available(env: dict[str, str]) -> None:
     for name in _LATER_ENV:
         if (env.get(name) or "").strip():
             raise NotAvailableYet(name)
-    if (env.get("DB_BACKEND") or "sqlite").strip().lower() != "sqlite":
-        raise NotAvailableYet("DB_BACKEND=" + env["DB_BACKEND"].strip())
+
+
+DB_BACKENDS = ("sqlite", "postgres")
+
+
+def load_database(env: Mapping[str, str]) -> tuple[str, str | None]:
+    """(DB_BACKEND, POSTGRES_URI). The URI is None unless the backend is postgres."""
+    backend = (env.get("DB_BACKEND") or "sqlite").strip().lower()
+    uri = (env.get("POSTGRES_URI") or "").strip() or None
+    if backend not in DB_BACKENDS:
+        raise ConfigError(f"DB_BACKEND is one of {', '.join(DB_BACKENDS)}, got {backend!r}")
+    if backend == "postgres":
+        if uri is None:
+            raise ConfigError(
+                "DB_BACKEND=postgres needs POSTGRES_URI, for example "
+                "postgresql://agent:<password>@127.0.0.1:5433/agent (docker compose up -d postgres)")
+        if not uri.startswith(("postgresql://", "postgres://")):
+            raise ConfigError("POSTGRES_URI must start with postgresql://")
+        return backend, uri
+    if uri is not None:
+        # A setting is never silently ignored.
+        raise ConfigError("POSTGRES_URI is set but DB_BACKEND is not postgres; set DB_BACKEND=postgres or remove it")
+    return backend, None
+
+
+def default_database() -> tuple[str, str | None]:
+    """The database of this process's environment, for code that is not handed Settings."""
+    return load_database(os.environ)
 
 
 # The UI's settings page writes here; `.env` is never edited (`ui.md` U14).
@@ -388,6 +424,7 @@ def load_settings(
         env = dict(os.environ)
     check_env_available(env)
     env = dict(env)
+    database = load_database(env)
     data_dir = Path((env.get("DATA_DIR") or "./data").strip()).resolve()
     for key, value in read_overrides(data_dir).items():
         env[OVERRIDE_KEYS[key]] = "" if value is None else str(value)
@@ -469,6 +506,8 @@ def load_settings(
         judge=load_judge(env),
         mix=mix,
         mixes_file=mixes_file,
+        db_backend=database[0],
+        postgres_uri=database[1],
         local_only=local_only,
         require_zdr=require_zdr,
         role_models=role_models,
@@ -482,5 +521,6 @@ def load_settings(
         embed=load_embed(env, endpoint),
         **{name: Path(env[key].strip()).resolve()
            for name, key in (("references_dir", "REFERENCES_DIR"), ("styles_file", "STYLES_FILE"),
-                             ("policy_file", "POLICY_FILE")) if (env.get(key) or "").strip()},
+                             ("policy_file", "POLICY_FILE"), ("mcp_file", "MCP_FILE"))
+           if (env.get(key) or "").strip()},
     )

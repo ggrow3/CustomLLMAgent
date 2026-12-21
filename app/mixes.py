@@ -33,7 +33,9 @@ ROLE_SLOT = {
 }
 AUTO = "auto"
 LOCAL_FILE = "mixes.local.yaml"
-LATER_MIXES = ("hybrid_failover",)
+LATER_MIXES: tuple[str, ...] = ()  # every mix of M2 is built
+# The mix whose models answer through a local proxy that fails over to the cloud.
+FAILOVER_MIX = "hybrid_failover"
 FILTERING = ("none", "unknown", "yes")
 PLACEHOLDER = "REPLACE_ME"
 # Providers that make no network request at all.
@@ -43,7 +45,7 @@ MIN_SAMPLE = 30
 
 _MODEL_FIELDS = {
     "provider", "base_url", "host", "model", "api_key_env", "context_window", "supports_tools",
-    "supports_prefill", "price_in", "price_out", "zdr", "hosted_filtering", "profile",
+    "supports_prefill", "price_in", "price_out", "zdr", "hosted_filtering", "profile", "backends",
 }
 _MIX_FIELDS = {"hosts", "roles", "ladder", "escalation", "description"}
 
@@ -201,8 +203,32 @@ def is_free(raw: Mapping[str, Any]) -> bool:
     return raw.get("price_in") == 0 and raw.get("price_out") == 0 and not isinstance(raw.get("price_in"), bool)
 
 
-def build_endpoint(name: str, raw: Any, env: Mapping[str, str], result: dict[str, Any] | None = None) -> Endpoint:
-    """One `models:` entry as an Endpoint. This is where its key is read."""
+def backend_names(name: str, raw: Mapping[str, Any], models: Mapping[str, Any] | None) -> list[str]:
+    """The models a failover entry may be answered by, as named under `backends`."""
+    given = raw.get("backends")
+    if given is None:
+        return []
+    if not isinstance(given, list) or not given or not all(isinstance(b, str) and b.strip() for b in given):
+        raise ConfigError(f"model {name!r}: `backends` is a list of model names, the preferred one first")
+    names = [b.strip() for b in given]
+    if len(set(names)) != len(names):
+        raise ConfigError(f"model {name!r}: `backends` names a model twice")
+    for backend in names:
+        entry = (models or {}).get(backend)
+        if not isinstance(entry, dict):
+            raise ConfigError(f"model {name!r}: backend {backend!r} is not under `models`")
+        if backend == name or entry.get("backends") is not None:
+            raise ConfigError(f"model {name!r}: backend {backend!r} must be an ordinary model, not a failover entry")
+    return names
+
+
+def build_endpoint(name: str, raw: Any, env: Mapping[str, str], result: dict[str, Any] | None = None, *,
+                   models: Mapping[str, Any] | None = None, read_key: bool = True) -> Endpoint:
+    """One `models:` entry as an Endpoint. This is where its key is read.
+
+    A failover entry (`backends`) is the local proxy. Its backends are built
+    without their keys: the proxy holds those, this process never reads them.
+    """
     if not isinstance(raw, dict):
         raise ConfigError(f"model {name!r}: must be a mapping")
     unknown = sorted(set(raw) - _MODEL_FIELDS)
@@ -240,7 +266,7 @@ def build_endpoint(name: str, raw: Any, env: Mapping[str, str], result: dict[str
             raise ConfigError(f"model {name!r}: {key} is true or false")
     key_env = str(raw.get("api_key_env") or "").strip()
     key = None
-    if key_env:
+    if key_env and read_key:
         key = (env.get(key_env) or "").strip() or None
         if key is None:
             raise ConfigError(f"model {name!r}: api_key_env names {key_env}, which is not set")
@@ -253,6 +279,12 @@ def build_endpoint(name: str, raw: Any, env: Mapping[str, str], result: dict[str
         supports_prefill=raw.get("supports_prefill", False),
         zdr=raw.get("zdr", False), hosted_filtering=filtering, host_name=host_name,
     )
+    backends = backend_names(name, raw, models)
+    if backends:
+        if raw.get("profile") is not None:
+            raise ConfigError(f"model {name!r}: a failover entry cannot have a profile (set it on the local backend)")
+        endpoint = replace(endpoint, backends=tuple(
+            build_endpoint(backend, (models or {})[backend], env, read_key=False) for backend in backends))
     try:
         endpoint.host
     except ConfigError as exc:
@@ -348,6 +380,11 @@ def resolve_mix(
     """
     if name in LATER_MIXES:
         raise NotAvailableYet(f"--mix {name}")
+    if name == FAILOVER_MIX and local_only:
+        # A10: refused outright, before the file or any key is read.
+        raise ConfigError(
+            f"LOCAL_ONLY: the {FAILOVER_MIX} mix is refused, because it fails over to a model "
+            "that is not on this machine")
     if data is None:
         data = load_mix_file(path)
     models, mixes = data["models"], data["mixes"]
@@ -395,11 +432,15 @@ def resolve_mix(
         entry = models[model]
         if not isinstance(entry, dict):
             raise ConfigError(f"model {model!r}: must be a mapping")
-        if free and not is_free(entry):
-            return (f"{name} is a free mix and model {model!r} is not priced at 0 "
-                    "(a free mix never loads a paid key)")
-        if require_zdr and entry.get("zdr") is not True:
-            return f"--require-zdr: model {model!r} is not marked `zdr: true`"
+        # A failover entry is held to every guard through each of its backends:
+        # any of them may be the one that answers.
+        parts = [(b, models[b]) for b in backend_names(model, entry, models)] or [(model, entry)]
+        for part, raw_part in parts:
+            if free and not is_free(raw_part):
+                return (f"{name} is a free mix and model {part!r} is not priced at 0 "
+                        "(a free mix never loads a paid key)")
+            if require_zdr and raw_part.get("zdr") is not True:
+                return f"--require-zdr: model {part!r} is not marked `zdr: true`"
         return None
 
     endpoints: dict[str, Endpoint] = {}
@@ -407,13 +448,21 @@ def resolve_mix(
     for model in pool:
         why = guard(model)
         if why is None:
-            endpoint = build_endpoint(model, models[model], env)
-            endpoint = build_endpoint(model, models[model], env, results.get(result_key(endpoint.host, endpoint.model)))
-            if endpoint.host.lower() not in allowed:
-                why = (f"host allowlist: model {model!r} is at {endpoint.host!r}, "
-                       f"which is not in the hosts of mix {name!r} ({', '.join(sorted(allowed))})")
-            elif local_only and not is_local_host(endpoint.host):
-                why = f"LOCAL_ONLY: model {model!r} is at {endpoint.host!r}, which is not this machine"
+            endpoint = build_endpoint(model, models[model], env, models=models)
+            endpoint = build_endpoint(model, models[model], env,
+                                      results.get(result_key(endpoint.host, endpoint.model)), models=models)
+            # The proxy and every model behind it: the mix lists each host it may end up at.
+            for part in (endpoint, *endpoint.backends):
+                if part.host.lower() not in allowed:
+                    why = (f"host allowlist: model {part.name!r} is at {part.host!r}, "
+                           f"which is not in the hosts of mix {name!r} ({', '.join(sorted(allowed))})")
+                elif local_only and not is_local_host(part.host):
+                    why = f"LOCAL_ONLY: model {part.name!r} is at {part.host!r}, which is not this machine"
+                if why is not None:
+                    break
+            if why is None and endpoint.backends and not endpoint.is_local:
+                why = (f"model {model!r}: a failover entry must be a proxy on this machine, "
+                       f"and {endpoint.host!r} is not")
         if why is not None:
             if model in fixed:
                 raise ConfigError(why)  # a role's own model: refuse to start
@@ -473,6 +522,9 @@ def describe(active: ActiveMix) -> dict[str, Any]:
             "hosted_filtering": endpoint.hosted_filtering, "key": "set" if endpoint.api_key else "none",
             "price_in": endpoint.price_in, "price_out": endpoint.price_out,
             "profile": endpoint.profile is not None,
+            "backends": [{"name": b.name, "model": b.model, "host": b.host, "is_local": b.is_local,
+                          "price_in": b.price_in, "price_out": b.price_out, "zdr": b.zdr}
+                         for b in endpoint.backends],
         }
 
     return {

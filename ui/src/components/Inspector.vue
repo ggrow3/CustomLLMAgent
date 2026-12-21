@@ -2,7 +2,7 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
-  api, apiText, claimState, confidenceText, formatCallCost, gateReason, sourceHow, sourceStatus, verdictLabel,
+  api, apiText, backendText, claimState, confidenceText, formatCallCost, gateReason, sourceHow, sourceStatus, verdictLabel,
   weakeningLabel,
   type AgentEvent, type Classification,
 } from '../api'
@@ -267,6 +267,12 @@ async function lower(): Promise<void> {
           <dt>Role</dt><dd>{{ event.data.role }}</dd>
           <dt>Model</dt><dd data-testid="call-model">{{ event.data.model }}</dd>
           <dt>Host</dt><dd data-testid="call-host">{{ event.data.host }}</dd>
+          <template v-if="'backend' in event.data">
+            <dt>Answered by</dt>
+            <dd data-testid="call-backend" :data-failover="event.data.failover ? 'true' : 'false'">
+              {{ backendText(event.data) }}
+            </dd>
+          </template>
           <template v-if="event.type === 'model_call'">
             <dt>Tokens</dt>
             <dd data-testid="call-tokens">{{ event.data.tokens_in }} in / {{ event.data.tokens_out }} out</dd>

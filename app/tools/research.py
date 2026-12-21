@@ -37,8 +37,8 @@ class ResearchDeps:
     sources: dict[str, dict[str, Any]] = field(default_factory=dict)
     searches: int = 0
 
-    async def mark_untrusted(self, ref: str) -> None:
-        source = {"kind": "web", "ref": ref, "at": time.time()}
+    async def mark_untrusted(self, ref: str, kind: str = "web") -> None:
+        source = {"kind": kind, "ref": ref, "at": time.time()}
         self.taint_sources.append(source)
         await self.emit("taint", source)
 

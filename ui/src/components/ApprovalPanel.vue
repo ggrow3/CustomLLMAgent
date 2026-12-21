@@ -187,6 +187,12 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
           {{ choiceLabel(choiceFor(id, call.tool_call_id)) }}
         </q-badge>
       </div>
+      <p v-if="call.mcp" class="why" data-testid="pending-mcp" :data-classified="call.mcp.classified">
+        Tool <span class="mono">{{ call.mcp.name }}</span> of MCP server
+        <span class="mono">{{ call.mcp.server }}</span>:
+        <template v-if="call.mcp.classified">classified as {{ call.mcp.kind }} in mcp.json.</template>
+        <template v-else>not classified in mcp.json, so it is treated as a write.</template>
+      </p>
       <p v-if="call.critic?.verdict === 'concern'" class="why" data-testid="critic-concern">
         Critic: {{ call.critic.reason || 'a concern, with no reason given' }}
       </p>

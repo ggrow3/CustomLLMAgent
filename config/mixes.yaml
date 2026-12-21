@@ -26,6 +26,11 @@
 #   hosted_filtering  none | unknown | yes. Qualification overwrites it.
 #   profile           self-hosted models only: system_variant, sampling
 #                     settings (temperature, top_p, ...), prefill per prose role
+#   backends          failover only: this entry is the local LiteLLM proxy, and
+#                     these are the models that may answer through it, the
+#                     preferred one first. Each name is also the `model_info.id`
+#                     of that deployment in litellm_config.yaml. A call is
+#                     priced at the rates of the backend that answered.
 #
 # Every mix:
 #   hosts       the only hosts its model requests may reach
@@ -92,6 +97,19 @@ models:
     supports_tools: true
     zdr: false
 
+  # The local LiteLLM proxy (docker compose up -d litellm). It sends a request
+  # to the local model and, when that fails, to the cloud model. `model` is the
+  # model group in litellm_config.yaml. The proxy holds the cloud key; this
+  # process never reads it.
+  failover:
+    base_url: http://localhost:4000/v1
+    model: failover
+    api_key_env: LITELLM_MASTER_KEY
+    # The smaller of the two backends' context sizes.
+    context_window: 32768
+    supports_tools: true
+    backends: [local-main, cloud-paid]
+
 mixes:
   # The reference mix: nothing leaves this machine.
   free_local:
@@ -118,3 +136,12 @@ mixes:
       writer: cloud-paid
     ladder: [cloud-paid-strong]
     escalation: [cloud-paid, cloud-paid-strong]
+
+  # Local first, cloud when the local model is down. Refused when
+  # LOCAL_ONLY=true. `hosts` lists the proxy and every host it may end up at.
+  hybrid_failover:
+    hosts: [localhost, 127.0.0.1, REPLACE_ME.example]
+    roles:
+      planner: failover
+      executor: failover
+      writer: failover

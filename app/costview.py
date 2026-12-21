@@ -13,7 +13,7 @@ import time
 from datetime import datetime, timedelta
 from typing import Any, Iterable, Mapping
 
-from app.costs import cost_state, price
+from app.costs import cost_state, price, worst_case
 from app.events import Event, format_cost
 from app.config import Endpoint
 from app.mixes import slot_of
@@ -58,7 +58,10 @@ def breakdown(events: Iterable[Event]) -> dict[str, Any]:
         elif event.type == "model_call":
             _add(total, data)
             keys = {"role": str(data.get("role") or "?"),
-                    "model": f"{data.get('model')} @ {data.get('host')}", "node": node}
+                    # In failover mode the model that answered, not the proxy it came through.
+                    "model": (f"{data['backend_model']} @ {data.get('backend_host')}" if data.get("backend_model")
+                              else f"{data.get('model')} @ {data.get('host')}"),
+                    "node": node}
             for kind, key in keys.items():
                 _add(by[kind].setdefault(key, empty_cost()), data)
         elif event.type == "refusal" and data.get("discarded"):
@@ -134,6 +137,8 @@ async def estimate(db: Any, user_id: str, mode: str, name: str | None, slots: Ma
     role (`slots`: planner, executor and writer). Nothing is guessed: with no
     earlier run there is no figure.
     """
+    # A failover model is estimated at its dearest backend: the figure errs high.
+    slots = {slot: (worst_case(e) or e.backends[0]) if e.backends else e for slot, e in slots.items()}
     states = {slot: cost_state(endpoint) for slot, endpoint in slots.items()}
     out: dict[str, Any] = {
         "estimate": True, "mix": name, "mode": mode, "cap": cap,

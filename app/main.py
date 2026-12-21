@@ -28,6 +28,7 @@ from app.graphs.coding import AWAITING_APPROVAL, Runtime, build_coding_graph
 from app.graphs.research import build_research_graph
 from app.graphs.writing import build_writing_graph
 from app import policy
+from app.mcp import McpHub
 from app.memory import HttpEmbedder, MemoryStore
 from app.tools.cache import CACHE_FILE, Cache
 from app.tools.web import Web
@@ -55,8 +56,17 @@ async def open_runtime(
     """Open the checkpointer and the event store, and build the graph."""
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     db_path = settings.data_dir / "agent.sqlite"
+    postgres = settings.postgres_uri if settings.db_backend == "postgres" else None
+    if postgres:
+        # Checkpoints and the memory store are in Postgres; its tables are set
+        # up here. The event record and everything else stay in DATA_DIR.
+        from app.pgstore import open_saver
+
+        checkpoints: Any = open_saver(postgres, settings.data_dir)
+    else:
+        checkpoints = AsyncSqliteSaver.from_conn_string(str(db_path))
     async with (
-        AsyncSqliteSaver.from_conn_string(str(db_path)) as saver,
+        checkpoints as saver,
         EventBus(db_path) as bus,
         ThreadStore(db_path) as threads,
         Cache(settings.data_dir / CACHE_FILE, settings.web.cache_ttl_hours) as cache,
@@ -99,7 +109,11 @@ async def open_runtime(
             if embedder is None and settings.embed is not None:
                 embedder = HttpEmbedder(settings.embed.base_url, settings.embed.model, settings.embed.api_key,
                                         local_only=settings.local_only)
-            runtime.memory = await MemoryStore(db_path, embedder).__aenter__()
+            runtime.memory = await MemoryStore(db_path, embedder, postgres_uri=postgres).__aenter__()
+        own_mcp = runtime.mcp is None
+        if own_mcp:
+            # The servers of config/mcp.json that a mode enables are started now.
+            runtime.mcp = await McpHub.from_file(settings.mcp_file).__aenter__()
         own_web = runtime.web is None
         if own_web:
             runtime.web = Web(settings.web, cache, no_web=settings.no_web)
@@ -114,6 +128,8 @@ async def open_runtime(
         finally:
             if own_web:
                 await runtime.web.close()
+            if own_mcp:
+                await runtime.mcp.__aexit__(None, None, None)
             if own_memory:
                 await runtime.memory.__aexit__(None, None, None)
             if own_calibration:

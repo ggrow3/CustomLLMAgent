@@ -6,7 +6,7 @@ import asyncio
 from typing import Any
 from urllib.parse import urlsplit
 
-from app.config import Settings
+from app.config import ConfigError, Endpoint, Settings
 from app.llm_factory import guarded_http_client
 from app.sandbox import _exec, docker_running
 
@@ -127,6 +127,66 @@ async def check_embedding(settings: Settings, transport: Any = None) -> dict[str
     return _row("embedding", name, True, f"{embed.model} at {embed.host} answers ({size} dimensions)")
 
 
+async def check_postgres(settings: Settings) -> dict[str, Any]:
+    """Is the database answering? Only asked when DB_BACKEND=postgres."""
+    from app import pgstore
+
+    name = "Postgres (checkpoints and memory)"
+    if settings.db_backend != "postgres":
+        return _row("postgres", name, True, "not used: DB_BACKEND=sqlite keeps them in agent.sqlite under DATA_DIR")
+    at = pgstore.where(settings.postgres_uri)
+    try:
+        version = await pgstore.ping(settings.postgres_uri or "")
+    except ConfigError:
+        return _row("postgres", name, False, f"{at} is not reachable",
+                    "Start it: docker compose up -d postgres. Check POSTGRES_URI in .env.")
+    return _row("postgres", name, True, f"{at} is reachable (Postgres {version})")
+
+
+def failover_proxy(mix: Any) -> Endpoint | None:
+    """The failover proxy the mix sends its requests through, if it has one."""
+    for endpoint in (mix.endpoints.values() if mix is not None else ()):
+        if endpoint.backends:
+            return endpoint
+    return None
+
+
+async def check_litellm(proxy: Endpoint | None, transport: Any = None) -> dict[str, Any]:
+    """Is the LiteLLM proxy answering? Only asked when the active mix fails over through it."""
+    name = "LiteLLM proxy (failover)"
+    if proxy is None:
+        return _row("litellm", name, True, "not used: the active mix has no failover model")
+    parts = urlsplit(proxy.base_url)
+    url = f"{parts.scheme}://{parts.netloc}/health/liveliness"
+    fix = ("Start it: docker compose up -d litellm. Its models are set in litellm_config.yaml; "
+           f"the address is the base_url of model {proxy.name!r} in mixes.yaml.")
+    try:
+        async with guarded_http_client({proxy.host}, transport) as client:
+            response = await client.get(url, timeout=4.0)
+    except Exception as exc:  # noqa: BLE001 - any failure is "not reachable"
+        return _row("litellm", name, False, f"{parts.netloc}: {type(exc).__name__}", fix)
+    if response.status_code >= 400:
+        return _row("litellm", name, False, f"{parts.netloc} answered HTTP {response.status_code}", fix)
+    backends = ", then ".join(b.name for b in proxy.backends)
+    return _row("litellm", name, True, f"{parts.netloc} is reachable; it answers from {backends}")
+
+
+def mcp_rows(hub: Any) -> list[dict[str, Any]]:
+    """One row per MCP server that a mode enables. A failing one stops runs in its modes."""
+    rows = []
+    for server in (hub.servers if hub is not None else ()):
+        if not server.modes:
+            continue
+        where = ", ".join(server.modes)
+        row = _row(f"mcp_{server.name}", f"MCP server {server.name}", server.error is None,
+                   f"{len(server.tools)} tool(s), enabled for {where}" if server.error is None
+                   else f"could not be started: {server.error}",
+                   f"Fix its entry in config/mcp.json and restart, or take {where} out of its `modes`.")
+        row["modes"] = list(server.modes)
+        rows.append(row)
+    return rows
+
+
 async def run_checks(settings: Settings) -> list[dict[str, Any]]:
     endpoint, docker, searxng, crawl4ai, embedding, *ladder = await asyncio.gather(
         check_endpoint(settings), check_docker(), check_searxng(settings), check_crawl4ai(settings),
@@ -141,13 +201,17 @@ async def run_checks(settings: Settings) -> list[dict[str, Any]]:
 
 # What a mode needs before a run may start. Research runs no command and writes
 # no file, so it does not need Docker's sandbox; it needs its two web services.
+# Every mode needs the database it was configured with, and the failover proxy
+# when the active mix answers through one. Both rows pass when not in use.
 NEEDS = {
-    "coding": ("endpoint", "api_key", "docker", "sandbox_image"),
-    "research": ("endpoint", "api_key", "searxng", "crawl4ai"),
+    "coding": ("endpoint", "api_key", "docker", "sandbox_image", "postgres", "litellm"),
+    "research": ("endpoint", "api_key", "searxng", "crawl4ai", "postgres", "litellm"),
     # Writing runs no command either: it writes drafts under its own directory.
-    "writing": ("endpoint", "api_key"),
+    "writing": ("endpoint", "api_key", "postgres", "litellm"),
 }
 
 
 def blocking(rows: list[dict[str, Any]], mode: str = "coding") -> list[dict[str, Any]]:
-    return [row for row in rows if row["id"] in NEEDS.get(mode, ()) and not row["ok"]]
+    """The failing rows a mode cannot start without. An MCP row names its own modes."""
+    return [row for row in rows
+            if not row["ok"] and (row["id"] in NEEDS.get(mode, ()) or mode in row.get("modes", ()))]

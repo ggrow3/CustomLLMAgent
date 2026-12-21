@@ -62,7 +62,18 @@ function toggleTheme(): void {
       Connection to the server lost. Reconnecting…
     </q-banner>
     <div v-else style="grid-column: 1 / -1" />
-    <nav class="threadlist" data-testid="thread-list" aria-label="Threads"><ThreadList /></nav>
+    <nav class="threadlist" data-testid="thread-list" aria-label="Threads">
+      <ThreadList />
+      <!-- Which database holds checkpoints and memory. Out of the status bar, which is full on a run. -->
+      <div v-if="store.database" class="dbfoot">
+        <RouterLink to="/settings" class="mixchip" data-testid="db-backend" :data-backend="store.database.backend"
+          :title="store.database.backend === 'postgres'
+            ? `Checkpoints and memory are in Postgres at ${store.database.host}:${store.database.port}/${store.database.database}`
+            : 'Checkpoints and memory are in agent.sqlite under DATA_DIR'">
+          <span class="k">database</span><b>{{ store.database.backend }}</b>
+        </RouterLink>
+      </div>
+    </nav>
     <main class="main" data-testid="run-view"><RouterView :key="$route.path" /></main>
   </div>
 </template>

@@ -268,6 +268,8 @@ def overview(settings: Settings, ceiling: str) -> dict[str, Any]:
             "supports_prefill": entry.get("supports_prefill", False),
             "price_in": entry.get("price_in"),
             "price_out": entry.get("price_out"),
+            # A failover proxy: the models it answers from, preferred first. Set in the file only.
+            "backends": list(entry.get("backends") or []),
             "free": is_free(entry),
             "zdr": entry.get("zdr", False),
             "hosted_filtering": str(entry.get("hosted_filtering") or "unknown"),
@@ -343,7 +345,9 @@ def mix_options(settings: Settings) -> list[dict[str, Any]]:
         else:
             try:
                 active = _resolve(settings, name, data, results)
-                row["paid"] = any(not e.is_local for e in active.endpoints.values())
+                # A failover model is local itself, but may answer from a hosted backend.
+                row["paid"] = any(not e.is_local or any(not b.is_local for b in e.backends)
+                                  for e in active.endpoints.values())
             except ConfigError as exc:
                 row |= {"available": False, "error": str(exc)}
         rows.append(row)
