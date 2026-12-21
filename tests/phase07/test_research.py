@@ -432,7 +432,7 @@ async def test_p07_d09_parallel_branches_merge_histories_costs_and_counters_with
 
     # The three branches ran in one step, side by side.
     assert nodes(events) == ["RecallMemory", "PlanQueries", *["ParallelResearch"] * 3, "Monitor",
-                             "VerifyCitations", "SynthesizeReport"]
+                             "VerifyCitations", "SynthesizeReport", "Reflect"]
     order = [(e.type, e.data["id"]) for e in events if e.type in ("branch_start", "branch_end")]
     assert [kind for kind, _ in order[:3]] == ["branch_start"] * 3  # all started before any finished
 

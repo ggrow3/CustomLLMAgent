@@ -38,7 +38,9 @@ export interface PendingCall {
   args: Record<string, unknown>
   reason: string | null
   reasons: string[]
-  kind?: string // 'question' for an ask_human question; args.refusal is set when it is about a refusal
+  // 'question' for an ask_human question (args.refusal is set when it is about a refusal);
+  // otherwise what the call does: read, write, shell or memory_write.
+  kind?: string
 }
 
 export interface Assessment {
@@ -106,8 +108,25 @@ export function claimState(claim: { verified: boolean; dropped: boolean }): stri
   return claim.dropped ? 'dropped' : claim.verified ? 'verified' : 'not verified'
 }
 
+export interface DraftVersion {
+  version: number; file: string; words: number; at: number; author: 'writer' | 'user'
+  reason: string; critique?: number; note?: string; revises?: number
+}
+export interface Critique {
+  of: number; verdict: 'accept' | 'revise'; critic_verdict: string | null; issues: string[]
+  checks: { name: string; ok: boolean; detail: string }[]
+  guard: boolean; revision: number; max_revisions: number; note: string | null
+}
+export interface WritingView {
+  style: string | null; outline: string[]; versions: DraftVersion[]; critiques: Critique[]
+  revisions: number; max_revisions: number; folder: string; can_revise: boolean
+}
+
 export interface ThreadDetail extends ThreadSummary {
   research: ResearchView | null
+  writing: WritingView | null
+  style: string | null
+  from_thread: string | null
   safety: string
   content_policy: string
   tainted: boolean

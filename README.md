@@ -269,6 +269,65 @@ to arXiv and Semantic Scholar. This is so even when the model is local.
 are tested against fakes that answer the way those servers are documented to.
 They have not been run against the real containers.
 
+## Writing mode
+
+```
+agent --mode writing --style essay "Write about why the tides follow the Moon"
+```
+
+The graph is `RecallMemory → Outline → Draft → CritiqueAndEdit → Monitor → SaveDraft → Reflect`.
+
+- Every version is a file: `v1.md`, `v2.md`, ... under `data/<user>/drafts/<thread>/`. The run saves them
+  itself. The writer has four tools and all of them only read: `list_references`, `read_reference`
+  (your files in `references/`), `read_draft` and `diff_drafts`.
+- `--style` picks a style from `config/styles.yaml` (tone, word limits, required headings, further rules).
+  Word counts and headings are checked in code. The critic judges a draft against the style and your prompt
+  only; it has no tools and is not given memories or lessons.
+- The critic may send a draft back `MAX_REVISIONS` times (default 2). At the limit the loop stops, and the
+  issues still open are listed in the result. Nothing is dropped to make a draft pass.
+- In the UI, the Result tab shows each version, a side-by-side diff, and the critique that led to each
+  revision. You can edit the latest draft and add a note: your edit is saved as its own version, and both
+  go to the next revision as your input. They are trusted, so they do not taint the thread.
+
+## Handoffs between threads
+
+```
+agent --mode writing --from-thread <research thread id> "Turn the brief into an article"
+agent --mode coding  --from-thread <research thread id> "Build what the brief describes"
+```
+
+`--from-thread` gives the run another thread's `brief.json` (same user only). A brief was written from web
+pages, so it is **untrusted**: the thread is tainted from its first step, the brief reaches the models inside
+`<untrusted_source>` tags, and from then on every write, command and memory write asks you first, in every
+tier except `autonomous`. The Lineage tab draws the linked threads, marks each brief edge as untrusted, and
+adds up what the whole pipeline cost.
+
+## Memory and lessons
+
+- **Memories.** The coding agent has `save_memory` and `delete_memory`. They follow the same rule as file
+  writes: `safe` asks every time, `sandboxed` asks once the thread is tainted. The approval panel shows the
+  text that would be saved. A memory saved by a tainted thread is stored as tainted, and a thread that
+  recalls it becomes tainted too.
+- **Recall.** `RecallMemory` runs first in every graph. With `EMBED_BASE_URL` and `EMBED_MODEL` set, recall
+  is semantic; without them it matches words. Change the embedding model and the stored vectors are made
+  again on next use. Memories belong to a user (`--user-id`) and are never recalled for another.
+- **Where recalled text goes.** In a message of its own after the system prompt. The system prompt at
+  index 0 never changes between runs.
+- **Lessons.** After a run that failed its tests, needed a replan, left a research branch unfinished, or hit
+  the revision limit, the `Reflect` node asks a model for up to three process lessons. That model is given
+  run facts only (counts, statuses, the Monitor's decisions): never the task, a page, a brief or a draft.
+  Lessons are recalled by later runs of the same mode. A lesson that says to avoid, decline or not discuss
+  a subject is rejected, and the rejection is shown in the timeline. Reflection is one extra model call on
+  such runs; `--metacognition off` turns it off.
+- **Looking and deleting.** The Memory page in the UI lists both, with a badge on tainted memories and a
+  Delete button on every row. `agent --clear-memory` deletes all of the current user's memories and lessons.
+
+## Custom content policy
+
+`--content-policy custom` adds the rules in `policy.yaml` to every system prompt, exactly as you wrote them,
+and adds nothing else. The default, `open`, does not read the file. The system has no rules of its own in
+either case.
+
 ## Where things are
 
 Everything a run produces is under `DATA_DIR` (default `./data`):
@@ -282,6 +341,10 @@ Everything a run produces is under `DATA_DIR` (default `./data`):
 - `qualifications.json`: the latest qualification result for each model
 - `cache.sqlite`: search results and fetched pages (Research)
 - `<user>/artifacts/<thread>/`: `report.md` and `brief.json` of a research run
+- `<user>/drafts/<thread>/`: the versions of a writing run's draft (`v1.md`, `v2.md`, ...)
+- memories and lessons are in `agent.sqlite`, per user
+
+Outside `DATA_DIR`: `references/` (your notes, read by Writing), `config/styles.yaml`, `policy.yaml`.
 
 ## What rewind does not undo
 
@@ -299,5 +362,5 @@ deletes files created after it. It does **not** undo:
 ## Checking a phase
 
 ```powershell
-powershell -File scripts/check.ps1 -Phase 7
+powershell -File scripts/check.ps1 -Phase 8
 ```

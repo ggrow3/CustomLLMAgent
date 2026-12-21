@@ -1,0 +1,12 @@
+"""The reflection agent (`metacognition.md` G4). It has no tools."""
+
+from __future__ import annotations
+
+from pydantic_ai import Agent
+from pydantic_ai.models import Model
+
+from app.policy import system_prompt
+
+
+def build_reflector(model: Model, policy: str, retries: int) -> Agent[None, str]:
+    return Agent(model, output_type=str, system_prompt=system_prompt("reflector", policy), retries=retries)

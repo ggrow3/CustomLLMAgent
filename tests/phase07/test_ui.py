@@ -319,4 +319,4 @@ async def test_p07_health_page_has_a_searxng_row_and_research_is_blocked_without
         await expect(page.get_by_test_id("start-run")).to_be_disabled()
         refused = await view.post("/api/threads", {"task": TASK, "mode": "research", "safety": "sandboxed"})
         assert refused["status"] == 409 and refused["body"]["failing"][0]["id"] == "searxng"
-        assert (await view.post("/api/threads", {"task": TASK, "mode": "writing"}))["status"] == 400
+        assert (await view.post("/api/threads", {"task": TASK, "mode": "nope"}))["status"] == 400

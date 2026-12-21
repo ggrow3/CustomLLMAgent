@@ -16,6 +16,7 @@ const assessment = computed(() => props.handle.view.detail?.plan_assessment ?? n
 const id = computed(() => props.handle.view.id)
 const calls = computed(() => props.handle.view.detail?.pending ?? [])
 const source = computed(() => props.handle.view.detail?.taint_sources?.[0] ?? null)
+const tainted = computed(() => !!props.handle.view.detail?.tainted)
 
 watch(
   () => calls.value.map((call) => call.tool_call_id).join(','),
@@ -186,7 +187,22 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
           {{ choiceLabel(choiceFor(id, call.tool_call_id)) }}
         </q-badge>
       </div>
-      <pre class="args" data-testid="pending-args">{{ JSON.stringify(call.args, null, 2) }}</pre>
+      <!-- A memory write shows what would be remembered, as text (`ui.md` U9). -->
+      <div v-if="call.kind === 'memory_write'" class="memory-write" data-testid="memory-write">
+        <template v-if="call.tool === 'save_memory'">
+          <div class="muted">
+            This would be saved to long-term memory and recalled in later runs
+            <b v-if="tainted" data-testid="memory-write-tainted">
+              · stored as tainted, because untrusted content has entered this thread
+            </b>
+          </div>
+          <pre class="args" data-testid="memory-content">{{ call.args.text }}</pre>
+        </template>
+        <div v-else class="muted">
+          This would delete memory <span class="mono" data-testid="memory-content">{{ call.args.memory_id }}</span>
+        </div>
+      </div>
+      <pre v-else class="args" data-testid="pending-args">{{ JSON.stringify(call.args, null, 2) }}</pre>
       <template v-if="editing[call.tool_call_id] !== undefined">
         <q-input v-model="editing[call.tool_call_id]" type="textarea" outlined dense rows="6"
           label="Edited arguments (JSON)" data-testid="edit-args" />

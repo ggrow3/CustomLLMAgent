@@ -4,7 +4,7 @@ import { api } from '../api'
 
 // The graph comes from the compiled graph (get_graph()) and is rendered
 // once. The active node is shown by toggling classes on the rendered nodes.
-const props = defineProps<{ active: string | null; visited: string[] }>()
+const props = defineProps<{ active: string | null; visited: string[]; mode?: string }>()
 const emit = defineEmits<{ select: [node: string] }>()
 const host = ref<HTMLElement | null>(null)
 const state = ref<'loading' | 'ready' | 'error'>('loading')
@@ -41,7 +41,7 @@ function highlight(): void {
 async function load(): Promise<void> {
   state.value = 'loading'
   try {
-    const graph = await api<{ mermaid: string; nodes: string[] }>('/api/graph')
+    const graph = await api<{ mermaid: string; nodes: string[] }>(`/api/graph?mode=${props.mode ?? 'coding'}`)
     const mermaid = (await import('mermaid')).default
     mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: 'neutral' })
     const { svg } = await mermaid.render('coding-graph', graph.mermaid)

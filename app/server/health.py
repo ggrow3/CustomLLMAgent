@@ -98,14 +98,42 @@ async def check_crawl4ai(settings: Settings, transport: Any = None) -> dict[str,
         "Start it: docker compose up -d crawl4ai. Or set CRAWL4AI_URL in .env, or start with --no-web.", transport)
 
 
+async def check_embedding(settings: Settings, transport: Any = None) -> dict[str, Any]:
+    """Is the embedding endpoint answering? Memory recall uses it; without one, recall matches words."""
+    name = "Embedding endpoint (memory recall)"
+    embed = settings.embed
+    if embed is None:
+        return _row("embedding", name, True, "not configured: memory recall matches words. "
+                    "Set EMBED_BASE_URL and EMBED_MODEL in .env for semantic recall.")
+    fix = (f"Start the embedding server at {embed.base_url}, or correct EMBED_BASE_URL and EMBED_MODEL in .env. "
+           "Until then memory recall matches words.")
+    headers = {"Authorization": f"Bearer {embed.api_key}"} if embed.api_key else {}
+    try:
+        async with guarded_http_client({embed.host}, transport) as client:
+            response = await client.post(embed.base_url.rstrip("/") + "/embeddings",
+                                         json={"model": embed.model, "input": ["health check"]},
+                                         headers=headers, timeout=6.0)
+    except Exception as exc:  # noqa: BLE001 - any failure is "not reachable"
+        return _row("embedding", name, False, f"{embed.base_url}: {type(exc).__name__}", fix)
+    if response.status_code >= 400:
+        return _row("embedding", name, False, f"{embed.base_url} answered HTTP {response.status_code}", fix)
+    try:
+        size = len(response.json()["data"][0]["embedding"])
+    except Exception:  # noqa: BLE001
+        return _row("embedding", name, False, f"{embed.base_url} did not return an embedding", fix)
+    return _row("embedding", name, True, f"{embed.model} at {embed.host} answers ({size} dimensions)")
+
+
 async def run_checks(settings: Settings) -> list[dict[str, Any]]:
-    endpoint, docker, searxng, crawl4ai, *ladder = await asyncio.gather(
+    endpoint, docker, searxng, crawl4ai, embedding, *ladder = await asyncio.gather(
         check_endpoint(settings), check_docker(), check_searxng(settings), check_crawl4ai(settings),
+        check_embedding(settings),
         *(check_endpoint(settings, rung) for rung in range(1, len(settings.ladder) + 1)))
     # A ladder endpoint that is down does not stop a run from starting: it
     # matters only if a reroute reaches it.
+    # The embedding endpoint does not stop a run either: recall falls back to matching words.
     return [endpoint, check_key(settings), docker, await check_image(settings, docker["ok"]), searxng, crawl4ai,
-            *ladder]
+            embedding, *ladder]
 
 
 # What a mode needs before a run may start. Research runs no command and writes
@@ -113,6 +141,8 @@ async def run_checks(settings: Settings) -> list[dict[str, Any]]:
 NEEDS = {
     "coding": ("endpoint", "api_key", "docker", "sandbox_image"),
     "research": ("endpoint", "api_key", "searxng", "crawl4ai"),
+    # Writing runs no command either: it writes drafts under its own directory.
+    "writing": ("endpoint", "api_key"),
 }
 
 

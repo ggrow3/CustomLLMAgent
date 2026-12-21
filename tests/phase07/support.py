@@ -152,6 +152,10 @@ class ResearchScript(Script):
             role = "researcher"
         elif system.startswith("You write the report"):
             role = "synthesiser"
+        elif system.startswith("You review how a run of an agent system went."):
+            # The reflection agent (Phase 8): asked only after an eventful run.
+            self.requests.append(("reflector", list(messages)))
+            return text("LESSON: none")
         else:
             raise AssertionError(f"unexpected role: {system[:60]!r}")
         self.roles.append(role)

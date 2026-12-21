@@ -195,8 +195,22 @@ class AgentState(TypedDict, total=False):
     gaps: list[str]
     report_body: str | None
 
+    # Memory, lessons and handoffs (`phase-08.md`).
+    context: str | None  # the context message: memories, lessons, a brief, the date (A12)
+    from_thread: str | None  # the thread whose brief this run was given
+    style: str | None
 
-def initial_state(task: str, mode: str = "coding", snapshot_sha: str | None = None) -> AgentState:
+    # Writing (`phase-08.md`).
+    outline: list[str]
+    drafts: list[dict[str, Any]]  # one record per version: {version, author, reason, words, ...}
+    critiques: list[dict[str, Any]]  # one per critique: {of, verdict, issues, checks, guard}
+    revisions: Annotated[int, operator.add]  # revisions the critic asked for
+    needs_critique: bool  # the latest version has not been judged yet
+    user_input: dict[str, Any] | None  # the user's edit and note, on their way to the writer
+
+
+def initial_state(task: str, mode: str = "coding", snapshot_sha: str | None = None, *,
+                  style: str | None = None, from_thread: str | None = None) -> AgentState:
     return AgentState(
         task=task,
         mode=mode,
@@ -239,4 +253,13 @@ def initial_state(task: str, mode: str = "coding", snapshot_sha: str | None = No
         claims=None,
         gaps=[],
         report_body=None,
+        context=None,
+        from_thread=from_thread,
+        style=style,
+        outline=[],
+        drafts=[],
+        critiques=[],
+        revisions=0,
+        needs_critique=False,
+        user_input=None,
     )

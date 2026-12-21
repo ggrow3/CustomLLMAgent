@@ -6,7 +6,7 @@ from dataclasses import replace
 
 from playwright.async_api import expect
 
-from tests.conftest import Script, call, make_settings, text
+from tests.conftest import Script, call, make_settings, text, work_requests
 from tests.ui.kit import SHOTS, ui
 
 EVENT = '[data-testid="event"]'
@@ -127,7 +127,7 @@ async def test_p05_d08_ui_shows_self_assessment_monitor_decisions_replan_counter
         values = await view.wait_status(thread_id, "done")
         await expect(page.get_by_test_id("inbox-empty")).to_be_visible()
         assert values["result"] == "Wrote parser.py and stopped listing files."
-        sent = [str(p.content) for p in script.requests[-1][1][-1].parts if p.part_kind == "user-prompt"]
+        sent = [str(p.content) for p in work_requests(script)[-1][1][-1].parts if p.part_kind == "user-prompt"]
         assert len(sent) == 1 and ANSWER in sent[0]
 
         # Afterwards: the answer is in the timeline, and the result carries its own self-assessment.

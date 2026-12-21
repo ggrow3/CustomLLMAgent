@@ -41,6 +41,12 @@ from app.graphs import MODES  # noqa: E402
 from app.graphs.coding import RUNNING  # noqa: E402
 from app.graphs.research import BRIEF_FILE, REPORT_FILE  # noqa: E402
 from app.tools.web import normalise_url  # noqa: E402
+from app.config import ConfigError  # noqa: E402
+from app.drafts import DraftError, Drafts  # noqa: E402
+from app.memory import LESSONS, MEMORIES  # noqa: E402
+from app.policy import custom_rules  # noqa: E402
+from app.state import empty_cost  # noqa: E402
+from app.styles import load_styles  # noqa: E402
 
 HealthFn = Callable[[], Awaitable[list[dict[str, Any]]]]
 
@@ -49,15 +55,13 @@ FORM_OPTIONS = {
     "modes": [
         {"value": "coding", "label": "Coding", "phase": None},
         {"value": "research", "label": "Research", "phase": None},
-        {"value": "writing", "label": "Writing", "phase": 8},
+        {"value": "writing", "label": "Writing", "phase": None},
     ],
     "content_policies": [
         {"value": "open", "label": "Open", "phase": None},
-        {"value": "custom", "label": "Custom", "phase": 8},
+        {"value": "custom", "label": "Custom", "phase": None},
     ],
     "later": [
-        {"name": "Style", "phase": 8},
-        {"name": "Source thread", "phase": 8},
         {"name": "Mix", "phase": 9},
     ],
 }
@@ -188,11 +192,15 @@ def create_app(
             return {"model": ladder[rung][0].model, "host": ladder[rung][0].host, "rung": rung}
 
         research = info.mode == "research"
-        roles = ("planner", "researcher", "synthesiser") if research else ("planner", "executor")
+        roles = {"research": ("planner", "researcher", "synthesiser"),
+                 "writing": ("outliner", "writer", "critic")}.get(info.mode, ("planner", "executor"))
         endpoint = ladder[model_of(roles[1])["rung"]][0]
         return {
             **row,
             "research": await research_view(thread_id, values) if research else None,
+            "writing": writing_view(thread_id, values, snapshot, limits) if info.mode == "writing" else None,
+            "style": info.style,
+            "from_thread": info.from_thread,
             "safety": info.safety,
             "content_policy": info.content_policy,
             "tainted": bool(values.get("tainted_by_untrusted")),
@@ -205,7 +213,7 @@ def create_app(
             "parked_at_gate": bool(values.get("pending_call")) and not manager.active(thread_id),
             "limits": {"max_steps": limits.max_steps, "max_tool_retries": limits.max_tool_retries,
                        "max_cost_usd": limits.max_cost_usd, "max_replans": limits.max_replans,
-                       "max_reroutes": limits.max_reroutes},
+                       "max_reroutes": limits.max_reroutes, "max_revisions": limits.max_revisions},
             "models": {role: model_of(role) for role in roles},
             "ladder_size": len(ladder),
             "reroutes": values.get("reroutes", 0),
@@ -219,6 +227,128 @@ def create_app(
             "result": values.get("result"),
             "error": manager.errors.get(thread_id),
         }
+
+    def writing_view(thread_id: str, values: dict[str, Any], snapshot: Any, limits: Any) -> dict[str, Any]:
+        """What the Writing Result tab shows: the versions and the critique behind each revision."""
+        versions = values.get("drafts") or []
+        return {
+            "style": values.get("style"),
+            "outline": values.get("outline") or [],
+            "versions": versions,
+            "critiques": values.get("critiques") or [],
+            "revisions": values.get("revisions", 0),
+            "max_revisions": limits.max_revisions,
+            "folder": str(runtime.paths(thread_id).drafts),
+            # A draft is revised by the user after the run has saved it.
+            "can_revise": bool(versions) and not snapshot.next and not manager.active(thread_id),
+        }
+
+    def drafts_of(thread_id: str) -> Drafts:
+        return Drafts(runtime.paths(thread_id).drafts)
+
+    @app.get("/api/threads/{thread_id}/drafts/{name}")
+    async def draft_text(thread_id: str, name: str):
+        """One version of the draft. Only a version file of this thread can be named."""
+        await find(thread_id)
+        try:
+            text = await asyncio.to_thread(drafts_of(thread_id).read_name, name)
+        except DraftError as exc:
+            raise fail(400 if "not a draft name" in str(exc) else 404, str(exc)) from exc
+        return {"name": name, "text": text}
+
+    @app.get("/api/threads/{thread_id}/draft-diff")
+    async def draft_diff(thread_id: str, a: int, b: int):
+        await find(thread_id)
+        drafts = drafts_of(thread_id)
+        try:
+            rows = await asyncio.to_thread(drafts.side_by_side, a, b)
+            unified = await asyncio.to_thread(drafts.diff, a, b)
+        except DraftError as exc:
+            raise fail(404, str(exc)) from exc
+        return {"a": a, "b": b, "rows": rows, "unified": unified}
+
+    @app.post("/api/threads/{thread_id}/revise")
+    async def revise(thread_id: str, request: Request):
+        """The user's own edit and note, as input to the next revision. Trusted: no taint."""
+        await find(thread_id)
+        body = await request.json()
+        content, note = body.get("content"), body.get("note")
+        if content is not None and not isinstance(content, str):
+            raise fail(400, "content must be text")
+        if note is not None and not isinstance(note, str):
+            raise fail(400, "note must be text")
+        if content is not None and not content.strip():
+            raise fail(400, "the draft cannot be empty")
+        try:
+            await manager.revise(thread_id, content, note)
+        except UsageError as exc:
+            raise fail(409, str(exc)) from exc
+        return {"ok": True}
+
+    def add_costs(costs: list[dict[str, Any]]) -> dict[str, Any]:
+        total = empty_cost()
+        for cost in costs:
+            for key in total:
+                total[key] += cost.get(key) or 0
+        return total
+
+    @app.get("/api/threads/{thread_id}/lineage")
+    async def lineage(thread_id: str):
+        """The threads linked to this one through briefs, and what the whole pipeline cost."""
+        await find(thread_id)
+        every = {info.thread_id: info for info in await runtime.threads.all(runtime.settings.user_id)}
+        links = [(info.from_thread, info.thread_id) for info in every.values()
+                 if info.from_thread and info.from_thread in every]
+        linked, grew = {thread_id}, True
+        while grew:
+            grew = False
+            for source, target in links:
+                if (source in linked) != (target in linked):
+                    linked |= {source, target}
+                    grew = True
+        rows = []
+        for tid in sorted(linked, key=lambda t: every[t].created):
+            row = await summary(every[tid])
+            values = row.pop("_snapshot").values
+            rows.append({**row, "tainted": bool(values.get("tainted_by_untrusted")),
+                         "style": every[tid].style, "current": tid == thread_id,
+                         "has_brief": (runtime.paths(tid).artifacts / BRIEF_FILE).exists()})
+        total = add_costs([row["cost"] for row in rows])
+        return {
+            "threads": rows,
+            # A brief was written from web content: the thread that takes it in is tainted by it (C4).
+            "edges": [{"from": source, "to": target, "kind": "brief", "untrusted": True}
+                      for source, target in links if source in linked],
+            "cost": total, "cost_text": format_cost(total),
+        }
+
+    # --- memory and lessons (`phase-08.md`) ---------------------------------
+
+    @app.get("/api/memory")
+    async def memory_view():
+        user = runtime.settings.user_id
+        store = runtime.memory
+        embed = runtime.settings.embed
+        return {
+            "memories": list(reversed(await store.items(user, MEMORIES))),
+            "lessons": list(reversed(await store.items(user, LESSONS))),
+            "recall": "semantic" if store.embedder is not None else "words",
+            "embedding": ({"model": store.embedder.model, "host": embed.host if embed else None}
+                          if store.embedder is not None else None),
+            "stale": await store.stale(user),
+        }
+
+    @app.delete("/api/memory/{item_id}")
+    async def memory_delete(item_id: str):
+        if not await runtime.memory.delete(runtime.settings.user_id, MEMORIES, item_id):
+            raise fail(404, f"no memory {item_id!r}")
+        return {"ok": True}
+
+    @app.delete("/api/lessons/{item_id}")
+    async def lesson_delete(item_id: str):
+        if not await runtime.memory.delete(runtime.settings.user_id, LESSONS, item_id):
+            raise fail(404, f"no lesson {item_id!r}")
+        return {"ok": True}
 
     async def research_view(thread_id: str, values: dict[str, Any]) -> dict[str, Any]:
         """A research run as it stands: branches, sources, claims and gaps.
@@ -298,10 +428,14 @@ def create_app(
         policy = body.get("content_policy", "open")
         if not task:
             raise fail(400, "a prompt is required")
-        if mode not in ("coding", "research"):
+        style = str(body.get("style") or "").strip() or None
+        from_thread = str(body.get("from_thread") or "").strip() or None
+        if mode not in MODES:
             raise fail(400, f"mode {mode!r}: not available yet")
-        if policy != "open":
-            raise fail(400, f"content policy {policy!r}: not available yet")
+        if policy not in ("open", "custom"):
+            raise fail(400, f"unknown content policy {policy!r}")
+        if from_thread:
+            await find(from_thread)
         if safety not in TIERS:
             raise fail(400, f"unknown safety tier {safety!r}")
         if TIERS.index(safety) > TIERS.index(ceiling):
@@ -315,8 +449,9 @@ def create_app(
             raise fail(409, f"cannot start: {names} failing", failing=failing)
         thread_id = uuid.uuid4().hex[:12]
         try:
-            await manager.start(thread_id, task, safety=safety, content_policy=policy, mode=mode)
-        except UsageError as exc:
+            await manager.start(thread_id, task, safety=safety, content_policy=policy, mode=mode,
+                                style=style, from_thread=from_thread)
+        except (UsageError, ConfigError) as exc:
             raise fail(400, str(exc)) from exc
         return {"thread_id": thread_id}
 
@@ -686,6 +821,18 @@ def create_app(
                     "report": text, "folder": str(folder),
                     "artifacts": [name for name in (REPORT_FILE, BRIEF_FILE) if (folder / name).exists()],
                     "files": []}
+        if info.mode == "writing":
+            # A writing run's result is its latest draft.
+            versions = snapshot.values.get("drafts") or []
+            text = None
+            if versions:
+                try:
+                    text = await asyncio.to_thread(drafts_of(thread_id).read, versions[-1]["version"])
+                except DraftError:
+                    text = None
+            return {"mode": "writing", "ready": text is not None, "text": text,
+                    "version": versions[-1]["version"] if versions else None,
+                    "folder": str(runtime.paths(thread_id).drafts), "files": []}
         # The thread's ref in the shadow repo moves the moment a snapshot is
         # taken; the graph state follows when the node ends.
         head = await asyncio.to_thread(current_snapshot, data_dir, thread_id) or snapshot.values.get("snapshot_sha")
@@ -742,7 +889,26 @@ def create_app(
     @app.get("/api/options")
     async def options():
         tiers = [{"value": t, "label": t, "allowed": TIERS.index(t) <= TIERS.index(ceiling)} for t in TIERS]
+        try:
+            styles, default_style = load_styles(runtime.settings.styles_file)
+            style_rows = [{"value": s.name, "label": s.name, "description": s.description} for s in styles.values()]
+            style_error = None
+        except ConfigError as exc:
+            style_rows, default_style, style_error = [], None, str(exc)
+        try:
+            rules, policy_error = list(custom_rules()), None
+        except ConfigError as exc:
+            rules, policy_error = [], str(exc)
+        sources = []
+        for info in await runtime.threads.all(runtime.settings.user_id):
+            if (runtime.paths(info.thread_id).artifacts / BRIEF_FILE).exists():
+                sources.append({"value": info.thread_id, "label": info.task or info.thread_id, "mode": info.mode})
         return {**FORM_OPTIONS, "safety": tiers, "ceiling": ceiling,
+                "styles": style_rows, "default_style": default_style, "style_error": style_error,
+                # The rules `custom` adds to the system prompt, as they are in policy.yaml.
+                "custom_policy": {"rules": rules, "error": policy_error, "file": str(runtime.settings.policy_file)},
+                # Threads whose brief another run can start from. A brief is untrusted.
+                "source_threads": list(reversed(sources)),
                 # Fixed when the server starts: it decides the shape of the graph.
                 "metacognition": runtime.settings.metacognition}
 

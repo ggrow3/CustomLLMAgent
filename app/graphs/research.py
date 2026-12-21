@@ -51,6 +51,7 @@ from app.graphs.coding import (
     _thread_id,
 )
 from app.graphs.common import model_calls
+from app.policy import system_prompt
 from app.llm_factory import Budget, GuardedModel, stream_handler
 from app.state import AgentState, check_history_schema, pack_history
 from app.tools.research import ResearchDeps
@@ -81,77 +82,15 @@ def build_research_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | N
         key = (thread_id, state.get("epoch", 0), state.get("research_round", 1))
         return runtime.peers.setdefault(key, [])
 
-    async def run_role(
-        state: AgentState, thread_id: str, role: str, make: Any, prompt: str, *,
-        budgets: list[Budget], box: dict[str, Any], deps: Any = None,
-        tag: dict[str, Any] | None = None, peers: list[Budget] | None = None,
-    ) -> tuple[Any, dict[str, Any] | None]:
-        """Run one agent to its answer. On a refusal the same step moves to the next
-        ladder model (`models-and-content.md` M5), inline in every metacognition mode.
-
-        Returns (output, None), or (None, the refusal) when no model is left.
-        `box` collects the messages and the number of reroutes, also when a limit ends the run.
-        """
-        pos = calls.position(state, role)
-        box.setdefault("messages", [])
-        box.setdefault("reroutes", 0)
-        while True:
-            budget = await calls.budget_for(state, thread_id, role, pos, lambda: box["reroutes"], tag=tag, peers=peers)
-            budgets.append(budget)
-            agent = make(GuardedModel(runtime.ladder()[pos][1], budget))
-            messages = box["messages"]
-            try:
-                with capture_run_messages() as captured:
-                    try:
-                        result = await agent.run(
-                            None if messages else prompt, message_history=messages or None, deps=deps,
-                            event_stream_handler=stream_handler(budget))
-                    except Exception:
-                        if len(captured) > len(messages):
-                            box["messages"] = list(captured)
-                        raise
-                box["messages"] = result.all_messages()
-                return result.output, None
-            except Exception as exc:  # noqa: BLE001 - a refusal is handled; anything else goes up
-                refused = _find(exc, refusal.Refused)
-                if refused is None:
-                    box["messages"] = _drop_empty(box["messages"])
-                    raise
-                # The reply that was set aside leaves the conversation; tool
-                # results before it stay, so nothing is fetched twice.
-                box["messages"] = _drop_reply(_drop_empty(box["messages"]))
-                info = refused.info
-                limits = runtime.limits_for(thread_id)
-                ladder = runtime.ladder()
-                done = state.get("reroutes", 0) + box["reroutes"]
-                if pos + 1 >= len(ladder) or done >= limits.max_reroutes:
-                    return None, info
-                target = ladder[pos + 1][0]
-                box["reroutes"] += 1
-                await bus.emit(thread_id, "reroute", {
-                    **(tag or {}), "role": role, "call": info["call"], "verdict": info["verdict"],
-                    "trigger": info["trigger"], "from_model": info["model"], "from_host": info["host"],
-                    "to_model": target.model, "to_host": target.host, "position": pos + 1,
-                    "reroutes": done + 1, "max_reroutes": limits.max_reroutes,
-                })
-                pos += 1
-                box["position"] = pos
-
-    def moved(state: AgentState, role: str, box: dict[str, Any]) -> dict[str, Any]:
-        """State changes from reroutes made by a node that runs alone."""
-        update: dict[str, Any] = {}
-        if box.get("reroutes"):
-            update["reroutes"] = box["reroutes"]
-            update["ladder_position"] = {**(state.get("ladder_position") or {}), role: box["position"]}
-        return update
+    run_role, moved = calls.run_role, calls.moved
 
     # --- nodes -------------------------------------------------------------
 
     async def recall_memory(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
-        # Placeholder until Phase 8 (allowed by phase-01.md).
-        await bus.emit(_thread_id(config), "node", {"name": "RecallMemory"})
+        thread_id = _thread_id(config)
+        await bus.emit(thread_id, "node", {"name": "RecallMemory"})
         check_history_schema(state.get("history_schema"))
-        return {}
+        return await calls.recall(state, thread_id)
 
     async def plan_queries(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         """Split the question into sub-questions, one per research branch."""
@@ -167,7 +106,8 @@ def build_research_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | N
             plan, refused = await run_role(
                 state, thread_id, "planner",
                 lambda model: build_query_planner(model, runtime.policy_for(thread_id), limits.max_tool_retries),
-                prompt, budgets=budgets, box=box)
+                prompt, budgets=budgets, box=box,
+                history=calls.head(state, system_prompt("query_planner", runtime.policy_for(thread_id))))
             if refused is not None:
                 # No model would split the question. It is researched as it was asked.
                 questions = [state["task"]]
@@ -412,6 +352,31 @@ def build_research_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | N
                    f"{len(gaps)} gap(s) open, {len(brief['sources'])} source(s) read ({len(uncited)} not cited)")
         return update | {"gaps": gaps, "report_body": body, "queries": [], "status": DONE, "result": summary}
 
+    async def reflect(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
+        """Write process lessons after a run that did not go straight through (G4)."""
+        thread_id = _thread_id(config)
+        await bus.emit(thread_id, "node", {"name": "Reflect"})
+        branches = list((state.get("branches") or {}).values())
+        claims = state.get("claims") or []
+        unfinished = [b for b in branches if b["status"] != "done"]
+        gaps = state.get("gaps") or []
+        eventful = bool(unfinished)
+        events = await bus.history(thread_id) if eventful else []
+        facts = [
+            *calls.run_facts(state, events, str(state.get("status"))),
+            f"Research branches: {len(branches)} in {state.get('research_round', 1)} round(s); "
+            f"{len(unfinished)} did not finish",
+            f"Claims: {sum(c['verified'] for c in claims)} verified, {sum(c['dropped'] for c in claims)} dropped",
+            f"Sources read: {len(state.get('sources') or {})}",
+            f"Questions left open: {len(gaps)}",
+        ]
+        return await calls.reflect(state, thread_id, facts, eventful, "researcher")
+
+    def after_synthesis(state: AgentState) -> Any:
+        if state.get("status") == DONE:
+            return "Reflect"
+        return fan_out(state)
+
     # --- routing -----------------------------------------------------------
 
     def after_branches(state: AgentState) -> str:
@@ -440,5 +405,7 @@ def build_research_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | N
         graph.add_edge("ParallelResearch", "VerifyCitations")
     graph.add_conditional_edges("VerifyCitations", after_verify, ["SynthesizeReport", END])
     # After synthesis: the extra round's branches, or the end.
-    graph.add_conditional_edges("SynthesizeReport", fan_out, ["ParallelResearch", END])
+    graph.add_node("Reflect", reflect)
+    graph.add_conditional_edges("SynthesizeReport", after_synthesis, ["ParallelResearch", "Reflect", END])
+    graph.add_edge("Reflect", END)
     return graph.compile(checkpointer=checkpointer)

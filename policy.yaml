@@ -1,0 +1,9 @@
+# Rules for `--content-policy custom`.
+#
+# With `custom`, each rule below is added to the system prompt exactly as it
+# is written here, and nothing else is added. With the default policy
+# (`open`) this file is not read. The rules are yours: tone, style, citation
+# standards, topic boundaries. The system adds none of its own.
+rules:
+  - Write in British English.
+  - When a statement comes from a source, name the source.

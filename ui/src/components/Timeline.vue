@@ -36,6 +36,22 @@ function title(event: AgentEvent): string {
       return `Round ${d.round}: one more round for what is still open`
     case 'report':
       return `Report written: ${(d.files ?? []).join(', ')}`
+    case 'recall':
+      return `Recalled ${(d.memories ?? []).length} memory(ies) and ${(d.lessons ?? []).length} lesson(s)`
+    case 'handoff':
+      return `Brief taken in from thread ${d.from_thread}`
+    case 'memory':
+      return d.action === 'saved' ? `Memory saved: ${d.text}` : `Memory deleted: ${d.id}`
+    case 'lesson':
+      return d.rejected ? `Lesson rejected: ${d.text}` : `Lesson learned: ${d.text}`
+    case 'outline':
+      return `Outline: ${(d.points ?? []).length} point(s)`
+    case 'draft':
+      return `Draft ${d.file} ${d.author === 'user' ? 'saved from your edit' : 'written'}`
+    case 'critique':
+      return `Critique of v${d.of}: ${d.verdict === 'accept' ? 'accepted' : 'revision asked'}`
+    case 'saved':
+      return `Draft saved: ${d.file}`
     case 'model_error':
       return `${d.role} · ${d.model} failed`
     case 'tool_call':
@@ -106,6 +122,24 @@ function sub(event: AgentEvent): string {
     const gaps = (d.gaps ?? []).length
     return `${d.claims} claim(s) · ${d.dropped} dropped · ${d.sources} source(s), ${d.uncited} not cited · ${gaps} open gap(s)`
   }
+  if (event.type === 'recall') {
+    const tainted = (d.memories ?? []).filter((m: any) => m.tainted).length
+    return [d.method === 'semantic' ? 'semantic match' : 'word match', tainted ? `${tainted} tainted` : '',
+      d.brief ? `brief from ${d.brief.from_thread}` : '', d.note ?? ''].filter(Boolean).join(' · ')
+  }
+  if (event.type === 'handoff') return `${d.claims} claim(s) · ${d.gaps} gap(s) · untrusted`
+  if (event.type === 'memory') return d.tainted ? `${d.id} · tainted` : d.id ?? ''
+  if (event.type === 'lesson') return d.rejected ? d.reason : `${d.mode} · ${d.model}`
+  if (event.type === 'outline') return (d.points ?? []).join('; ')
+  if (event.type === 'draft') return `${d.words} words · ${d.reason}${d.note ? ': ' + d.note : ''}`
+  if (event.type === 'critique') {
+    const open = [...(d.checks ?? []).filter((c: any) => !c.ok).map((c: any) => c.detail), ...(d.issues ?? [])]
+    return [open.join('; '), d.note ?? '', d.guard ? `revision limit ${d.max_revisions} reached` : '']
+      .filter(Boolean).join(' · ')
+  }
+  if (event.type === 'saved') {
+    return `${d.words} words · style ${d.style}${(d.open_issues ?? []).length ? ` · ${d.open_issues.length} issue(s) open` : ''}`
+  }
   if (event.type === 'tool_call' && d.branch) return d.branch
   if (event.type === 'monitor') {
     const found = (d.findings ?? []).join('; ') || d.reason
@@ -128,6 +162,8 @@ const LABELS: Record<string, string> = {
   refusal: 'refusal', reroute: 'reroute', coverage: 'coverage',
   branch_start: 'branch', branch_end: 'branch', search: 'search', source: 'source', verify: 'verify',
   round: 'round', report: 'report',
+  recall: 'memory', handoff: 'handoff', memory: 'memory', lesson: 'lesson', outline: 'outline', draft: 'draft',
+  critique: 'critique', saved: 'draft',
 }
 
 // --- filters, kept in the URL ---------------------------------------------

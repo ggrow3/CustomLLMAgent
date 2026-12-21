@@ -45,6 +45,15 @@ EventType = Literal[
     "verify",
     "round",
     "report",
+    # Memory, lessons, handoffs and writing (`phase-08.md`).
+    "recall",
+    "handoff",
+    "memory",
+    "lesson",
+    "outline",
+    "draft",
+    "critique",
+    "saved",
     # Transient (never persisted, id 0): live model output.
     "model_start",
     "model_delta",
@@ -347,6 +356,43 @@ def format_event(event: Event) -> str:
             return (f"[report] {', '.join(d.get('files') or [])}: {d.get('claims')} claim(s), {d.get('dropped')} dropped, "
                     f"{d.get('sources')} source(s) read, {d.get('uncited')} not cited, "
                     + (f"open gaps: {'; '.join(gaps)}" if gaps else "no open gaps"))
+        case "recall":
+            memories, lessons = d.get("memories") or [], d.get("lessons") or []
+            tainted = sum(1 for m in memories if m.get("tainted"))
+            text = (f"[recall] {len(memories)} memory(ies)" + (f" ({tainted} tainted)" if tainted else "")
+                    + f", {len(lessons)} lesson(s), {d.get('method')} match")
+            if d.get("reembedded"):
+                text += f"; {d['reembedded']} re-embedded for the current embedding model"
+            if d.get("note"):
+                text += f"; {d['note']}"
+            return text
+        case "handoff":
+            return (f"[handoff] brief from thread {d.get('from_thread')}: {d.get('claims')} claim(s), "
+                    f"{d.get('gaps')} gap(s); untrusted")
+        case "memory":
+            tainted = " (tainted)" if d.get("tainted") else ""
+            return f"[memory] {d.get('action')} {d.get('id')}{tainted}" + (f": {d.get('text')}" if d.get("text") else "")
+        case "lesson":
+            if d.get("rejected"):
+                return f"[lesson] rejected: {d.get('text')} ({d.get('reason')})"
+            return f"[lesson] {d.get('id')}: {d.get('text')}"
+        case "outline":
+            return "[outline] " + "; ".join(d.get("points") or [])
+        case "draft":
+            why = d.get("reason") + (f": {d.get('note')}" if d.get("note") else "")
+            return f"[draft] {d.get('file')} by {d.get('author')}: {d.get('words')} words ({why})"
+        case "critique":
+            failed = [c["detail"] for c in d.get("checks") or [] if not c.get("ok")]
+            listed = "; ".join([*failed, *(d.get("issues") or [])])
+            text = f"[critique] v{d.get('of')}: {d.get('verdict')}" + (f": {listed}" if listed else "")
+            if d.get("note"):
+                text += f" ({d['note']})"
+            if d.get("guard"):
+                text += f" [revision limit {d.get('max_revisions')} reached: not revised again]"
+            return text
+        case "saved":
+            return (f"[saved] {d.get('file')}: {d.get('words')} words, style {d.get('style')}"
+                    + (f"; {len(d['open_issues'])} issue(s) open" if d.get("open_issues") else ""))
         case "snapshot":
             return f"[snapshot] {str(d.get('sha'))[:12]} after {d.get('node')}"
         case "rewind":

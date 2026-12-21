@@ -26,6 +26,9 @@ from app.events import EventBus, cli_printer
 from app.graphs import Graphs
 from app.graphs.coding import AWAITING_APPROVAL, Runtime, build_coding_graph
 from app.graphs.research import build_research_graph
+from app.graphs.writing import build_writing_graph
+from app import policy
+from app.memory import HttpEmbedder, MemoryStore
 from app.tools.cache import CACHE_FILE, Cache
 from app.tools.web import Web
 from app.llm_factory import allowed_hosts, build_endpoint_model, build_judge_model
@@ -66,6 +69,9 @@ async def open_runtime(
                 build_endpoint_model(endpoint, allowed=hosts) for endpoint in settings.ladder]
         if runtime_kwargs.get("judge_model") is None and settings.judge is not None:
             runtime_kwargs["judge_model"] = build_judge_model(settings.judge)
+        # A test may hand in its own embedding model.
+        embedder = runtime_kwargs.pop("embedder", None)
+        given_embedder = embedder is not None
         runtime = Runtime(
             settings=settings,
             model=model or build_endpoint_model(settings.endpoint, allowed=hosts),
@@ -74,6 +80,12 @@ async def open_runtime(
             threads=threads,
             **runtime_kwargs,
         )
+        policy.configure(settings.policy_file)
+        own_memory = runtime.memory is None
+        if own_memory:
+            if embedder is None and settings.embed is not None:
+                embedder = HttpEmbedder(settings.embed.base_url, settings.embed.model, settings.embed.api_key)
+            runtime.memory = await MemoryStore(db_path, embedder).__aenter__()
         own_web = runtime.web is None
         if own_web:
             runtime.web = Web(settings.web, cache, no_web=settings.no_web)
@@ -83,10 +95,15 @@ async def open_runtime(
             yield runtime, Graphs(runtime, {
                 "coding": build_coding_graph(runtime, saver),
                 "research": build_research_graph(runtime, saver),
+                "writing": build_writing_graph(runtime, saver),
             })
         finally:
             if own_web:
                 await runtime.web.close()
+            if own_memory:
+                await runtime.memory.__aexit__(None, None, None)
+            if embedder is not None and not given_embedder:
+                await embedder.close()
 
 
 # --- the CLI approval prompt -----------------------------------------------
@@ -166,14 +183,19 @@ def cli_approver(
 
 # Flags that belong to later phases. They are recognised so that using one
 # gives a clear "not available yet" instead of an argparse error.
-_LATER_VALUE_FLAGS = ("--mix", "--deploy", "--style", "--from-thread")
-_LATER_SWITCHES = ("--require-zdr", "--clear-memory")
+_LATER_VALUE_FLAGS = ("--mix", "--deploy")
+_LATER_SWITCHES = ("--require-zdr",)
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agent", description="Local-first agent system.")
     parser.add_argument("task", nargs="?", help="what the agent should do")
-    parser.add_argument("--mode", default="coding", help="coding (default) or research")
+    parser.add_argument("--mode", default="coding", help="coding (default), research or writing")
+    parser.add_argument("--style", help="writing: a style from config/styles.yaml")
+    parser.add_argument("--from-thread", metavar="THREAD_ID",
+                        help="writing and coding: start from another thread's research brief (untrusted)")
+    parser.add_argument("--clear-memory", action="store_true",
+                        help="delete this user's memories and lessons")
     parser.add_argument("--no-web", action="store_true",
                         help="research makes no search or fetch request")
     parser.add_argument("--safety", default="safe", help="safe (default), sandboxed or autonomous")
@@ -208,9 +230,9 @@ def check_flags_available(args: argparse.Namespace) -> None:
         if getattr(args, flag[2:].replace("-", "_")):
             raise NotAvailableYet(flag)
     allowed = {
-        "mode": (("coding", "research"), ("writing",)),
+        "mode": (("coding", "research", "writing"), ()),
         "safety": (("safe", "sandboxed", "autonomous"), ()),
-        "content_policy": (("open",), ("custom",)),
+        "content_policy": (("open", "custom"), ()),
         "metacognition": (("off", "light"), ("full",)),
     }
     for name, (now, later) in allowed.items():
@@ -293,6 +315,12 @@ async def run_cli(
             if args.list_threads:
                 await print_threads(runtime, graph, write, args.thread_id)
                 return 0
+            if args.clear_memory:
+                if args.task or args.resume or args.rewind or args.fork:
+                    raise UsageError("--clear-memory is used by itself")
+                removed = await runtime.memory.clear(settings.user_id)
+                write(f"memory cleared for user {settings.user_id}: {removed} memory and lesson item(s) deleted")
+                return 0
             if args.rewind or args.fork:
                 info = await runtime.threads.get(thread_id)
                 if info is not None and info.workspace is not None:
@@ -315,6 +343,8 @@ async def run_cli(
                 approver=approver_inner,
                 workspace=Path(args.workspace) if args.workspace else None,
                 mode=args.mode,
+                style=args.style,
+                from_thread=args.from_thread,
             )
     except asyncio.CancelledError:
         # Ctrl+C. run_thread has already recorded the stop; this is the same

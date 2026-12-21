@@ -126,7 +126,8 @@ async def fork(
     if parent is not None:
         # A fork keeps its parent's guards and limits; it never starts looser.
         inherited = {"safety": parent.safety, "content_policy": parent.content_policy,
-                     "task": parent.task, "limits": parent.limits, "mode": parent.mode}
+                     "task": parent.task, "limits": parent.limits, "mode": parent.mode,
+                     "style": parent.style, "from_thread": parent.from_thread}
     await runtime.threads.register(
         new_id, runtime.settings.user_id, parent=parent_id, parent_checkpoint=checkpoint_id, **inherited
     )

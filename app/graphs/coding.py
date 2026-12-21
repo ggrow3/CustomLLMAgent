@@ -47,7 +47,9 @@ from app.agents.coding import (
 from app.config import Endpoint, Limits, Settings
 from app.costs import CostCapExceeded, CostUnknown
 from app.events import EventBus
-from app.graphs.common import model_calls
+from app.graphs.common import HandoffError, model_calls
+from app.policy import system_prompt
+from app.tools.memory import memory_tools
 from app.llm_factory import Budget, ContextFull, GuardedModel, model_judge, stream_handler
 from app.safety import StepLimitExceeded, decide
 from app.sandbox import Sandbox
@@ -114,6 +116,8 @@ class Runtime:
     peers: dict[Any, list[Any]] = field(default_factory=dict)
     # Each thread's mode, as far as this process has seen it.
     thread_modes: dict[str, str] = field(default_factory=dict)
+    # Long-term memory and lessons (app.memory.MemoryStore). None: nothing is recalled or saved.
+    memory: Any = None
 
     def __post_init__(self) -> None:
         if self.sandbox is None:
@@ -209,9 +213,9 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
     # no self-assessment and no extra check (`metacognition.md` G6).
     assess = runtime.settings.metacognition != "off"
 
-    calls = model_calls(runtime)
-    position, detector_for, budget_for = calls.position, calls.detector_for, calls.budget_for
-    next_history, spend = calls.next_history, calls.spend
+    shared = model_calls(runtime)
+    position, detector_for, budget_for = shared.position, shared.detector_for, shared.budget_for
+    next_history, spend = shared.next_history, shared.spend
 
     # --- refusals: reroute, or ask (`models-and-content.md` M5) -------------
 
@@ -271,10 +275,14 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
     # --- nodes -------------------------------------------------------------
 
     async def recall_memory(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
-        # Placeholder until Phase 8 (allowed by phase-01.md).
-        await bus.emit(_thread_id(config), "node", {"name": "RecallMemory"})
+        """Recall memories and lessons, and take in a brief handed over with --from-thread."""
+        thread_id = _thread_id(config)
+        await bus.emit(thread_id, "node", {"name": "RecallMemory"})
         check_history_schema(state.get("history_schema"))
-        return {}
+        try:
+            return await shared.recall(state, thread_id)
+        except HandoffError as exc:
+            return {"status": "handoff_failed", "result": str(exc)}
 
     async def plan(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         thread_id = _thread_id(config)
@@ -291,6 +299,9 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
         if findings:
             prompt = meta.replan_prompt(state["task"], state.get("plan") or [], findings)
             earlier = unpack_history((state.get("histories") or {}).get("planner")) or None
+        if earlier is None:
+            # Memories, lessons and a brief go in a message of their own after the system prompt (A12).
+            earlier = shared.head(state, system_prompt("planner", runtime.policy_for(thread_id), assess))
         if mine and state.get("context_note"):
             # The user's answer about a reply that was set aside.
             prompt = f"{prompt}\n\n{state['context_note']}"
@@ -379,7 +390,9 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
 
         deps = ToolDeps(
             workspace=paths.workspace, logs=paths.logs, limits=limits, emit=emit, sandbox=runtime.sandbox,
-            emit_live=live,
+            emit_live=live, memory=runtime.memory, user_id=runtime.settings.user_id, thread_id=thread_id,
+            tainted=bool(state.get("tainted_by_untrusted")),
+            first_taint=(state.get("taint_sources") or [None])[0],
         )
         history = unpack_history((state.get("histories") or {}).get("executor"))
         pending = state.get("pending_call")
@@ -418,6 +431,9 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
                 update["result"] = output
 
         messages = history
+        if not history:
+            # The first executor message is preceded by the context message (A12).
+            messages = shared.head(state, system_prompt("executor", runtime.policy_for(thread_id), assess)) or []
         try:
             if accepted:
                 # The user took the set-aside reply as it is: it becomes the
@@ -435,7 +451,7 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
                     GuardedModel(runtime.ladder()[pos][1], budget),
                     runtime.policy_for(thread_id),
                     limits.max_tool_retries,
-                    [*shell_tools(), *runtime.extra_tools],
+                    [*shell_tools(), *memory_tools(), *runtime.extra_tools],
                     assess,
                 )
                 try:
@@ -769,9 +785,20 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
         return update
 
     async def reflect(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
-        # Placeholder until Phase 8 (allowed by phase-01.md).
-        await bus.emit(_thread_id(config), "node", {"name": "Reflect"})
-        return {"status": DONE}
+        """Write process lessons after a run that did not go straight through (G4)."""
+        thread_id = _thread_id(config)
+        await bus.emit(thread_id, "node", {"name": "Reflect"})
+        status = state.get("status")
+        outcome = "done" if status == RUNNING else str(status)
+        failures = state.get("verify_failures", 0)
+        # A reroute alone is routine and already on record per model; it is not a reason to reflect.
+        eventful = bool(outcome != "done" or state.get("replans", 0) or failures)
+        events = await bus.history(thread_id) if eventful else []
+        facts = [*shared.run_facts(state, events, outcome), f"Failed test runs: {failures}"]
+        update = await shared.reflect(state, thread_id, facts, eventful, "executor")
+        if status == RUNNING:
+            update["status"] = DONE
+        return update
 
     # --- routing -----------------------------------------------------------
 
@@ -811,7 +838,12 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
     def after_ask(state: AgentState) -> str:
         return role_node(state) if state.get("status") == RUNNING else END
 
+    def after_recall(state: AgentState) -> str:
+        return "Plan" if state.get("status") == RUNNING else END
+
     def after_verify(state: AgentState) -> str:
+        if state.get("status") == "tests_failed":
+            return "Reflect"  # a failed run is what a lesson is written from
         if state.get("status") != RUNNING:
             return END
         return "Execute" if state.get("verify_feedback") else "Reflect"
@@ -827,7 +859,7 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
     # refusal with no model left to try uses it in every mode.
     graph.add_node("AskHuman", ask_human)
     graph.add_edge(START, "RecallMemory")
-    graph.add_edge("RecallMemory", "Plan")
+    graph.add_conditional_edges("RecallMemory", after_recall, ["Plan", END])
     if assess:
         graph.add_node("Monitor", monitor)
         graph.add_conditional_edges("Plan", after_plan, ["Execute", "Monitor", "AskHuman", END])

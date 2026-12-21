@@ -8,6 +8,8 @@ import SandboxTab from '../components/SandboxTab.vue'
 import FanOut from '../components/FanOut.vue'
 import GraphView from '../components/GraphView.vue'
 import ResearchResult from '../components/ResearchResult.vue'
+import WritingResult from '../components/WritingResult.vue'
+import LineageView from '../components/LineageView.vue'
 import SourcesTab from '../components/SourcesTab.vue'
 import Inspector from '../components/Inspector.vue'
 import Timeline from '../components/Timeline.vue'
@@ -26,8 +28,9 @@ onBeforeUnmount(() => {
   if (current.value === handle) current.value = null
 })
 
-const TABS = ['timeline', 'graph', 'sources', 'checkpoints', 'result', 'sandbox']
+const TABS = ['timeline', 'graph', 'sources', 'checkpoints', 'result', 'lineage', 'sandbox']
 const research = computed(() => view.detail?.mode === 'research')
+const writing = computed(() => view.detail?.mode === 'writing')
 const tab = computed(() => {
   const name = typeof route.query.tab === 'string' ? route.query.tab : ''
   return TABS.includes(name) ? name : 'timeline'
@@ -75,7 +78,8 @@ const visited = computed(() => view.events.filter((e) => e.type === 'node').map(
           <q-tab v-if="research" name="sources" label="Sources" data-testid="tab-sources" />
           <q-tab name="checkpoints" label="Checkpoints" data-testid="tab-checkpoints" />
           <q-tab name="result" label="Result" data-testid="tab-result" />
-          <q-tab v-if="!research" name="sandbox" label="Sandbox" data-testid="tab-sandbox" />
+          <q-tab name="lineage" label="Lineage" data-testid="tab-lineage" />
+          <q-tab v-if="!research && !writing" name="sandbox" label="Sandbox" data-testid="tab-sandbox" />
         </q-tabs>
         <q-space />
         <q-btn flat no-caps dense padding="xs sm" :aria-expanded="store.inspectorOpen"
@@ -90,12 +94,14 @@ const visited = computed(() => view.events.filter((e) => e.type === 'node').map(
         <FanOut v-if="research && graphMounted" v-show="tab === 'graph'" :view="view" @select="filterBranch"
           @node="filterNode" />
         <GraphView v-else-if="graphMounted" v-show="tab === 'graph'" :active="view.activeNode" :visited="visited"
-          @select="filterNode" />
+          :mode="view.detail.mode" @select="filterNode" />
         <SourcesTab v-if="research && tab === 'sources'" :view="view" />
         <CheckpointsTab v-if="tab === 'checkpoints'" :handle="handle" />
         <ResearchResult v-if="research && tab === 'result'" :view="view" />
+        <WritingResult v-else-if="writing && tab === 'result'" :handle="handle" />
         <ResultTab v-else-if="tab === 'result'" :view="view" />
-        <SandboxTab v-if="!research && tab === 'sandbox'" :view="view" />
+        <LineageView v-if="tab === 'lineage'" :view="view" />
+        <SandboxTab v-if="!research && !writing && tab === 'sandbox'" :view="view" />
       </div>
     </section>
     <Inspector v-if="store.inspectorOpen" :handle="handle" />

@@ -14,11 +14,16 @@ exactly that, so they leave the same state.
 from __future__ import annotations
 
 import asyncio
+import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from langgraph.types import Command
 
+from app.drafts import Drafts, word_count
+from app.graphs.common import HandoffError, read_brief
+from app.policy import custom_rules
+from app.styles import pick_style
 from app.redact import scrub_text
 from app.graphs.coding import Runtime, validate_decisions
 from app.snapshots import snapshot as take_snapshot
@@ -176,6 +181,8 @@ async def run_thread(
     content_policy: str | None = None,
     pause_requested: Callable[[], bool] = lambda: False,
     mode: str = "coding",
+    style: str | None = None,
+    from_thread: str | None = None,
 ) -> dict[str, Any]:
     """Start or resume a thread and drive it until it ends or parks.
 
@@ -206,6 +213,9 @@ async def run_thread(
             raise UsageError(f"thread {thread_id!r} already exists; continue it with --resume")
         if not task:
             raise UsageError("a task is required to start a run")
+        check_start(runtime, mode, content_policy or runtime.settings.content_policy, style, from_thread)
+        if mode == "writing":
+            style = pick_style(runtime.settings.styles_file, style).name
         info = await runtime.threads.register(
             thread_id,
             runtime.settings.user_id,
@@ -214,6 +224,8 @@ async def run_thread(
             content_policy=content_policy or runtime.settings.content_policy,
             task=task,
             mode=mode,
+            style=style,
+            from_thread=from_thread,
         )
         runtime.load_thread(info)
         # The starting point for rewind: the files as they are before the run.
@@ -221,7 +233,7 @@ async def run_thread(
             take_snapshot, runtime.settings.data_dir, thread_id,
             runtime.paths(thread_id).workspace, message="start",
         )
-        graph_input = initial_state(task, mode=mode, snapshot_sha=baseline)
+        graph_input = initial_state(task, mode=mode, snapshot_sha=baseline, style=style, from_thread=from_thread)
 
     runtime.paths(thread_id)
     await runtime.bus.emit(
@@ -229,6 +241,9 @@ async def run_thread(
         "run_start",
         {"mode": runtime.thread_modes.get(thread_id, "coding"), "safety": runtime.safety_for(thread_id),
          "resumed": resume,
+         **({"style": info.style} if info is not None and info.style else {}),
+         **({"from_thread": info.from_thread} if info is not None and info.from_thread else {}),
+         **({"content_policy": runtime.policy_for(thread_id)} if runtime.policy_for(thread_id) != "open" else {}),
          **({"web": "off"} if runtime.web is not None and runtime.web.no_web else {})},
     )
     try:
@@ -237,6 +252,63 @@ async def run_thread(
         await asyncio.shield(_report_end(runtime, graph, thread_id))
         raise
     return await _report_end(runtime, graph, thread_id)
+
+
+def check_start(runtime: Runtime, mode: str, content_policy: str, style: str | None,
+                from_thread: str | None) -> None:
+    """Refuse a run that could not start, before anything is recorded."""
+    if content_policy == "custom":
+        custom_rules()  # ConfigError when policy.yaml is missing or malformed
+    if style and mode != "writing":
+        raise UsageError("--style applies to --mode writing")
+    if mode == "writing":
+        pick_style(runtime.settings.styles_file, style)
+    if from_thread:
+        if mode not in ("writing", "coding"):
+            raise UsageError("--from-thread applies to --mode writing and --mode coding")
+        try:
+            read_brief(runtime.settings.data_dir, runtime.settings.user_id, from_thread)
+        except HandoffError as exc:
+            raise UsageError(str(exc)) from exc
+
+
+async def prepare_revision(runtime: Runtime, graph: Any, thread_id: str, content: str | None,
+                           note: str | None) -> dict[str, Any]:
+    """Put the user's own edit and note into a finished Writing thread (`phase-08.md`).
+
+    The edit is saved as the next version, written by the user. Both go to
+    the next revision as user input: they are trusted and do not taint the
+    thread. The thread is left ready to resume at CritiqueAndEdit.
+    """
+    note = (note or "").strip() or None
+    config = thread_config(thread_id)
+    snapshot = await graph.aget_state(config)
+    values = snapshot.values
+    if not values or values.get("mode") != "writing":
+        raise UsageError("only a Writing thread has a draft to revise")
+    if snapshot.next:
+        raise UsageError("the thread has not finished; a draft is revised after the run has saved it")
+    versions = list(values.get("drafts") or [])
+    if not versions:
+        raise UsageError("the thread has no draft yet")
+    drafts = Drafts(runtime.paths(thread_id).drafts)
+    current = await asyncio.to_thread(drafts.read, versions[-1]["version"])
+    edited = content is not None and content.strip() != current.strip()
+    if not edited and not note:
+        raise UsageError("nothing to revise: change the draft or add a note")
+    update: dict[str, Any] = {"status": "running", "result": "", "needs_critique": False,
+                              "user_input": {"edited": edited, "note": note}}
+    if edited:
+        text = content.strip() + "\n"  # type: ignore[union-attr]
+        number = len(versions) + 1
+        await asyncio.to_thread(drafts.write, number, text)
+        entry = {"version": number, "file": drafts.name(number), "words": word_count(text), "at": time.time(),
+                 "author": "user", "reason": "user edit", "revises": versions[-1]["version"]}
+        await runtime.bus.emit(thread_id, "draft", entry)
+        update["drafts"] = [*versions, entry]
+    # As if the Draft node had just run: the next node is CritiqueAndEdit.
+    await graph.aupdate_state(config, update, as_node="Draft")
+    return update["user_input"]
 
 
 class RunManager:
@@ -294,11 +366,19 @@ class RunManager:
         self.tasks[thread_id] = asyncio.create_task(body(), name=f"run-{thread_id}")
 
     async def start(self, thread_id: str, task: str, *, safety: str, content_policy: str,
-                    mode: str = "coding") -> None:
+                    mode: str = "coding", style: str | None = None, from_thread: str | None = None) -> None:
         if (await self.graph.aget_state(thread_config(thread_id))).values:
             raise UsageError(f"thread {thread_id!r} already exists")
+        check_start(self.runtime, mode, content_policy, style, from_thread)
         self._spawn(thread_id, task=task, safety=safety, content_policy=content_policy, mode=mode,
-                    approver=self._approver(thread_id))
+                    style=style, from_thread=from_thread, approver=self._approver(thread_id))
+
+    async def revise(self, thread_id: str, content: str | None, note: str | None) -> None:
+        """Start the next revision of a Writing thread from the user's edit and note."""
+        if self.active(thread_id):
+            raise UsageError("the thread is already running")
+        await prepare_revision(self.runtime, self.graph, thread_id, content, note)
+        self._spawn(thread_id, resume=True, approver=self._approver(thread_id))
 
     async def resume(self, thread_id: str) -> None:
         if self.active(thread_id):

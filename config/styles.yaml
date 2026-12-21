@@ -1,0 +1,47 @@
+# Writing styles (`--style <name>`). The critic judges a draft against the
+# chosen style and the brief, and against nothing else.
+#
+# Each style may set:
+#   description        what the style is for
+#   tone               how it should read
+#   min_words          fewest words (checked in code)
+#   max_words          most words (checked in code)
+#   required_sections  headings the piece must have (checked in code)
+#   rules              further points for the writer and the critic
+default: plain
+
+styles:
+  plain:
+    description: Clear general-purpose prose.
+    tone: Direct and plain. Short sentences. No filler.
+    max_words: 1200
+    rules:
+      - Say the main point in the first paragraph.
+      - Prefer concrete words to abstract ones.
+
+  technical:
+    description: Technical documentation for people who will use what is described.
+    tone: Precise and neutral. Second person for instructions.
+    max_words: 2000
+    required_sections:
+      - Overview
+    rules:
+      - Use Markdown headings and put commands and code in code blocks.
+      - Define a term the first time it is used.
+
+  essay:
+    description: An essay that argues one position.
+    tone: Considered and personal, without hedging.
+    min_words: 300
+    max_words: 1500
+    rules:
+      - State the thesis early and return to it at the end.
+      - Give the strongest objection and answer it.
+
+  brief:
+    description: A short summary for someone with one minute.
+    tone: Terse.
+    max_words: 200
+    rules:
+      - Lead with the conclusion.
+      - No headings.

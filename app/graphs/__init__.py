@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any, AsyncIterator
 
-MODES = ("coding", "research")
+MODES = ("coding", "research", "writing")
 
 
 class Graphs:

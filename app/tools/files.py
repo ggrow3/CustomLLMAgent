@@ -44,6 +44,13 @@ class ToolDeps:
     changed: bool = False
     # Untrusted content that entered the thread during this node invocation.
     taint_sources: list[dict[str, Any]] = field(default_factory=list)
+    # Long-term memory (`phase-08.md`): the store, whose it is, and whether the
+    # thread was already tainted when this node started.
+    memory: Any = None
+    user_id: str = "local"
+    thread_id: str | None = None
+    tainted: bool = False
+    first_taint: dict[str, Any] | None = None
     _log_seq: int = 0
 
     async def mark_untrusted(self, kind: str, ref: str) -> None:
@@ -313,6 +320,9 @@ TOOL_KINDS: dict[str, ToolKind] = {
     "write_file": "write",
     "apply_patch": "write",
     "run_shell": "shell",
+    # Memory writes follow the same rule as file writes (A8).
+    "save_memory": "memory_write",
+    "delete_memory": "memory_write",
     # Research (`phase-07.md`): these only read, and what they read is untrusted.
     "web_search": "read",
     "fetch_page": "read",

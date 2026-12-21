@@ -13,6 +13,11 @@ interface Options {
   safety: Tier[]
   ceiling: string
   metacognition: string
+  styles: { value: string; label: string; description: string }[]
+  default_style: string | null
+  style_error: string | null
+  custom_policy: { rules: string[]; error: string | null; file: string }
+  source_threads: { value: string; label: string; mode: string }[]
 }
 interface Row { id: string; name: string; ok: boolean; detail: string; fix: string }
 
@@ -25,7 +30,18 @@ const state = ref<'loading' | 'ready' | 'error'>('loading')
 const loadError = ref('')
 const error = ref('')
 const starting = ref(false)
-const form = reactive({ task: '', mode: 'coding', safety: 'safe', content_policy: 'open', confirm: '' })
+const form = reactive({
+  task: '', mode: 'coding', safety: 'safe', content_policy: 'open', confirm: '', style: '', from_thread: '',
+})
+const styleOptions = computed(() => (options.value?.styles ?? []).map((s) => ({
+  value: s.value, label: s.description ? `${s.label}: ${s.description}` : s.label,
+})))
+const sourceOptions = computed(() => [
+  { value: '', label: 'None' },
+  ...(options.value?.source_threads ?? []).map((t) => ({ value: t.value, label: `${t.label} (${t.value})` })),
+])
+const takesBrief = computed(() => form.mode === 'writing' || form.mode === 'coding')
+const policyBroken = computed(() => form.content_policy === 'custom' && !!options.value?.custom_policy.error)
 
 const TIER_HELP: Record<string, string> = {
   safe: 'asks before every write and command',
@@ -41,9 +57,10 @@ const blocked = computed(() => failing.value.length > 0)
 const PROMPTS: Record<string, string> = {
   coding: 'What should the agent do in its workspace?',
   research: 'What should be researched? The run searches the web and writes a cited report.',
+  writing: 'What should be written? The run outlines, drafts, and revises against the style.',
 }
 const canStart = computed(
-  () => !blocked.value && !starting.value && form.task.trim().length > 0 &&
+  () => !blocked.value && !starting.value && form.task.trim().length > 0 && !policyBroken.value &&
     (form.safety !== 'autonomous' || form.confirm === 'autonomous'),
 )
 
@@ -55,6 +72,7 @@ async function load(): Promise<void> {
       api<{ rows: Row[]; blocking: Record<string, string[]> }>('/api/health'),
     ])
     options.value = opts
+    form.style = opts.default_style ?? ''
     rows.value = health.rows
     // Every row a mode needs; the server lists the ones failing now.
     needs.value = Object.fromEntries(Object.entries(health.blocking).map(([mode, ids]) => [mode, ids]))
@@ -70,7 +88,10 @@ async function submit(): Promise<void> {
   error.value = ''
   starting.value = true
   try {
-    const result = await api<{ thread_id: string }>('/api/threads', 'POST', form)
+    const result = await api<{ thread_id: string }>('/api/threads', 'POST', {
+      ...form, style: form.mode === 'writing' ? form.style : null,
+      from_thread: takesBrief.value ? form.from_thread || null : null,
+    })
     await refreshThreads()
     await router.push(`/threads/${result.thread_id}`)
   } catch (cause) {
@@ -108,6 +129,32 @@ onMounted(load)
           <q-input v-model="form.task" for="task" type="textarea" outlined rows="5"
             :placeholder="PROMPTS[form.mode]" data-testid="task-input" />
         </div>
+        <div v-if="form.mode === 'writing'" class="field" data-testid="style-field">
+          <label for="style">Style</label>
+          <q-select v-model="form.style" for="style" :options="styleOptions" emit-value map-options outlined dense
+            options-dense data-testid="style-select" />
+          <span v-if="options.style_error" class="hint" role="alert" data-testid="style-error">
+            {{ options.style_error }}
+          </span>
+          <span v-else class="hint">
+            From <span class="mono">config/styles.yaml</span>. The critic judges each draft against this style
+            and your prompt, and against nothing else.
+          </span>
+        </div>
+        <div v-if="takesBrief" class="field" data-testid="source-field">
+          <label for="source-thread">Source thread</label>
+          <q-select v-model="form.from_thread" for="source-thread" :options="sourceOptions" emit-value map-options
+            outlined dense options-dense data-testid="source-select" />
+          <span v-if="form.from_thread" class="hint" data-testid="source-untrusted">
+            The run starts from that thread's research brief. The brief was written from web pages, so it is
+            untrusted: this thread is marked as tainted from its first step, and every write, command and memory
+            write then asks you first (in every tier except autonomous).
+          </span>
+          <span v-else-if="!options.source_threads.length" class="hint" data-testid="source-none">
+            No thread has a brief yet. A finished Research run writes one.
+          </span>
+          <span v-else class="hint">Optional: start from the brief of a finished Research run.</span>
+        </div>
         <div class="field">
           <span id="safety-label" class="label">Safety tier</span>
           <div class="choices" role="radiogroup" aria-labelledby="safety-label">
@@ -117,6 +164,10 @@ onMounted(load)
               <small>{{ TIER_HELP[tier.value] }}</small>
             </div>
           </div>
+          <span v-if="form.mode === 'writing'" class="hint" data-testid="writing-tier-note">
+            The writer has read-only tools. Drafts are saved by the run itself, only under this thread's drafts
+            directory.
+          </span>
           <span v-if="form.mode === 'research'" class="hint" data-testid="research-tier-note">
             Research agents have no tool that writes a file or runs a command, so the tier does not change what
             they can do. What they read from the web is untrusted.
@@ -137,6 +188,19 @@ onMounted(load)
                 :disable="!!policy.phase" dense />
               <small v-if="policy.phase">arrives in Phase {{ policy.phase }}</small>
             </div>
+          </div>
+          <div v-if="form.content_policy === 'custom'" class="hint" data-testid="custom-policy">
+            <template v-if="options.custom_policy.error">
+              <span role="alert" data-testid="custom-policy-error">{{ options.custom_policy.error }}</span>
+            </template>
+            <template v-else>
+              These rules from <span class="mono">{{ options.custom_policy.file }}</span> are added to the system
+              prompt as they are written, and nothing else is added:
+              <ul style="margin: 0.3rem 0 0; padding-left: 1.2rem">
+                <li v-for="rule in options.custom_policy.rules" :key="rule" data-testid="custom-rule">{{ rule }}</li>
+              </ul>
+              <span v-if="!options.custom_policy.rules.length">(the file lists no rule)</span>
+            </template>
           </div>
         </div>
         <div class="field">

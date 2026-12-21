@@ -35,6 +35,21 @@ def text(content: str) -> ModelResponse:
     return ModelResponse(parts=[TextPart(content)])
 
 
+REFLECTOR_START = "You review how a run of an agent system went."
+
+
+def system_text(messages: list[Any]) -> str:
+    for part in messages[0].parts:
+        if part.part_kind == "system-prompt":
+            return str(part.content)
+    return ""
+
+
+def work_requests(script: Any) -> list[tuple[str, list[Any]]]:
+    """A script's requests without the Phase 8 reflection call, which comes last after an eventful run."""
+    return [request for request in script.requests if request[0] != "reflector"]
+
+
 class Script:
     """A scripted model.
 
@@ -46,6 +61,7 @@ class Script:
     def __init__(self, *executor: Any, repeat_last: bool = False, plans: list[str] | None = None) -> None:
         self.executor = list(executor)
         self.plans = list(plans or [])  # the planner's replies, in order; then the default
+        self.lessons: list[str] = []  # the reflector's replies, in order; then "LESSON: none"
         self.repeat_last = repeat_last
         self.requests: list[tuple[str, list[Any]]] = []
         self.infos: list[AgentInfo] = []
@@ -69,6 +85,10 @@ class Script:
 
     def _respond(self, messages: list[Any], info: AgentInfo) -> ModelResponse:
         self.infos.append(info)
+        if system_text(messages).startswith(REFLECTOR_START):
+            # The reflection agent (Phase 8). It is asked only after an eventful run.
+            self.requests.append(("reflector", list(messages)))
+            return text(self.lessons.pop(0) if self.lessons else "LESSON: none")
         if not info.function_tools:
             self.requests.append(("planner", list(messages)))
             return text(self.plans.pop(0) if self.plans else "1. do the work\n2. report")

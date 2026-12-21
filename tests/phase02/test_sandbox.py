@@ -237,7 +237,9 @@ async def test_p02_d07_test_and_verify_feeds_failures_back_and_stops_at_the_retr
         assert "still fails after 2 fix attempt(s)" in values["result"]
         # Planner, first try, two fix attempts; and, since Phase 5, the Monitor's
         # replan after two identical failures: the planner again and one more try.
-        assert script.calls == 1 + 3 + 2
+        # Since Phase 8 a failed run is reflected on: one more call, for the lesson.
+        assert script.calls == 1 + 3 + 2 + 1
+        assert script.requests[-1][0] == "reflector"
         assert [e.data["decision"] for e in events if e.type == "monitor"].count("replan") == 1
 
 

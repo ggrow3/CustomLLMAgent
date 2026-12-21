@@ -13,7 +13,7 @@ from app.main import run_cli
 from app.metacognition import NO_PROGRESS_STEPS, REPEAT_LIMIT, failure_signature, split_assessment
 from app.policy import ROLE_INSTRUCTIONS
 from app.sandbox import SandboxResult
-from tests.conftest import Script, approve_all, call, harness, make_settings, text
+from tests.conftest import Script, approve_all, call, harness, make_settings, text, work_requests
 
 LIST = dict(path=".")
 PLAN_WITH_ASSESSMENT = (
@@ -90,8 +90,9 @@ async def test_p05_d02_the_same_tool_call_three_times_triggers_replan(tmp_path):
     assert nodes(events) == ["RecallMemory", "Plan", "Execute", "Monitor", "Plan", "Execute", "Monitor",
                              "TestAndVerify", "Reflect"]
     # The loop was cut after the third call: a fourth identical request was never sent.
+    # (Since Phase 8, a run that needed a replan ends with one reflection call.)
     assert [role for role, _ in script.requests] == ["planner", "executor", "executor", "executor",
-                                                     "planner", "executor"]
+                                                     "planner", "executor", "reflector"]
     assert sum(e.type == "tool_call" for e in events) == 3
     # The planner was told what was found; the executor got the new plan in a message of its own.
     assert "the same tool call was made 3 times in a row" in user_prompts(script.requests[4][1])[-1]
@@ -122,7 +123,7 @@ async def test_p05_d02_the_same_tool_call_three_times_triggers_replan(tmp_path):
     assert len(asked) == 2 and decisions(events) == ["continue", "continue", "replan", "continue"]
     assert sum(e.type == "tool_call" for e in events) == 2  # the third write never ran
     # The dropped call was closed, so the conversation the model sees is well-formed.
-    closing = [p for m in script.requests[-1][1] for p in m.parts if p.part_kind == "tool-return"][-1]
+    closing = [p for m in work_requests(script)[-1][1] for p in m.parts if p.part_kind == "tool-return"][-1]
     assert "Not run: the monitor stopped this step" in str(closing.content)
 
 
@@ -230,7 +231,8 @@ async def test_p05_d05_answering_resumes_with_the_answer_in_a_context_message_no
     assert [(e.data["decision"], e.data["answer"]) for e in events if e.type == "human_answer"] == [("answer", answer)]
 
     first = next(messages for role, messages in script.requests if role == "executor")
-    role, last = script.requests[-1]
+    # (The very last request is the Phase 8 reflection call; the executor's is the one before it.)
+    role, last = [request for request in script.requests if request[0] != "reflector"][-1]
     assert role == "executor"
     # Index 0 is the same system prompt as on the first call, and holds nothing of the answer.
     assert last[0].parts[0].part_kind == "system-prompt"
@@ -283,7 +285,7 @@ async def test_p05_d05_answering_resumes_with_the_answer_in_a_context_message_no
         await h.run()
         values = await h.resume(approver=cli_approver(read, lambda line: None))
         assert values["status"] == "done" and prompts == ["  your answer (or 'stop' to end the run): "]
-        assert answer in user_prompts(script.requests[-1][1])[-1]
+        assert answer in user_prompts(work_requests(script)[-1][1])[-1]
 
 
 async def test_p05_d06_with_metacognition_off_there_is_no_monitor_and_no_self_assessment(tmp_path, monkeypatch):
@@ -365,9 +367,10 @@ async def test_p05_d07_in_light_the_monitor_makes_no_model_call(tmp_path):
 
     # Every request the model received is a planner or executor request that the run accounts for.
     calls = [e for e in events if e.type == "model_call"]
-    assert script.calls == len(calls) == values["step_count"] == 2 + 6 + 1
+    # (Since Phase 8 the Reflect node asks for a lesson after a run that replanned: one more call.)
+    assert script.calls == len(calls) == values["step_count"] == 2 + 6 + 1 + 1
     assert [e.data["role"] for e in calls] == [role for role, _ in script.requests]
-    assert {e.data["role"] for e in calls} == {"planner", "executor"}
+    assert {e.data["role"] for e in calls} == {"planner", "executor", "reflector"}
 
     # And none of them happened inside the Monitor or the question node.
     current = None
@@ -377,6 +380,6 @@ async def test_p05_d07_in_light_the_monitor_makes_no_model_call(tmp_path):
             current = event.data["name"]
         elif event.type == "model_call":
             inside[current] = inside.get(current, 0) + 1
-    assert inside == {"Plan": 2, "Execute": 7}
+    assert inside == {"Plan": 2, "Execute": 7, "Reflect": 1}
     # A replan is counted, and it costs exactly the planner's call.
-    assert values["replans"] == 1 and values["cost"]["local_calls"] == 9
+    assert values["replans"] == 1 and values["cost"]["local_calls"] == 10  # 9, and the reflection call

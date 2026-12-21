@@ -118,15 +118,12 @@ async def test_p01_d11_cli_prints_every_transition_tool_call_approval_and_cost(s
         # --fork and --list-threads available; they are tested in tests/phase02.
         # Phase 3 made --ui available; it is tested in tests/phase03.
         # Phase 7 made --mode research and --no-web available; they are tested in tests/phase07.
-        ["--mode", "writing"],
+        # Phase 8 made --mode writing, --content-policy custom, --style, --from-thread
+        # and --clear-memory available; they are tested in tests/phase08.
         ["--mix", "free_local"],
-        ["--content-policy", "custom"],
         ["--metacognition", "full"],
         ["--deploy", "remote"],
-        ["--clear-memory"],
         ["--require-zdr"],
-        ["--style", "plain"],
-        ["--from-thread", "t0"],
     ],
 )
 async def test_p01_d17_later_phase_flags_are_rejected_as_not_available_yet(flags, tmp_path, monkeypatch):
@@ -146,7 +143,7 @@ async def test_p01_d17_later_phase_env_vars_are_rejected_as_not_available_yet(tm
 
     base = {"BASE_URL": "http://localhost:1/v1", "MODEL": "m", "CONTEXT_WINDOW": "1000"}
     assert load_settings(base).endpoint.model == "m"
-    for extra in ({"DB_BACKEND": "postgres"}, {"AGENT_MIX": "free_local"}, {"EMBED_MODEL": "x"},
+    for extra in ({"DB_BACKEND": "postgres"}, {"AGENT_MIX": "free_local"}, {"WRITER_MODEL": "x"},
                   {"MAX_ESCALATIONS": "2"}, {"LOCAL_ONLY": "1"}):
         with pytest.raises(NotAvailableYet, match="not available yet"):
             load_settings({**base, **extra})

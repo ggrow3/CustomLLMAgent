@@ -39,6 +39,7 @@ function toggleTheme(): void {
         <q-badge v-if="store.inbox.length" color="negative" rounded data-testid="inbox-count"
           :aria-label="`${store.inbox.length} items waiting on you`">{{ store.inbox.length }}</q-badge>
       </RouterLink>
+      <RouterLink to="/memory" data-testid="nav-memory">Memory</RouterLink>
       <RouterLink to="/health" data-testid="nav-health">Health</RouterLink>
       <RouterLink to="/settings" data-testid="nav-settings">Settings</RouterLink>
       <q-btn

@@ -74,19 +74,10 @@ async def test_p03_d03_new_run_form_starts_a_coding_run_and_labels_later_options
         await expect(page).to_have_url(view.base + "/new")
 
         # Options that are not built yet are shown, disabled, with their phase.
-        # (Research arrived in Phase 7; it is tested in tests/phase07.)
-        for value, phase in (("writing", 8),):
-            option = page.locator(f'[data-testid="mode-option"][data-value="{value}"]')
-            await expect(option).to_contain_text(f"arrives in Phase {phase}")
-            await expect(option.get_by_role("radio")).to_have_attribute("aria-disabled", "true")
-        custom = page.locator('[data-testid="policy-option"][data-value="custom"]')
-        await expect(custom).to_contain_text("arrives in Phase 8")
-        await expect(custom.get_by_role("radio")).to_have_attribute("aria-disabled", "true")
+        # (Research arrived in Phase 7, Writing, the custom policy, Style and
+        # Source thread in Phase 8; they are tested in tests/phase07 and tests/phase08.)
         later = await page.get_by_test_id("later-option").all_inner_texts()
-        assert [" ".join(t.split()) for t in later] == [
-            "Style arrives in Phase 8",
-            "Source thread arrives in Phase 8", "Mix arrives in Phase 9",
-        ]
+        assert [" ".join(t.split()) for t in later] == ["Mix arrives in Phase 9"]
         # The server was started with `sandboxed`: the looser tier cannot be picked.
         autonomous = page.locator('[data-testid="safety-option"][data-value="autonomous"]').get_by_role("radio")
         await expect(autonomous).to_have_attribute("aria-disabled", "true")
@@ -109,7 +100,7 @@ async def test_p03_d03_new_run_form_starts_a_coding_run_and_labels_later_options
         await expect(page.get_by_test_id("run-status")).to_have_text("finished")
 
         # The server refuses what the form does not offer.
-        for body, status in (({"task": "x", "mode": "writing"}, 400), ({"task": "x", "safety": "autonomous"}, 403)):
+        for body, status in (({"task": "x", "mode": "nope"}, 400), ({"task": "x", "safety": "autonomous"}, 403)):
             assert (await view.post("/api/threads", body))["status"] == status
 
 

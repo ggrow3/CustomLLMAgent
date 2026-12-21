@@ -11,7 +11,7 @@ from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
-CURRENT_PHASE = 7
+CURRENT_PHASE = 8
 
 
 class ConfigError(Exception):
@@ -34,8 +34,6 @@ _LATER_ENV = (
     "PLANNER_MODEL",
     "EXECUTOR_MODEL",
     "WRITER_MODEL",
-    "EMBED_BASE_URL",
-    "EMBED_MODEL",
     "MAX_ESCALATIONS",
     "LOCAL_ONLY",
     "AUTH_MODE",
@@ -85,6 +83,8 @@ class Limits:
     tool_output_limit: int = 8000
     max_replans: int = 2
     max_reroutes: int = 3
+    # Writing: how many times the critic may send a draft back (`phase-08.md`).
+    max_revisions: int = 2
 
 
 @dataclass(frozen=True)
@@ -101,6 +101,19 @@ class WebSettings:
     max_branches: int = 4
     page_chars: int = 12_000  # how much of a fetched page a model is given
     timeout: float = 60.0
+
+
+@dataclass(frozen=True)
+class EmbedSettings:
+    """The embedding model memory recall uses (`models-and-content.md` M2)."""
+
+    base_url: str
+    model: str
+    api_key: str | None = None  # the main endpoint's key, only when it is the same host
+
+    @property
+    def host(self) -> str:
+        return urlparse(self.base_url).hostname or ""
 
 
 @dataclass(frozen=True)
@@ -126,6 +139,13 @@ class Settings:
     web: WebSettings = field(default_factory=WebSettings)
     # --no-web: Research makes no search or fetch request at all.
     no_web: bool = False
+    # Memory recall is semantic with an embedding model, and matches words without one.
+    embed: EmbedSettings | None = None
+    # User-provided notes and style guides. Writing reads them and never writes there.
+    references_dir: Path = field(default_factory=lambda: Path("references").resolve())
+    styles_file: Path = field(default_factory=lambda: Path("config/styles.yaml").resolve())
+    # The rules --content-policy custom adds to the system prompt.
+    policy_file: Path = field(default_factory=lambda: Path("policy.yaml").resolve())
 
     def tolerance_for(self, role: str) -> float:
         return self.soft_tolerance_by_role.get(role, self.soft_tolerance)
@@ -270,6 +290,21 @@ def load_web(env: dict[str, str]) -> WebSettings:
     )
 
 
+def load_embed(env: dict[str, str], endpoint: Endpoint) -> EmbedSettings | None:
+    base_url, model = (env.get("EMBED_BASE_URL") or "").strip(), (env.get("EMBED_MODEL") or "").strip()
+    if not base_url and not model:
+        return None
+    if not base_url or not model:
+        raise ConfigError("EMBED_BASE_URL and EMBED_MODEL are both required to use an embedding model")
+    if not base_url.startswith(("http://", "https://")):
+        raise ConfigError("EMBED_BASE_URL must start with http:// or https://")
+    embed = EmbedSettings(base_url, model)
+    if not embed.host:
+        raise ConfigError(f"EMBED_BASE_URL has no host: {base_url!r}")
+    # A key is sent only to the host it was configured for.
+    return EmbedSettings(base_url, model, endpoint.api_key if embed.host == endpoint.host else None)
+
+
 def _fraction(env: dict[str, str], name: str, default: float | None) -> float | None:
     value = _num(env, name, float, default)
     if value is not None and value > 1:
@@ -326,6 +361,7 @@ def load_settings(
         tool_output_limit=_num(env, "TOOL_OUTPUT_LIMIT", int, defaults.tool_output_limit),
         max_replans=_num(env, "MAX_REPLANS", int, defaults.max_replans),
         max_reroutes=_num(env, "MAX_REROUTES", int, defaults.max_reroutes),
+        max_revisions=_num(env, "MAX_REVISIONS", int, defaults.max_revisions),
     )
     by_role = {}
     for role in TOLERANCE_ROLES:
@@ -349,4 +385,8 @@ def load_settings(
         soft_tolerance_by_role=by_role,
         web=load_web(env),
         no_web=no_web,
+        embed=load_embed(env, endpoint),
+        **{name: Path(env[key].strip()).resolve()
+           for name, key in (("references_dir", "REFERENCES_DIR"), ("styles_file", "STYLES_FILE"),
+                             ("policy_file", "POLICY_FILE")) if (env.get(key) or "").strip()},
     )
