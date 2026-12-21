@@ -125,7 +125,8 @@ model as a new message; the system prompt is not changed. The Monitor never
 skips an approval the safety tier asks for.
 
 The model's confidence is shown but not acted on yet: self-reported confidence
-is unreliable until it has been checked against outcomes (a later phase).
+is unreliable until it has been checked against outcomes. Those outcomes are
+now being stored (see "Model mixes").
 
 `--metacognition off` removes the Monitor from the graph and the
 self-assessment request from the prompts. The level is set when the process
@@ -209,6 +210,99 @@ rate means only as much as the prompts do. The detector's own accuracy is
 measured on `tests/fixtures/refusals.jsonl` (135 labelled replies, written for
 this project and not yet reviewed by a second person): 1.5% false positives
 and 92% hard-refusal recall. Expect it to miss unusual phrasings.
+
+## Model mixes
+
+Without a mix, the agent uses the one endpoint in `.env`. A **mix** names a
+model for each role instead, and the hosts those models may be reached at.
+
+```powershell
+python -m uv run agent --mix free_local "fix the failing test"
+python -m uv run agent --mix paid_cloud --require-zdr "..."
+```
+
+`config/mixes.yaml` ships three mixes with placeholder models: `free_local`
+(this machine only), `free_cloud` (free hosted tiers) and `paid_cloud`. Put
+your own models in `config/mixes.local.yaml`, which is laid over it. A model
+entry gives `base_url`, `model`, `context_window` (required), `price_in` and
+`price_out` per million tokens, `api_key_env` (the *name* of the variable
+holding its key, never the key), `supports_tools`, `supports_prefill`, `zdr`,
+and optionally `provider` for a PydanticAI provider that is not
+OpenAI-compatible (its package must be installed; give `host` when it has no
+`base_url`). A mix gives `hosts`, `roles` (planner, executor, writer: a model
+name or `auto`), a `ladder` and optionally an `escalation` order.
+
+To change one role's model, change one line under `roles`, or set
+`PLANNER_MODEL`, `EXECUTOR_MODEL` or `WRITER_MODEL`. The planner's model also
+serves the outliner, reflector and risk critic; the executor's serves the
+researcher; the writer's serves the synthesiser and the critic.
+
+A role set to `auto` gets the qualified model with the lowest refusal rate
+(planner, writer) or the highest tool-call accuracy (executor). The ladder is
+ordered by measured refusal rate, among models qualified on at least 30
+prompts; when two models' intervals overlap, the order you wrote is kept, and
+models with too few prompts go last. Qualify a mix's model with
+`python -m evals.qualify --mix free_local --model <name>`. The order is worked
+out when the process starts.
+
+Settings shows the active mix and each role's model. It cannot change them in
+this version.
+
+### Guards
+
+These restrict where requests go and what is spent. None of them looks at
+content.
+
+| Guard | What it does |
+|---|---|
+| host allowlist | a model request to a host that is not in the mix's `hosts` raises before anything is sent |
+| free mix | a mix whose name starts with `free_` accepts only models priced at 0, and the keys of other models are never read |
+| `LOCAL_ONLY=true` | every model and embedding request to another machine raises. Web search still reaches the internet unless you pass `--no-web` |
+| `--require-zdr` | a model not marked `zdr: true` cannot be used. The mark is your statement about the provider; the agent cannot verify it |
+| `MAX_COST_USD` | stops a run mid-flight, each call priced at its own model's rates |
+
+A role's own model that breaks a guard stops the process at the start with a
+message naming the guard. A ladder model that breaks one is left out, and
+Settings says which and why. Reroutes and escalations choose only from what is
+left.
+
+### Rate limits, escalation, a critic
+
+- A request answered with HTTP 429 is tried again after a wait
+  (`RATE_LIMIT_RETRIES`, `RATE_LIMIT_BACKOFF`), then the role moves to the
+  next model on its ladder. This is a *rotation*; it uses up no reroute.
+- With a mix, when a step stalls and no replan is left, the Monitor hands the
+  role to the next model in the mix's `escalation` order (`escalate_model`),
+  at most `MAX_ESCALATIONS` times. With no model to move to, it asks you.
+- `--metacognition full` adds a critic: before a step that writes a file, runs
+  a command or writes to memory, one more model call reviews it. A concern
+  means the step waits for your approval, whatever the safety tier; it never
+  lets anything through that the tier would have asked about. The critic's
+  calls count toward `MAX_STEPS` and `MAX_COST_USD`.
+- Each confidence a model reports before the tests run is stored with whether
+  they passed (`calibration` table in `DATA_DIR/agent.sqlite`). Nothing acts
+  on it yet.
+
+### Replaying a failed run on another mix
+
+```powershell
+python -m uv run agent --thread-id <id> --fork <checkpoint_id> --mix paid_cloud
+python -m uv run agent --thread-id <new id> --resume
+```
+
+The fork runs on the mix you name; the original thread is not changed.
+
+### Model profiles (self-hosted models only)
+
+A model on this machine may have a `profile`: a `system_variant` (your own
+neutral wording, placed before the role's instructions), sampling settings
+(`temperature`, `top_p`, `top_k`, `repetition_penalty`, `seed`, ...), and a
+`prefill` for the writer and synthesiser (the first words of the reply; the
+model needs `supports_prefill: true` and a server that accepts
+`continue_final_message`, such as vLLM). A prefill is never sent with a
+tool-calling or structured-output request, so a writer with a prefill works
+without its read-only tools. A profile on a model that is not on this machine
+is a configuration error.
 
 ## Research mode
 
@@ -362,5 +456,5 @@ deletes files created after it. It does **not** undo:
 ## Checking a phase
 
 ```powershell
-powershell -File scripts/check.ps1 -Phase 8
+powershell -File scripts/check.ps1 -Phase 9
 ```
