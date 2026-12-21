@@ -1,0 +1,22 @@
+# The users of a remote-mode server (README, "Remote deployment").
+# Copy this file to config/users.yaml and edit it. Local mode does not read it.
+#
+# A user name is letters, digits, "-" and "_". Each user's data is kept under
+# DATA_DIR/<user name>/.
+#
+#   admin          true: may change model configuration, see the audit log and
+#                  every user's cost totals, and make API keys with the admin scope.
+#   password_hash  for AUTH_MODE=password. Make one with:
+#                      python -m uv run python -m app.auth
+#                  Only a hash is accepted here, never a password.
+#   oidc_subject   for AUTH_MODE=oidc: the `sub` claim your identity provider
+#                  sends for this person.
+#
+# The server reads this file when it starts and does not start with no user
+# who can sign in.
+users: {}
+#  alice:
+#    admin: true
+#    password_hash: "scrypt$..."
+#  bob:
+#    oidc_subject: "248289761001"

@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
-CURRENT_PHASE = 12
+CURRENT_PHASE = 13
 
 
 class ConfigError(Exception):
@@ -29,9 +29,7 @@ class NotAvailableYet(ConfigError):
 
 # Env vars introduced by later phases. Setting one now is an error, so a
 # setting can never be silently ignored.
-_LATER_ENV = (
-    "AUTH_MODE",
-)
+_LATER_ENV: tuple[str, ...] = ()
 
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
@@ -196,6 +194,17 @@ class Settings:
     db_backend: str = field(default_factory=lambda: default_database()[0])
     # Holds a password: never shown, logged or sent to the UI.
     postgres_uri: str | None = field(default_factory=lambda: default_database()[1], repr=False)
+    # --- remote deployment (Phase 13) ---
+    # local: this machine only, one user. remote: a server others sign in to.
+    deploy: str = "local"
+    # How users sign in to a remote server: password or oidc. None: not set.
+    auth_mode: str | None = None
+    # The https address users reach a remote server at (the bundled Caddy proxy serves it).
+    public_url: str | None = None
+    users_file: Path = field(default_factory=lambda: Path("config/users.yaml").resolve())
+    oidc_issuer: str | None = None
+    oidc_client_id: str | None = None
+    oidc_client_secret: str | None = field(default=None, repr=False)
     # --- telemetry (Phase 12) ---
     # Where the local Phoenix container listens. None: no traces are produced.
     # Only a URL on this machine is accepted (app/telemetry.py).
@@ -423,6 +432,7 @@ def load_settings(
     no_web: bool = False,
     mix: str | None = None,
     require_zdr: bool = False,
+    deploy: str = "local",
 ) -> Settings:
     if env is None:
         if dotenv:
@@ -502,7 +512,21 @@ def load_settings(
         from app.telemetry import require_local
 
         phoenix_url = require_local(phoenix_url)  # ConfigError unless it is this machine
-    return Settings(
+    if deploy not in ("local", "remote"):
+        raise ConfigError(f"--deploy: unknown value {deploy!r} (local or remote)")
+    auth_mode = (env.get("AUTH_MODE") or "").strip().lower() or None
+    if auth_mode is not None and auth_mode not in ("password", "oidc"):
+        raise ConfigError(f"AUTH_MODE is password or oidc, got {auth_mode!r}")
+    if auth_mode is not None and deploy != "remote":
+        # Never ignored silently: local mode has one user and the one-time start link.
+        raise ConfigError("AUTH_MODE applies to --deploy remote; local mode signs in with the start link")
+    settings = Settings(
+        deploy=deploy,
+        auth_mode=auth_mode,
+        public_url=(env.get("PUBLIC_URL") or "").strip().rstrip("/") or None,
+        oidc_issuer=(env.get("OIDC_ISSUER") or "").strip().rstrip("/") or None,
+        oidc_client_id=(env.get("OIDC_CLIENT_ID") or "").strip() or None,
+        oidc_client_secret=(env.get("OIDC_CLIENT_SECRET") or "").strip() or None,
         phoenix_url=phoenix_url,
         data_dir=Path((env.get("DATA_DIR") or "./data").strip()).resolve(),
         endpoint=endpoint,
@@ -533,6 +557,12 @@ def load_settings(
         embed=load_embed(env, endpoint),
         **{name: Path(env[key].strip()).resolve()
            for name, key in (("references_dir", "REFERENCES_DIR"), ("styles_file", "STYLES_FILE"),
-                             ("policy_file", "POLICY_FILE"), ("mcp_file", "MCP_FILE"))
+                             ("policy_file", "POLICY_FILE"), ("mcp_file", "MCP_FILE"),
+                             ("users_file", "USERS_FILE"))
            if (env.get(key) or "").strip()},
     )
+    if deploy == "remote":
+        from app.auth import check_remote
+
+        check_remote(settings)  # ConfigError naming what is missing
+    return settings

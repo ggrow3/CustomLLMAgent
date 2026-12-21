@@ -1,7 +1,8 @@
 import { reactive, watch } from 'vue'
 import { Dark } from 'quasar'
 import {
-  api, ApiError, openSession, type DatabaseView, type InboxItem, type TelemetryView, type ThreadSummary,
+  api, ApiError, authInfo, onUnauthorized, openSession, signOut, type DatabaseView, type InboxItem,
+  type TelemetryView, type ThreadSummary,
 } from './api'
 
 type Theme = 'light' | 'dark'
@@ -9,6 +10,12 @@ type Theme = 'light' | 'dark'
 export const store = reactive({
   ready: false,
   signedOut: false,
+  // Who is signed in. In local mode there is one user, `local`.
+  user: '' as string,
+  admin: false,
+  // How the server is deployed, and how its users sign in (remote mode only).
+  deploy: 'local' as 'local' | 'remote',
+  authMode: null as 'password' | 'oidc' | null,
   threads: [] as ThreadSummary[],
   threadsError: '' as string,
   threadsLoading: true,
@@ -68,23 +75,73 @@ export function initTheme(): void {
   applyTheme(saved === 'dark' || saved === 'light' ? saved : systemTheme())
 }
 
-export async function start(): Promise<void> {
+let polling: number | undefined
+
+// Open the session. False: nobody is signed in.
+async function enter(): Promise<boolean> {
   try {
     const session = await openSession()
     store.mix = session.mix
-    store.database = session.database
-    store.telemetry = session.telemetry
+    store.database = session.database ?? null
+    store.telemetry = session.telemetry ?? null
+    store.user = session.user
+    store.admin = session.admin
+    store.deploy = session.deploy
+    store.authMode = session.auth_mode
     store.signedOut = false
+    store.threadsError = ''
   } catch (error) {
     store.signedOut = error instanceof ApiError && error.status === 401
     if (!store.signedOut) store.threadsError = (error as Error).message
+    if (store.signedOut) {
+      // Which sign-in to offer: the page for a remote server, the start link for a local one.
+      try {
+        const info = await authInfo()
+        store.deploy = info.deploy
+        store.authMode = info.auth_mode
+      } catch {
+        /* the signed-out page says what to do */
+      }
+    }
   }
+  if (!store.signedOut && polling === undefined) {
+    await refreshThreads()
+    polling = window.setInterval(refreshThreads, 3000)
+  }
+  return !store.signedOut
+}
+
+function leave(): void {
+  window.clearInterval(polling)
+  polling = undefined
+  store.signedOut = true
+  store.user = ''
+  store.admin = false
+  store.threads = []
+  store.inbox = []
+}
+
+export async function start(): Promise<void> {
+  // A session that ended on the server (signed out, user removed) ends here too.
+  onUnauthorized(() => {
+    if (store.ready && !store.signedOut && store.deploy === 'remote') leave()
+  })
+  await enter()
   store.notify = localStorage.getItem('notify') === 'on' && 'Notification' in window &&
     Notification.permission === 'granted'
   store.ready = true
-  if (!store.signedOut) {
-    await refreshThreads()
-    window.setInterval(refreshThreads, 3000)
+}
+
+// After the sign-in page has signed someone in.
+export function signedIn(): Promise<boolean> {
+  return enter()
+}
+
+export async function leaveSession(): Promise<void> {
+  try {
+    await signOut()
+  } finally {
+    leave()
   }
 }
 

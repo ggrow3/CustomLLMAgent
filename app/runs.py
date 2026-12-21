@@ -185,8 +185,12 @@ async def run_thread(
     style: str | None = None,
     from_thread: str | None = None,
     mix: str | None = None,
+    user_id: str | None = None,
 ) -> dict[str, Any]:
     """Start or resume a thread and drive it until it ends or parks.
+
+    `user_id`: whose thread a new one is (the server passes the signed-in
+    user). None: the process's own user. A resumed thread keeps its owner.
 
     Returns the final state values, with the reported status.
     """
@@ -197,7 +201,7 @@ async def run_thread(
         return await _run_thread(
             runtime, graph, thread_id, task=task, resume=resume, approver=approver, workspace=workspace,
             safety=safety, content_policy=content_policy, pause_requested=pause_requested, mode=mode,
-            style=style, from_thread=from_thread, mix=mix)
+            style=style, from_thread=from_thread, mix=mix, user_id=user_id)
     finally:
         RUN_MIXES.reset(pinned)
 
@@ -218,6 +222,7 @@ async def _run_thread(
     style: str | None,
     from_thread: str | None,
     mix: str | None,
+    user_id: str | None = None,
 ) -> dict[str, Any]:
     validate_id(thread_id, "thread id")
     config = thread_config(thread_id)
@@ -247,7 +252,8 @@ async def _run_thread(
             raise UsageError(f"thread {thread_id!r} already exists; continue it with --resume")
         if not task:
             raise UsageError("a task is required to start a run")
-        check_start(runtime, mode, content_policy or runtime.settings.content_policy, style, from_thread)
+        owner = user_id or runtime.settings.user_id
+        check_start(runtime, mode, content_policy or runtime.settings.content_policy, style, from_thread, owner)
         if mode == "writing":
             style = pick_style(runtime.settings.styles_file, style).name
         mix = mix or runtime.settings.mix
@@ -256,7 +262,7 @@ async def _run_thread(
             runtime.mcp.require(mode)  # an MCP server the mode needs must be up
         info = await runtime.threads.register(
             thread_id,
-            runtime.settings.user_id,
+            owner,
             workspace=workspace,
             safety=safety or runtime.settings.safety,
             content_policy=content_policy or runtime.settings.content_policy,
@@ -277,7 +283,7 @@ async def _run_thread(
 
     runtime.paths(thread_id)
     with run_span(thread_id, mode=runtime.thread_modes.get(thread_id, "coding"), resumed=resume,
-                  mix=runtime.mix_of(thread_id), user_id=runtime.settings.user_id) as trace_id:
+                  mix=runtime.mix_of(thread_id), user_id=runtime.user_of(thread_id)) as trace_id:
         return await _run_traced(runtime, graph, thread_id, graph_input, snapshot, approver, pause_requested,
                                  resume, info, trace_id)
 
@@ -307,7 +313,7 @@ async def _run_traced(runtime: Runtime, graph: Any, thread_id: str, graph_input:
 
 
 def check_start(runtime: Runtime, mode: str, content_policy: str, style: str | None,
-                from_thread: str | None) -> None:
+                from_thread: str | None, user_id: str | None = None) -> None:
     """Refuse a run that could not start, before anything is recorded."""
     if content_policy == "custom":
         custom_rules()  # ConfigError when policy.yaml is missing or malformed
@@ -319,7 +325,8 @@ def check_start(runtime: Runtime, mode: str, content_policy: str, style: str | N
         if mode not in ("writing", "coding"):
             raise UsageError("--from-thread applies to --mode writing and --mode coding")
         try:
-            read_brief(runtime.settings.data_dir, runtime.settings.user_id, from_thread)
+            # Only a brief of the same user's own thread can be handed over.
+            read_brief(runtime.settings.data_dir, user_id or runtime.settings.user_id, from_thread)
         except HandoffError as exc:
             raise UsageError(str(exc)) from exc
 
@@ -420,14 +427,15 @@ class RunManager:
 
     async def start(self, thread_id: str, task: str, *, safety: str, content_policy: str,
                     mode: str = "coding", style: str | None = None, from_thread: str | None = None,
-                    mix: str | None = None) -> None:
+                    mix: str | None = None, user_id: str | None = None) -> None:
         if (await self.graph.aget_state(thread_config(thread_id))).values:
             raise UsageError(f"thread {thread_id!r} already exists")
-        check_start(self.runtime, mode, content_policy, style, from_thread)
+        check_start(self.runtime, mode, content_policy, style, from_thread, user_id)
         if mix is not None:
             self.runtime.mix(mix)  # ConfigError here, before a task exists, when a guard refuses the mix
         self._spawn(thread_id, task=task, safety=safety, content_policy=content_policy, mode=mode,
-                    style=style, from_thread=from_thread, mix=mix, approver=self._approver(thread_id))
+                    style=style, from_thread=from_thread, mix=mix, user_id=user_id,
+                    approver=self._approver(thread_id))
 
     async def revise(self, thread_id: str, content: str | None, note: str | None) -> None:
         """Start the next revision of a Writing thread from the user's edit and note."""
@@ -447,6 +455,17 @@ class RunManager:
     async def approve(self, thread_id: str, decisions: dict[str, Any]) -> None:
         """Answer the pending approval. This is the same resume path the CLI uses."""
         waiting = self._waiting.get(thread_id)
+        if waiting is None and self.active(thread_id):
+            # The run may have reached its gate a moment before its task parked there. A
+            # program answers faster than a person: give the task that moment.
+            for _ in range(150):
+                snapshot = await self.graph.aget_state(thread_config(thread_id))
+                if pending_calls(snapshot) is None and snapshot.values.get("status") != "awaiting_approval":
+                    break  # it is simply running
+                await asyncio.sleep(0.02)
+                waiting = self._waiting.get(thread_id)
+                if waiting is not None or not self.active(thread_id):
+                    break
         if waiting is not None and not waiting.done():
             validate_decisions(self._calls[thread_id], decisions)
             waiting.set_result(decisions)

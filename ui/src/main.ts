@@ -14,6 +14,7 @@ import ModelsPage from './pages/ModelsPage.vue'
 import CostsPage from './pages/CostsPage.vue'
 import EvalsPage from './pages/EvalsPage.vue'
 import ComparePage from './pages/ComparePage.vue'
+import KeysPage from './pages/KeysPage.vue'
 import SettingsPage from './pages/SettingsPage.vue'
 import ThreadPage from './pages/ThreadPage.vue'
 import { initTheme, start } from './store'
@@ -31,6 +32,9 @@ const router = createRouter({
     { path: '/evals', component: EvalsPage },
     { path: '/compare', component: ComparePage },
     { path: '/settings', component: SettingsPage },
+    { path: '/keys', component: KeysPage },
+    // The sign-in page of a remote server. Signed in, there is nothing to do here.
+    { path: '/login', component: HomePage },
     { path: '/threads/:id', component: ThreadPage, props: true },
     { path: '/:rest(.*)', redirect: '/' },
   ],

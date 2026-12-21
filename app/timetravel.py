@@ -140,8 +140,11 @@ async def fork(
         inherited["mix"] = mix
         # Positions are indexes into the old mix's ladders: every role starts at its own model.
         changes |= {"mix": mix, "ladder_position": {}}
+    # A fork belongs to whoever owns the thread it was forked from.
+    owner = parent.user_id if parent is not None else runtime.user_of(parent_id)
+    runtime.owners[new_id] = owner
     await runtime.threads.register(
-        new_id, runtime.settings.user_id, parent=parent_id, parent_checkpoint=checkpoint_id, **inherited
+        new_id, owner, parent=parent_id, parent_checkpoint=checkpoint_id, **inherited
     )
     sha = source.checkpoint["channel_values"].get("snapshot_sha")
     workspace = runtime.paths(new_id).workspace

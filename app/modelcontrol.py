@@ -326,7 +326,9 @@ def overview(settings: Settings, ceiling: str) -> dict[str, Any]:
 
 def guards_view(settings: Settings, ceiling: str) -> dict[str, Any]:
     return {"local_only": settings.local_only, "require_zdr": settings.require_zdr,
-            "max_cost_usd": settings.limits.max_cost_usd, "safety": ceiling, "tiers": list(TIERS)}
+            "max_cost_usd": settings.limits.max_cost_usd, "safety": ceiling,
+            # Remote mode has no autonomous tier (`deployment-and-api.md` R1).
+            "tiers": [t for t in TIERS if settings.deploy != "remote" or t != "autonomous"]}
 
 
 def mix_options(settings: Settings) -> list[dict[str, Any]]:

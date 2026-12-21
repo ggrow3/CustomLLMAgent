@@ -179,6 +179,17 @@ export class ApiError extends Error {
 
 let csrf = ''
 
+// The API is versioned (`/api/v1`). Call sites name the route; the version is added here, once.
+export function versioned(path: string): string {
+  return path.startsWith('/api/') && !path.startsWith('/api/v1/') ? '/api/v1/' + path.slice(5) : path
+}
+
+// Called when the server says the session is gone (signed out elsewhere, or expired).
+let unauthorized: () => void = () => {}
+export function onUnauthorized(handler: () => void): void {
+  unauthorized = handler
+}
+
 export async function api<T = any>(path: string, method = 'GET', body?: unknown): Promise<T> {
   const headers: Record<string, string> = {}
   if (method !== 'GET') {
@@ -187,7 +198,7 @@ export async function api<T = any>(path: string, method = 'GET', body?: unknown)
   }
   let response: Response
   try {
-    response = await fetch(path, {
+    response = await fetch(versioned(path), {
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -198,6 +209,7 @@ export async function api<T = any>(path: string, method = 'GET', body?: unknown)
   }
   const data = await response.json().catch(() => ({}))
   if (!response.ok) {
+    if (response.status === 401 && path.startsWith('/api/')) unauthorized()
     throw new ApiError(data.error || `The request failed (HTTP ${response.status}).`, response.status, data)
   }
   return data as T
@@ -213,14 +225,47 @@ export interface DatabaseView {
 // Where a run's trace opens in the local Phoenix. `trace_url` holds `{trace_id}`.
 export interface TelemetryView { enabled: boolean; url: string | null; trace_url: string | null }
 
-export async function openSession(): Promise<{
-  mix: string | null; database: DatabaseView | null; telemetry: TelemetryView | null
-}> {
-  const session = await api<{
-    csrf: string; mix: string | null; database?: DatabaseView; telemetry?: TelemetryView
-  }>('/api/session')
-  csrf = session.csrf
-  return { mix: session.mix, database: session.database ?? null, telemetry: session.telemetry ?? null }
+// Who is signed in, and how this server is deployed.
+export interface Session {
+  csrf: string | null
+  user: string
+  admin: boolean
+  via: string
+  scopes: string[]
+  deploy: 'local' | 'remote'
+  auth_mode: 'password' | 'oidc' | null
+  mix: string | null
+  database?: DatabaseView
+  telemetry?: TelemetryView
+}
+
+export async function openSession(): Promise<Session> {
+  const session = await api<Session>('/api/session')
+  csrf = session.csrf ?? ''
+  return session
+}
+
+// What the sign-in page needs to know before anyone is signed in. Nothing else is open.
+export interface AuthInfo { deploy: 'local' | 'remote'; auth_mode: 'password' | 'oidc' | null }
+export function authInfo(): Promise<AuthInfo> {
+  return api<AuthInfo>('/auth/info')
+}
+export function signIn(user: string, password: string): Promise<{ user: string }> {
+  return api('/auth/login', 'POST', { user, password })
+}
+export function signOut(): Promise<unknown> {
+  return api('/auth/logout', 'POST', {})
+}
+
+// An API key, as the server lists it. Its value is not part of this: it exists only in the answer that made it.
+export interface ApiKey {
+  id: string
+  user_id: string
+  name: string
+  scopes: string[]
+  created: number
+  revoked: number | null
+  last_used: number | null
 }
 
 // A mix a run can be started on, or forked onto.
@@ -387,7 +432,7 @@ export function gateReason(reasons: string[] | null | undefined, source: TaintSo
 }
 
 export async function apiText(path: string): Promise<string> {
-  const response = await fetch(path, { credentials: 'same-origin' })
+  const response = await fetch(versioned(path), { credentials: 'same-origin' })
   const text = await response.text()
   if (!response.ok) {
     let message = `The request failed (HTTP ${response.status}).`

@@ -138,7 +138,7 @@ export function openThread(id: string) {
 
   function connect(): void {
     if (closed) return
-    source = new EventSource(`/api/threads/${id}/stream?after=${view.lastId}`)
+    source = new EventSource(`/api/v1/threads/${id}/stream?after=${view.lastId}`)
     source.onopen = () => {
       view.connected = true
       view.everConnected = true

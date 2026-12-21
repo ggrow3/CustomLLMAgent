@@ -678,6 +678,138 @@ A server's command runs on this machine with your rights, not in the sandbox: li
 Settings shows every server and tool with its classification, and Health has a row per enabled server. A
 server that cannot be started stops runs in its modes until it is fixed or taken out of them.
 
+## Remote deployment
+
+By default the agent is a program on your machine with one user. `--deploy remote` turns it into a
+server on a cloud VM that several people sign in to. It is the same code with stricter rules:
+
+- It refuses to start without **Postgres** (`DB_BACKEND=postgres`), **TLS** (`PUBLIC_URL=https://...`)
+  and **authentication** (`AUTH_MODE` and at least one user who can sign in). The error names each one
+  that is missing.
+- There is no `--safety autonomous`. `safe` and `sandboxed` are the tiers.
+- Every request needs a signed-in session or an API key. Nothing but the sign-in page is open.
+- Each user has their own threads, memories, artifacts, workspaces, drafts, logs and costs, under
+  `DATA_DIR/<user>/`. Another user's thread answers "no such thread".
+- Guards (`LOCAL_ONLY`, the cost cap, the safety ceiling) can be tightened through the UI or the API and
+  never loosened. Loosening one is an edit to `.env` and a restart, by whoever runs the host.
+- Every approval is written to the audit log (`DATA_DIR/model_audit.jsonl`, shown on the Models page to
+  an admin) with the user who gave it and whether a session or a key did.
+
+### Users
+
+Users are listed in `config/users.yaml` (another place: `USERS_FILE`). Copy the example and edit it:
+
+```powershell
+Copy-Item config/users.example.yaml config/users.yaml
+python -m uv run python -m app.auth     # asks for a password, prints its hash
+```
+
+```yaml
+users:
+  alice:
+    admin: true                      # may change model configuration and see every user's totals
+    password_hash: scrypt$...        # AUTH_MODE=password
+  bob:
+    oidc_subject: "248289761001"     # AUTH_MODE=oidc: the `sub` claim your identity provider sends
+```
+
+Only a hash is stored; a `password:` entry is refused. The file is read at start: restart the app after
+changing it. Five wrong passwords for a name pause sign-in for that name for 15 minutes.
+
+`AUTH_MODE=oidc` signs users in through your identity provider (authorization code flow with PKCE). Set
+`OIDC_ISSUER`, `OIDC_CLIENT_ID` and `OIDC_CLIENT_SECRET`, and register
+`https://<PUBLIC_HOST>/auth/oidc/callback` with the provider as the redirect address. Only a subject
+listed in the users file is let in.
+
+### Starting the stack
+
+On the VM (Linux, with Docker), in a clone of this repository. Build the sandbox image once
+(`docker build -t agent-sandbox:latest sandbox`), then put these in `.env` next to
+`docker-compose.remote.yml`:
+
+| Name | What it is |
+|---|---|
+| `PUBLIC_HOST` | The name users reach the server at, such as `agent.example.com`. Its DNS record points at the VM. |
+| `TLS_EMAIL` | Your address. Caddy then gets a Let's Encrypt certificate for `PUBLIC_HOST`. Unset: a certificate from Caddy's own authority, which browsers do not trust until you install its root. |
+| `POSTGRES_PASSWORD` | A long random password for the bundled database. |
+| `AUTH_MODE` | `password` or `oidc`. |
+| `AGENT_DATA_DIR` | An absolute directory on the VM for run data, such as `/srv/agent/data`. |
+| `SEARXNG_SECRET`, `CRAWL4AI_API_TOKEN` | Long random strings. |
+| `AGENT_MIX`, model keys | As in local mode: a mix from `config/mixes.yaml` and the keys its models name. |
+
+```
+docker compose -f docker-compose.remote.yml up -d --build      # on the VM
+```
+
+The stack is the app, Postgres, Caddy, SearXNG, Crawl4AI, Phoenix and the sandbox image. **Only Caddy
+publishes a port, and that port is 443.** There is no listener on port 80, so `http://` addresses do not
+redirect: give people the `https://` address. Check what would be published before starting:
+
+```powershell
+docker compose -f docker-compose.remote.yml config
+```
+
+Without the stack, the same server starts with `agent --deploy remote` once `DB_BACKEND`, `POSTGRES_URI`,
+`PUBLIC_URL` and `AUTH_MODE` are set. It then listens on port 8787 on every interface, without TLS, and expects a proxy that
+provides it in front, as Caddy does in the stack. Keep that port closed to the network.
+
+### What remote mode does not change
+
+Read these before putting it on the internet.
+
+- **A cloud host can see prompts and outputs.** Whoever runs the VM (the provider, and anyone with root
+  on it) can read the database, the run data and the memory of the app. Remote mode protects users from
+  each other and from the network, not from the host.
+- **Run data and the snapshot repository are on the app host's disk** (`AGENT_DATA_DIR`), not in
+  Postgres. Back that directory up with the database. For the same reason there is **one app instance**:
+  a second one would not see the first one's files or its running threads.
+- **`LOCAL_ONLY` means "this host only".** In the stack SearXNG, Crawl4AI and Phoenix share the app's
+  network, so they are at `localhost` and nothing about a run is sent to another machine by them. A model
+  server counts as local only if it is reachable at `localhost` from inside the app container; a model on
+  your own laptop is another machine to a cloud VM.
+- **The app controls the host's Docker.** It starts sandbox containers through `/var/run/docker.sock`. A
+  flaw in the app would therefore be a flaw in the host. Run the stack on a VM that holds nothing else.
+- **Users are trusted with what they can reach.** A user can run commands in a sandbox container and
+  spend up to the cost cap. Set `MAX_COST_USD`; it applies to each run.
+- The Evals page, qualification results and model configuration are shared by all users; only an admin
+  changes configuration.
+
+## API
+
+Everything the UI does goes through a REST API under `/api/v1`, in both modes. The run stream is
+server-sent events. The schema, with the scope each route needs, is served at
+`/api/v1/openapi.json` (to a signed-in browser or any key).
+
+A program authenticates with an API key: `Authorization: Bearer agk_...`. Make keys on the **API keys**
+page (bottom of the thread list). A key acts as the user who made it and sees only that user's threads.
+
+| Scope | Allows |
+|---|---|
+| `read` | Threads, events, the stream, checkpoints, results, artifacts, costs, model configuration (read). |
+| `run` | Start, pause, resume, stop, rewind and fork runs; lower a run's limits. Includes `read`. |
+| `approve` | Answer approval requests. Includes `read`. |
+| `admin` | Change model configuration: role models, endpoints, qualification, tightening guards. Includes `read`. Only an admin user can hold it. |
+
+A key with `run` cannot approve; a key with `read` cannot start a run; `admin` does not start runs.
+Keys are managed only by a signed-in person, never by a key. **A key's value is shown once, when it is
+made.** The server keeps a SHA-256 hash, so a lost key is replaced, not recovered. Revoking a key stops
+it at once. The Costs page shows what each key's runs cost, and, to an admin in remote mode, each user's
+total.
+
+```powershell
+$key = "agk_..."
+$h = @{ Authorization = "Bearer $key" }
+$run = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8787/api/v1/threads -Headers $h `
+  -ContentType application/json -Body '{"task": "add a function that reverses a string, with a test"}'
+Invoke-RestMethod -Uri "http://127.0.0.1:8787/api/v1/threads/$($run.thread_id)" -Headers $h
+```
+
+`client/agent_client.py` is a small Python client for the same API (one file, `httpx2` only): start a
+run, stream it, approve a write, read its cost, download an artifact. See `client/README.md`.
+
+The unversioned paths (`/api/...`) of earlier versions still answer and are the same routes; new programs
+should use `/api/v1`.
+
 ## Custom content policy
 
 `--content-policy custom` adds the rules in `policy.yaml` to every system prompt, exactly as you wrote them,
@@ -693,6 +825,8 @@ Everything a run produces is under `DATA_DIR` (default `./data`):
 - `<user>/workspaces/<thread>/`: the files a thread works on
 - `<user>/logs/<thread>/`: full tool outputs that were truncated
 - `settings.local.json`: endpoint settings changed in the UI (overrides `.env`)
+- `model_audit.jsonl`: model-control changes, sign-ins, API key changes and every approval, with who did it
+- API keys are in `agent.sqlite`, as hashes
 - `refusal_feedback.jsonl`: classifications you marked as wrong
 - `qualifications.json`: the latest qualification result for each model
 - `qualification_history.jsonl`: every qualification, for the refusal-rate trend
@@ -869,12 +1003,12 @@ size and interval for that reason. The taint flag marks a thread that has
 read untrusted content and gates what it may do afterwards; it does not
 detect whether that content was hostile.
 
-Not built: remote deployment, a public API, more than one user at a time.
+**Remote mode** has limits of its own: see "What remote mode does not change" under Remote deployment.
 
 ## Checking a phase
 
 ```powershell
-powershell -File scripts/check.ps1 -Phase 12
+powershell -File scripts/check.ps1 -Phase 13
 ```
 
 From Phase 11 on the check needs the Postgres of `docker-compose.yml`: `docker compose up -d postgres`.

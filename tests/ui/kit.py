@@ -101,7 +101,7 @@ class UI:
 @asynccontextmanager
 async def serving(h: Harness, **app_kwargs: Any):
     """Run the server for an open harness, on a free port, in this event loop."""
-    port = free_port()
+    port = app_kwargs.pop("port", None) or free_port()
     app_kwargs.setdefault("health", all_ok)
     app_kwargs.setdefault("rebuild_model", False)
     served = build_server(h.runtime, h.graph, port=port, **app_kwargs)
@@ -115,6 +115,8 @@ async def serving(h: Harness, **app_kwargs: Any):
         served.server.should_exit = True
         await asyncio.gather(served.task, return_exceptions=True)  # type: ignore[attr-defined]
         await served.manager.close()
+        if served.keys is not None:
+            await served.keys.close()
 
 
 @asynccontextmanager

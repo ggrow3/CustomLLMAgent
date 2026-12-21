@@ -7,3 +7,4 @@ __pycache__/
 config/mixes.local.yaml
 ui/node_modules/
 ui/dist/
+config/users.yaml

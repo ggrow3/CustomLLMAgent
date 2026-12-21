@@ -1,16 +1,23 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { RouterLink, RouterView } from 'vue-router'
+import { RouterLink, RouterView, useRouter } from 'vue-router'
 import GuardBar from './components/GuardBar.vue'
 import RunControls from './components/RunControls.vue'
 import ThreadList from './components/ThreadList.vue'
-import { applyTheme, store } from './store'
+import LoginPage from './pages/LoginPage.vue'
+import { applyTheme, leaveSession, store } from './store'
 import { current } from './thread'
 
 const open = computed(() => current.value?.view ?? null)
 const disconnected = computed(
   () => !!store.threadsError || (open.value !== null && open.value.everConnected && !open.value.connected),
 )
+
+const router = useRouter()
+async function leave(): Promise<void> {
+  await leaveSession()
+  void router.replace('/login')
+}
 
 function toggleTheme(): void {
   applyTheme(store.theme === 'dark' ? 'light' : 'dark', true)
@@ -19,6 +26,7 @@ function toggleTheme(): void {
 
 <template>
   <div v-if="!store.ready" class="state" data-testid="app-loading">Loading…</div>
+  <LoginPage v-else-if="store.signedOut && store.deploy === 'remote'" />
   <div v-else-if="store.signedOut" class="page" data-testid="signed-out">
     <div class="inner">
       <h1>Not signed in</h1>
@@ -66,8 +74,18 @@ function toggleTheme(): void {
     <nav class="threadlist" data-testid="thread-list" aria-label="Threads">
       <ThreadList />
       <!-- Which database holds checkpoints and memory. Out of the status bar, which is full on a run. -->
-      <div v-if="store.database" class="dbfoot">
-        <RouterLink to="/settings" class="mixchip" data-testid="db-backend" :data-backend="store.database.backend"
+      <div class="dbfoot">
+        <div class="whoami">
+          <span v-if="store.deploy === 'remote'" class="mixchip" data-testid="signed-in-user"
+            :title="store.admin ? 'Signed in. This user is an admin: it can change model configuration.' : 'Signed in'">
+            <span class="k">{{ store.admin ? 'admin' : 'user' }}</span><b>{{ store.user }}</b>
+          </span>
+          <RouterLink to="/keys" data-testid="nav-keys">API keys</RouterLink>
+          <button v-if="store.deploy === 'remote'" type="button" class="linklike" data-testid="sign-out"
+            @click="leave">Sign out</button>
+        </div>
+        <RouterLink v-if="store.database" to="/settings" class="mixchip" data-testid="db-backend"
+          :data-backend="store.database.backend"
           :title="store.database.backend === 'postgres'
             ? `Checkpoints and memory are in Postgres at ${store.database.host}:${store.database.port}/${store.database.database}`
             : 'Checkpoints and memory are in agent.sqlite under DATA_DIR'">

@@ -122,10 +122,16 @@ async def test_p01_d11_cli_prints_every_transition_tool_call_approval_and_cost(s
         # and --clear-memory available; they are tested in tests/phase08.
         # Phase 9 made --mix, --require-zdr and --metacognition full available;
         # they are tested in tests/phase09.
-        ["--deploy", "remote"],
+        # Phase 13 made --deploy available, the last flag of the specification; it is tested in
+        # tests/phase13. The rule itself is still tested, with a flag no phase has.
+        ["--future-flag", "value"],
     ],
 )
 async def test_p01_d17_later_phase_flags_are_rejected_as_not_available_yet(flags, tmp_path, monkeypatch):
+    import app.main
+
+    assert app.main._LATER_VALUE_FLAGS == ()  # every flag of the specification is implemented
+    monkeypatch.setattr(app.main, "_LATER_VALUE_FLAGS", ("--future-flag",))
     monkeypatch.chdir(tmp_path)
     for name in ENV_NAMES:
         monkeypatch.delenv(name, raising=False)
@@ -145,7 +151,13 @@ async def test_p01_d17_later_phase_env_vars_are_rejected_as_not_available_yet(tm
     # Phase 9 made AGENT_MIX, PLANNER_MODEL, EXECUTOR_MODEL, WRITER_MODEL, MAX_ESCALATIONS
     # and LOCAL_ONLY available; they are tested in tests/phase09.
     # Phase 11 made DB_BACKEND=postgres and POSTGRES_URI available; they are tested in tests/phase11.
-    for extra in ({"AUTH_MODE": "token"},):
+    # Phase 13 made AUTH_MODE available, the last setting of the specification; it is tested in
+    # tests/phase13. The rule itself is still tested, with a setting no phase has.
+    import app.config
+
+    assert app.config._LATER_ENV == ()
+    monkeypatch.setattr(app.config, "_LATER_ENV", ("FUTURE_SETTING",))
+    for extra in ({"FUTURE_SETTING": "token"},):
         with pytest.raises(NotAvailableYet, match="not available yet"):
             load_settings({**base, **extra})
 

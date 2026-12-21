@@ -223,7 +223,7 @@ def cli_approver(
 
 # Flags that belong to later phases. They are recognised so that using one
 # gives a clear "not available yet" instead of an argparse error.
-_LATER_VALUE_FLAGS = ("--deploy",)
+_LATER_VALUE_FLAGS: tuple[str, ...] = ()
 _LATER_SWITCHES: tuple[str, ...] = ()
 
 
@@ -262,6 +262,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ui", action="store_true", help="serve the local web UI")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="port for --ui")
     parser.add_argument("--env-file", default=".env", help="settings file (default: .env)")
+    parser.add_argument("--deploy", default="local",
+                        help="local (default): this machine only. remote: a server that users sign in to; "
+                             "needs Postgres, TLS and AUTH_MODE")
     for flag in _LATER_VALUE_FLAGS:
         parser.add_argument(flag, default=None, help=argparse.SUPPRESS)
     for flag in _LATER_SWITCHES:
@@ -279,6 +282,7 @@ def check_flags_available(args: argparse.Namespace) -> None:
         "safety": (("safe", "sandboxed", "autonomous"), ()),
         "content_policy": (("open", "custom"), ()),
         "metacognition": (("off", "light", "full"), ()),
+        "deploy": (("local", "remote"), ()),
     }
     for name, (now, later) in allowed.items():
         value = getattr(args, name)
@@ -292,6 +296,8 @@ def check_flags_available(args: argparse.Namespace) -> None:
             "--safety autonomous runs every write and command without asking; "
             "add --confirm-autonomous to accept that"
         )
+    if args.deploy == "remote" and args.safety == "autonomous":
+        raise UsageError("--safety autonomous is disabled with --deploy remote: the loosest tier there is sandboxed")
     if args.confirm_autonomous and args.safety != "autonomous":
         raise UsageError("--confirm-autonomous only applies to --safety autonomous")
 
@@ -345,8 +351,13 @@ async def run_cli(
             env, safety=args.safety, content_policy=args.content_policy, user_id=args.user_id,
             metacognition=args.metacognition, no_web=args.no_web,
             # With --fork, --mix names the new thread's mix, not this process's.
-            mix=None if args.fork else args.mix, require_zdr=args.require_zdr,
+            mix=None if args.fork else args.mix, require_zdr=args.require_zdr, deploy=args.deploy,
         )
+        if args.deploy == "remote":
+            if args.task or args.resume or args.rewind or args.fork or args.list_threads or args.clear_memory:
+                raise UsageError("--deploy remote starts the server; runs are started by signed-in users "
+                                 "and API keys")
+            args.ui = True
         thread_id = args.thread_id or uuid.uuid4().hex[:12]
         ThreadPaths(settings.data_dir, settings.user_id, thread_id)  # validates both IDs
         for flag in ("resume", "rewind", "fork"):

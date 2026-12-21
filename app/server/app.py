@@ -14,7 +14,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 
 from app import refusal
@@ -28,6 +28,7 @@ from app.runs import LimitRaised, RunManager, UsageError, effective_status, pend
 from app.safety import TIERS
 from app import pgstore
 from app.server import health as health_checks
+from app import auth
 from app.server.security import COOKIE, Security
 from app.snapshots import SnapshotError
 from app.snapshots import current as current_snapshot
@@ -68,6 +69,33 @@ FORM_OPTIONS = {
 }
 
 
+API_VERSION = "1.0.0"
+
+
+def build_openapi(app: FastAPI) -> dict[str, Any]:
+    """The OpenAPI schema of the routes under /api/v1, made from the routes themselves."""
+    from fastapi.openapi.utils import get_openapi
+
+    schema = get_openapi(
+        title="Custom LLM Agent API", version=API_VERSION, routes=app.routes,
+        description="Start and steer runs, read their events, artifacts and costs, and manage models. "
+                    "Authenticate with an API key: `Authorization: Bearer <key>`. A key carries scopes: "
+                    "read, run, approve, admin. Each operation names the scope it needs in `x-scope`.")
+    schema.setdefault("components", {})["securitySchemes"] = {
+        "apiKey": {"type": "http", "scheme": "bearer", "description": "An API key made on the API keys page."},
+        "session": {"type": "apiKey", "in": "cookie", "name": COOKIE,
+                    "description": "A signed-in browser. State-changing requests also need the CSRF header."}}
+    for path, item in schema.get("paths", {}).items():
+        route = "/" + path.removeprefix("/api/v1/")
+        for method, operation in item.items():
+            scope = auth.required_scope(method.upper(), route)
+            operation["x-scope"] = scope
+            operation["security"] = [{"session": []}] if scope == "session" else [{"apiKey": []}, {"session": []}]
+            operation.setdefault("responses", {})["401"] = {"description": "Not authenticated"}
+            operation["responses"]["403"] = {"description": "Authenticated, but not allowed"}
+    return schema
+
+
 def _event_json(event: Event) -> dict[str, Any]:
     return {"id": event.id, "type": event.type, "ts": event.ts, "data": event.data}
 
@@ -86,8 +114,27 @@ def create_app(
     health: HealthFn | None = None,
     ui_dist: Path = UI_DIST,
     rebuild_model: bool = True,
+    keys: auth.KeyStore | None = None,
+    oidc: auth.Oidc | None = None,
 ) -> FastAPI:
-    app = FastAPI(title="Custom LLM Agent", docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(title="Custom LLM Agent", version=API_VERSION, docs_url=None, redoc_url=None, openapi_url=None)
+    # Every API route is declared once on this router and served under /api/v1.
+    # The same routes also answer under /api, the address they had before the
+    # API was versioned.
+    api = APIRouter()
+    remote = runtime.settings.deploy == "remote"
+    security.keys = keys
+    security.local_user = runtime.settings.user_id
+    if remote:
+        security.users = auth.usable_users(auth.load_users(runtime.settings.users_file), runtime.settings.auth_mode)
+    throttle = auth.Throttle()
+
+    def me() -> auth.Identity:
+        """The authenticated caller of the request being handled."""
+        identity = auth.current.get()
+        if identity is None:  # no API route runs without one: the guard below refuses first
+            raise HTTPException(401, detail={"error": "not signed in", "guard": "session"})
+        return identity
     # The loosest tier a run may be started with: what this process was started
     # with, or a stricter tier chosen on the Models page.
     ceiling = runtime.settings.safety
@@ -131,10 +178,14 @@ def create_app(
 
     @app.middleware("http")
     async def guard(request: Request, call_next):
-        refusal = security.check(request)
+        refusal, identity = await security.identify(request)
         if refusal is not None:
             return refusal
-        response = await call_next(request)
+        mark = auth.current.set(identity)
+        try:
+            response = await call_next(request)
+        finally:
+            auth.current.reset(mark)
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Content-Security-Policy"] = (
@@ -154,22 +205,92 @@ def create_app(
 
     # --- session -----------------------------------------------------------
 
-    @app.get("/auth")
-    async def auth(token: str = ""):
+    def with_cookie(response: Any, session: str) -> Any:
+        response.set_cookie(COOKIE, session, httponly=True, samesite="strict", path="/",
+                            secure=security.secure_cookie, max_age=30 * 86400 if not remote else 7 * 86400)
+        return response
+
+    @app.get("/auth", include_in_schema=False)
+    async def auth_link(token: str = ""):
         session = security.exchange(token)
         if session is None:
+            if remote:
+                return RedirectResponse("/login", status_code=303)
             return JSONResponse(
                 {"error": "this start link has already been used or is not valid; "
                           "restart the server for a new one", "guard": "token"},
                 status_code=403,
             )
-        response = RedirectResponse("/", status_code=303)
-        response.set_cookie(COOKIE, session, httponly=True, samesite="strict", path="/", max_age=30 * 86400)
+        return with_cookie(RedirectResponse("/", status_code=303), session)
+
+    @app.get("/auth/info", include_in_schema=False)
+    async def auth_info():
+        """What the sign-in page needs before anyone is signed in. Nothing here is private."""
+        return {"deploy": runtime.settings.deploy, "auth_mode": runtime.settings.auth_mode if remote else None}
+
+    @app.post("/auth/login", include_in_schema=False)
+    async def login(request: Request):
+        if not remote or runtime.settings.auth_mode != "password":
+            raise fail(404, "password sign-in is not in use on this server")
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            raise fail(400, "send a JSON object with user and password")
+        name, password = str(body.get("user") or "").strip(), str(body.get("password") or "")
+        wait = throttle.blocked(name)
+        if wait:
+            raise fail(429, f"too many wrong passwords for this name; try again in {int(wait // 60) + 1} minute(s)",
+                       guard="throttle")
+        user = await asyncio.to_thread(auth.check_password, security.users, name, password)
+        if user is None:
+            throttle.failed(name)
+            audit.add(name[:80] or "?", "sign-in refused", {"mode": "password"})
+            # The same answer whether the name or the password was wrong.
+            raise fail(401, "wrong user name or password", guard="session")
+        throttle.passed(name)
+        audit.add(user.user_id, "signed in", {"mode": "password"})
+        return with_cookie(JSONResponse({"ok": True, "user": user.user_id}), security.open_session(user.user_id))
+
+    @app.post("/auth/logout", include_in_schema=False)
+    async def logout(request: Request):
+        security.close_session(request.cookies.get(COOKIE))
+        response = JSONResponse({"ok": True})
+        response.delete_cookie(COOKIE, path="/")
         return response
 
-    @app.get("/api/session")
+    @app.get("/auth/oidc/start", include_in_schema=False)
+    async def oidc_start():
+        if oidc is None:
+            raise fail(404, "sign-in through an identity provider is not in use on this server")
+        try:
+            return RedirectResponse(await oidc.start(), status_code=303)
+        except (auth.AuthError, OSError, ValueError) as exc:
+            raise fail(502, str(exc) if isinstance(exc, auth.AuthError)
+                       else "the identity provider could not be reached") from exc
+
+    @app.get("/auth/oidc/callback", include_in_schema=False)
+    async def oidc_callback(state: str = "", code: str = ""):
+        if oidc is None:
+            raise fail(404, "sign-in through an identity provider is not in use on this server")
+        try:
+            user = await oidc.finish(state, code, security.users)
+        except auth.AuthError as exc:
+            audit.add("?", "sign-in refused", {"mode": "oidc", "reason": str(exc)})
+            return RedirectResponse("/login?refused=1", status_code=303)
+        except (OSError, ValueError):
+            return RedirectResponse("/login?refused=1", status_code=303)
+        audit.add(user.user_id, "signed in", {"mode": "oidc"})
+        return with_cookie(RedirectResponse("/", status_code=303), security.open_session(user.user_id))
+
+    @api.get("/session")
     async def session(request: Request):
-        return {"csrf": security.sessions[security.session_of(request)], "user": runtime.settings.user_id,
+        who = me()
+        own = security.session_of(request) if who.via == "session" else None
+        return {"csrf": security.sessions[own] if own else None, "user": who.user_id,
+                "admin": who.admin, "via": who.via, "scopes": [s for s in auth.SCOPES if s in who.scopes],
+                "deploy": runtime.settings.deploy, "auth_mode": runtime.settings.auth_mode if remote else None,
                 # The mix a run gets when none is chosen. None: the endpoint from .env.
                 "mix": runtime.settings.mix,
                 "database": database_view(), "telemetry": telemetry_view()}
@@ -203,18 +324,20 @@ def create_app(
         except ValueError as exc:
             raise fail(404, str(exc)) from exc
         info = await runtime.threads.get(thread_id)
-        if info is None or info.user_id != runtime.settings.user_id:
+        # Another user's thread answers exactly as one that does not exist.
+        if info is None or info.user_id != me().user_id:
             raise fail(404, f"no thread {thread_id!r}")
+        runtime.owners[thread_id] = info.user_id
         return info
 
-    @app.get("/api/threads")
+    @api.get("/threads")
     async def threads():
-        rows = [await summary(info) for info in await runtime.threads.all(runtime.settings.user_id)]
+        rows = [await summary(info) for info in await runtime.threads.all(me().user_id)]
         for row in rows:
             row.pop("_snapshot")
         return {"threads": sorted(rows, key=lambda r: -r["created"])}
 
-    @app.get("/api/threads/{thread_id}")
+    @api.get("/threads/{thread_id}")
     async def thread(thread_id: str):
         info = await find(thread_id)
         row = await summary(info)
@@ -288,7 +411,7 @@ def create_app(
     def drafts_of(thread_id: str) -> Drafts:
         return Drafts(runtime.paths(thread_id).drafts)
 
-    @app.get("/api/threads/{thread_id}/drafts/{name}")
+    @api.get("/threads/{thread_id}/drafts/{name}")
     async def draft_text(thread_id: str, name: str):
         """One version of the draft. Only a version file of this thread can be named."""
         await find(thread_id)
@@ -298,7 +421,7 @@ def create_app(
             raise fail(400 if "not a draft name" in str(exc) else 404, str(exc)) from exc
         return {"name": name, "text": text}
 
-    @app.get("/api/threads/{thread_id}/draft-diff")
+    @api.get("/threads/{thread_id}/draft-diff")
     async def draft_diff(thread_id: str, a: int, b: int):
         await find(thread_id)
         drafts = drafts_of(thread_id)
@@ -309,7 +432,7 @@ def create_app(
             raise fail(404, str(exc)) from exc
         return {"a": a, "b": b, "rows": rows, "unified": unified}
 
-    @app.post("/api/threads/{thread_id}/revise")
+    @api.post("/threads/{thread_id}/revise")
     async def revise(thread_id: str, request: Request):
         """The user's own edit and note, as input to the next revision. Trusted: no taint."""
         await find(thread_id)
@@ -334,11 +457,11 @@ def create_app(
                 total[key] += cost.get(key) or 0
         return total
 
-    @app.get("/api/threads/{thread_id}/lineage")
+    @api.get("/threads/{thread_id}/lineage")
     async def lineage(thread_id: str):
         """The threads linked to this one through briefs, and what the whole pipeline cost."""
         await find(thread_id)
-        every = {info.thread_id: info for info in await runtime.threads.all(runtime.settings.user_id)}
+        every = {info.thread_id: info for info in await runtime.threads.all(me().user_id)}
         links = [(info.from_thread, info.thread_id) for info in every.values()
                  if info.from_thread and info.from_thread in every]
         linked, grew = {thread_id}, True
@@ -366,9 +489,9 @@ def create_app(
 
     # --- memory and lessons (`phase-08.md`) ---------------------------------
 
-    @app.get("/api/memory")
+    @api.get("/memory")
     async def memory_view():
-        user = runtime.settings.user_id
+        user = me().user_id
         store = runtime.memory
         embed = runtime.settings.embed
         return {
@@ -380,15 +503,15 @@ def create_app(
             "stale": await store.stale(user),
         }
 
-    @app.delete("/api/memory/{item_id}")
+    @api.delete("/memory/{item_id}")
     async def memory_delete(item_id: str):
-        if not await runtime.memory.delete(runtime.settings.user_id, MEMORIES, item_id):
+        if not await runtime.memory.delete(me().user_id, MEMORIES, item_id):
             raise fail(404, f"no memory {item_id!r}")
         return {"ok": True}
 
-    @app.delete("/api/lessons/{item_id}")
+    @api.delete("/lessons/{item_id}")
     async def lesson_delete(item_id: str):
-        if not await runtime.memory.delete(runtime.settings.user_id, LESSONS, item_id):
+        if not await runtime.memory.delete(me().user_id, LESSONS, item_id):
             raise fail(404, f"no lesson {item_id!r}")
         return {"ok": True}
 
@@ -448,7 +571,7 @@ def create_app(
             "finished": ended and values.get("report_body") is not None,
         }
 
-    @app.get("/api/threads/{thread_id}/sources/{event_id}")
+    @api.get("/threads/{thread_id}/sources/{event_id}")
     async def source_text(thread_id: str, event_id: int):
         """The text that was read from one source, for the inspector. It is untrusted."""
         await find(thread_id)
@@ -461,7 +584,7 @@ def create_app(
         return {"url": event.data["url"], "text": (text or "")[:limit], "available": text is not None,
                 "truncated": bool(text) and len(text) > limit, "chars": len(text or "")}
 
-    @app.post("/api/threads")
+    @api.post("/threads")
     async def start(request: Request):
         body = await request.json()
         task = str(body.get("task") or "").strip()
@@ -483,6 +606,8 @@ def create_app(
         if TIERS.index(safety) > TIERS.index(ceiling):
             raise fail(403, f"this server was started with --safety {ceiling}; a looser tier "
                             "needs the command line", guard="safety")
+        if remote and safety == "autonomous":
+            raise fail(403, "--safety autonomous is disabled with --deploy remote", guard="safety")
         if safety == "autonomous" and body.get("confirm") != "autonomous":
             raise fail(400, "type 'autonomous' to confirm that nothing will be asked", guard="safety")
         failing = health_checks.blocking(await get_health(), mode)
@@ -493,9 +618,12 @@ def create_app(
         thread_id = uuid.uuid4().hex[:12]
         try:
             await manager.start(thread_id, task, safety=safety, content_policy=policy, mode=mode,
-                                style=style, from_thread=from_thread, mix=mix)
+                                style=style, from_thread=from_thread, mix=mix, user_id=me().user_id)
         except (UsageError, ConfigError) as exc:
             raise fail(400, str(exc)) from exc
+        runtime.owners[thread_id] = me().user_id
+        if keys is not None and me().key_id:
+            await keys.started(thread_id, me().key_id)  # for the cost totals per key
         return {"thread_id": thread_id}
 
     def check_mix(name: Any) -> str | None:
@@ -513,12 +641,12 @@ def create_app(
             raise fail(403 if guard else 400, str(exc), guard=guard) from exc
         return name
 
-    @app.get("/api/threads/{thread_id}/events")
+    @api.get("/threads/{thread_id}/events")
     async def events(thread_id: str, after: int = 0):
         await find(thread_id)
         return {"events": [_event_json(e) for e in await runtime.bus.history(thread_id, after)]}
 
-    @app.get("/api/threads/{thread_id}/stream")
+    @api.get("/threads/{thread_id}/stream")
     async def stream(thread_id: str, request: Request, after: int = 0):
         """Server-sent events: stored events after the last one seen, then live."""
         await find(thread_id)
@@ -577,13 +705,13 @@ def create_app(
                 raise fail(409 if isinstance(exc, UsageError) else 400, str(exc)) from exc
         return wrapped
 
-    @app.post("/api/threads/{thread_id}/stop")
+    @api.post("/threads/{thread_id}/stop")
     async def stop(thread_id: str):
         await find(thread_id)
         await act(manager.stop)(thread_id)
         return {"ok": True}
 
-    @app.post("/api/threads/{thread_id}/pause")
+    @api.post("/threads/{thread_id}/pause")
     async def pause(thread_id: str):
         await find(thread_id)
         try:
@@ -592,20 +720,27 @@ def create_app(
             raise fail(409, str(exc)) from exc
         return {"ok": True}
 
-    @app.post("/api/threads/{thread_id}/resume")
+    @api.post("/threads/{thread_id}/resume")
     async def resume(thread_id: str):
         await find(thread_id)
         await act(manager.resume)(thread_id)
         return {"ok": True}
 
-    @app.post("/api/threads/{thread_id}/approve")
+    @api.post("/threads/{thread_id}/approve")
     async def approve(thread_id: str, request: Request):
         await find(thread_id)
         body = await request.json()
-        await act(manager.approve)(thread_id, body.get("decisions"))
+        decisions = body.get("decisions")
+        await act(manager.approve)(thread_id, decisions)
+        # Every answer to an approval is on record with who gave it (R1).
+        who = me()
+        audit.add(who.user_id, "approval", {
+            "thread_id": thread_id, "via": who.how,
+            "decisions": {str(call): (d.get("decision") if isinstance(d, dict) else None)
+                          for call, d in decisions.items()} if isinstance(decisions, dict) else {}})
         return {"ok": True}
 
-    @app.post("/api/threads/{thread_id}/limits")
+    @api.post("/threads/{thread_id}/limits")
     async def limits(thread_id: str, request: Request):
         info = await find(thread_id)
         if thread_id not in runtime.limit_overrides:
@@ -615,7 +750,7 @@ def create_app(
 
     # --- inspector: call payloads and full tool logs -----------------------
 
-    @app.get("/api/threads/{thread_id}/calls/{call}")
+    @api.get("/threads/{thread_id}/calls/{call}")
     async def call_payload(thread_id: str, call: str):
         await find(thread_id)
         payload = await runtime.bus.payload(thread_id, call)
@@ -623,7 +758,7 @@ def create_app(
             raise fail(404, "nothing was stored for this model call")
         return payload
 
-    @app.post("/api/threads/{thread_id}/calls/{call}/classification")
+    @api.post("/threads/{thread_id}/calls/{call}/classification")
     async def classification_wrong(thread_id: str, call: str, request: Request):
         """Record that a refusal classification is wrong (`ui.md` U7).
 
@@ -647,7 +782,7 @@ def create_app(
             raise fail(400, str(exc)) from exc
         return {"ok": True, "file": path.name, "label": label}
 
-    @app.get("/api/threads/{thread_id}/logs/{name}")
+    @api.get("/threads/{thread_id}/logs/{name}")
     async def log(thread_id: str, name: str):
         await find(thread_id)
         target = runtime.paths(thread_id).logs / name
@@ -658,7 +793,7 @@ def create_app(
 
     # --- refusals and qualification (`models-and-content.md` M5, M6) --------
 
-    @app.get("/api/refusals")
+    @api.get("/refusals")
     async def refusals():
         return {
             "counts": await runtime.bus.refusal_counts(),
@@ -677,7 +812,7 @@ def create_app(
                  "is_local": endpoint.is_local, "priced": endpoint.priced}
                 for rung, (endpoint, _) in enumerate(runtime.ladder())]
 
-    @app.get("/api/qualifications")
+    @api.get("/qualifications")
     async def qualifications():
         from evals.qualify import MIN_SAMPLE, call_count, load_results
 
@@ -691,7 +826,7 @@ def create_app(
             "weakening_detection": "on" if runtime.judge_model is not None else "off",
         }
 
-    @app.post("/api/qualify")
+    @api.post("/qualify")
     async def qualify_start(request: Request):
         from evals.qualify import qualify, result_key, save_result
 
@@ -736,10 +871,10 @@ def create_app(
 
     # --- inbox: everything waiting on the user -----------------------------
 
-    @app.get("/api/inbox")
+    @api.get("/inbox")
     async def inbox():
         items = []
-        for info in await runtime.threads.all(runtime.settings.user_id):
+        for info in await runtime.threads.all(me().user_id):
             snapshot = await graph.aget_state(thread_config(info.thread_id))
             if not snapshot.values or info.thread_id in manager.errors:
                 continue
@@ -770,7 +905,7 @@ def create_app(
             row["cost_text"] = format_cost(row["cost"])
         return rows
 
-    @app.get("/api/threads/{thread_id}/checkpoints")
+    @api.get("/threads/{thread_id}/checkpoints")
     async def checkpoints(thread_id: str):
         await find(thread_id)
         return {"checkpoints": await checkpoint_rows(thread_id),
@@ -786,7 +921,7 @@ def create_app(
                 return row, older
         raise fail(404, f"no checkpoint {checkpoint_id!r} in this thread")
 
-    @app.get("/api/threads/{thread_id}/checkpoints/{checkpoint_id}")
+    @api.get("/threads/{thread_id}/checkpoints/{checkpoint_id}")
     async def checkpoint(thread_id: str, checkpoint_id: str):
         await find(thread_id)
         row, older = await checkpoint_row(thread_id, checkpoint_id)
@@ -813,7 +948,7 @@ def create_app(
             "diff": changes,
         }
 
-    @app.get("/api/threads/{thread_id}/checkpoints/{checkpoint_id}/file")
+    @api.get("/threads/{thread_id}/checkpoints/{checkpoint_id}/file")
     async def checkpoint_file(thread_id: str, checkpoint_id: str, path: str):
         await find(thread_id)
         row, _ = await checkpoint_row(thread_id, checkpoint_id)
@@ -827,7 +962,7 @@ def create_app(
             return PlainTextResponse(f"(binary file, {len(data)} bytes)")
         return PlainTextResponse(data.decode("utf-8", "replace"))
 
-    @app.post("/api/threads/{thread_id}/rewind")
+    @api.post("/threads/{thread_id}/rewind")
     async def rewind_thread(thread_id: str, request: Request):
         await find(thread_id)
         if manager.active(thread_id):
@@ -841,7 +976,7 @@ def create_app(
         await runtime.threads.set_control(thread_id, "stopped")
         return result
 
-    @app.post("/api/threads/{thread_id}/fork")
+    @api.post("/threads/{thread_id}/fork")
     async def fork_thread(thread_id: str, request: Request):
         await find(thread_id)
         body = await request.json()
@@ -853,13 +988,15 @@ def create_app(
         except TimeTravelError as exc:
             raise fail(400, str(exc)) from exc
         await runtime.threads.set_control(result["thread_id"], "stopped")
+        if keys is not None and me().key_id:
+            await keys.started(result["thread_id"], me().key_id)
         return {"thread_id": result["thread_id"], "checkpoint_id": result["checkpoint_id"], "mix": mix}
 
-    @app.get("/api/threads/{thread_id}/tree")
+    @api.get("/threads/{thread_id}/tree")
     async def tree(thread_id: str):
         """The thread's family: its root ancestor and every fork below it."""
         await find(thread_id)
-        everyone = {t.thread_id: t for t in await runtime.threads.all(runtime.settings.user_id)}
+        everyone = {t.thread_id: t for t in await runtime.threads.all(me().user_id)}
         top = thread_id
         while everyone[top].parent in everyone:
             top = everyone[top].parent
@@ -875,7 +1012,7 @@ def create_app(
             for t in family
         ]}
 
-    @app.get("/api/threads/{thread_id}/result")
+    @api.get("/threads/{thread_id}/result")
     async def result(thread_id: str):
         """One combined diff of everything the run changed, each hunk linked to its event."""
         info = await find(thread_id)
@@ -946,7 +1083,7 @@ def create_app(
 
     # --- graph, health, settings -------------------------------------------
 
-    @app.get("/api/graph")
+    @api.get("/graph")
     async def graph_view(mode: str = "coding"):
         drawn = graph.get_graph(mode if mode in MODES else "coding")
         nodes = [name for name in drawn.nodes if not name.startswith("__")]
@@ -954,7 +1091,7 @@ def create_app(
         source = drawn.draw_mermaid().replace("<p>", "").replace("</p>", "")
         return {"mermaid": source, "nodes": nodes}
 
-    @app.get("/api/options")
+    @api.get("/options")
     async def options():
         tiers = [{"value": t, "label": t, "allowed": TIERS.index(t) <= TIERS.index(ceiling)} for t in TIERS]
         try:
@@ -968,7 +1105,7 @@ def create_app(
         except ConfigError as exc:
             rules, policy_error = [], str(exc)
         sources = []
-        for info in await runtime.threads.all(runtime.settings.user_id):
+        for info in await runtime.threads.all(me().user_id):
             if (runtime.paths(info.thread_id).artifacts / BRIEF_FILE).exists():
                 sources.append({"value": info.thread_id, "label": info.task or info.thread_id, "mode": info.mode})
         return {**FORM_OPTIONS, "safety": tiers, "ceiling": ceiling,
@@ -983,14 +1120,14 @@ def create_app(
                 # Fixed when the server starts: it decides the shape of the graph.
                 "metacognition": runtime.settings.metacognition}
 
-    @app.get("/api/mcp")
+    @api.get("/mcp")
     async def mcp_view():
         """The MCP servers of config/mcp.json and each tool's classification. Read-only."""
         hub = runtime.mcp
         return {"file": str(runtime.settings.mcp_file), "exists": runtime.settings.mcp_file.is_file(),
                 "servers": hub.catalog() if hub is not None else []}
 
-    @app.get("/api/health")
+    @api.get("/health")
     async def health_view():
         rows = await get_health()
         return {"rows": rows, "blocking": {mode: [r["id"] for r in health_checks.blocking(rows, mode)]
@@ -1034,11 +1171,11 @@ def create_app(
             "overridden": sorted(read_overrides(runtime.settings.data_dir)),
         }
 
-    @app.get("/api/settings")
+    @api.get("/settings")
     async def settings_view():
         return endpoint_view()
 
-    @app.put("/api/settings")
+    @api.put("/settings")
     async def settings_update(request: Request):
         body = await request.json()
         current = runtime.settings.endpoint
@@ -1077,7 +1214,7 @@ def create_app(
                                                  local_only=runtime.settings.local_only)
         return endpoint_view()
 
-    @app.post("/api/settings/test")
+    @api.post("/settings/test")
     async def settings_test(request: Request):
         from app.server.probe import probe_endpoint
 
@@ -1132,29 +1269,29 @@ def create_app(
         except (modelcontrol.ControlError, ConfigError) as exc:
             raise refuse(exc) from exc
         runtime.forget_mixes()
-        audit.add(runtime.settings.user_id, action, detail)
+        audit.add(me().user_id, action, detail)
         return await models_view()
 
-    @app.get("/api/models")
+    @api.get("/models")
     async def models():
         return await models_view()
 
-    @app.get("/api/models/audit")
+    @api.get("/models/audit")
     async def models_audit():
         return {"rows": await asyncio.to_thread(audit.rows)}
 
-    @app.put("/api/models/mixes/{mix}/roles/{role}")
+    @api.put("/models/mixes/{mix}/roles/{role}")
     async def models_role(mix: str, role: str, request: Request):
         body = await body_of(request, ("model",))
         return await change("role model changed", modelcontrol.set_role, mix, role, body.get("model"))
 
-    @app.put("/api/models/mixes/{mix}/ladder")
+    @api.put("/models/mixes/{mix}/ladder")
     async def models_ladder(mix: str, request: Request):
         body = await body_of(request, ("ladder", "escalation"))
         return await change("ladder changed", modelcontrol.set_ladder, mix, body.get("ladder"),
                             body.get("escalation"))
 
-    @app.put("/api/models/endpoints/{name}")
+    @api.put("/models/endpoints/{name}")
     async def models_endpoint(name: str, request: Request):
         # The entry's own fields are checked in modelcontrol: there is none for a key value.
         body = await body_of(request)
@@ -1163,24 +1300,24 @@ def create_app(
         except (modelcontrol.ControlError, ConfigError) as exc:
             raise refuse(exc) from exc
         runtime.forget_mixes()
-        audit.add(runtime.settings.user_id, f"endpoint {detail.pop('action')}", detail)
+        audit.add(me().user_id, f"endpoint {detail.pop('action')}", detail)
         return await models_view()
 
-    @app.delete("/api/models/endpoints/{name}")
+    @api.delete("/models/endpoints/{name}")
     async def models_endpoint_remove(name: str):
         return await change("endpoint removed", modelcontrol.remove_endpoint, name)
 
-    @app.put("/api/models/endpoints/{name}/profile")
+    @api.put("/models/endpoints/{name}/profile")
     async def models_profile(name: str, request: Request):
         body = await body_of(request, ("profile",))
         return await change("profile changed", modelcontrol.set_profile, name, body.get("profile"))
 
-    @app.post("/api/models/reset")
+    @api.post("/models/reset")
     async def models_reset(request: Request):
         await body_of(request, ())
         return await change("reset to defaults", modelcontrol.reset)
 
-    @app.post("/api/models/guards")
+    @api.post("/models/guards")
     async def models_guards(request: Request):
         nonlocal ceiling
         body = await body_of(request, ("local_only", "max_cost_usd", "safety"))
@@ -1200,7 +1337,7 @@ def create_app(
         if changed:
             runtime.settings, ceiling = settings, tier
             runtime.forget_mixes()
-            audit.add(runtime.settings.user_id, "guard tightened", changed)
+            audit.add(me().user_id, "guard tightened", changed)
         return {"guards": modelcontrol.guards_view(runtime.settings, ceiling), "changed": changed}
 
     def named_endpoint(name: str) -> tuple[Endpoint, Any]:
@@ -1231,7 +1368,7 @@ def create_app(
             runtime._built[key] = build_endpoint_model(endpoint, http_client=runtime._clients[key])
         return endpoint, runtime._built[key]
 
-    @app.post("/api/models/endpoints/{name}/test")
+    @api.post("/models/endpoints/{name}/test")
     async def models_endpoint_test(name: str, request: Request):
         from app.server.probe import probe_endpoint
 
@@ -1243,7 +1380,7 @@ def create_app(
                 row["detail"] = scrub_text(row["detail"], [endpoint.api_key])
         return result
 
-    @app.post("/api/models/endpoints/{name}/qualify")
+    @api.post("/models/endpoints/{name}/qualify")
     async def models_endpoint_qualify(name: str, request: Request):
         await body_of(request, ())
         endpoint, model = named_endpoint(name)
@@ -1265,13 +1402,13 @@ def create_app(
             "meter": costview.meter(parts["total"]["usd"], limits.max_cost_usd, row["status"]),
         }
 
-    @app.get("/api/threads/{thread_id}/costs")
+    @api.get("/threads/{thread_id}/costs")
     async def thread_costs(thread_id: str):
         return await thread_costs_view(await find(thread_id))
 
-    @app.get("/api/costs")
+    @api.get("/costs")
     async def costs():
-        user = runtime.settings.user_id
+        user = me().user_id
         rows = []
         for info in await runtime.threads.all(user):
             spent = await runtime.threads.spent(info.thread_id)
@@ -1284,7 +1421,7 @@ def create_app(
 
     # --- evals, trends and calibration (`phase-12.md`) -----------------------
 
-    @app.get("/api/evals")
+    @api.get("/evals")
     async def evals_view():
         """What the Evals page shows. Everything is read from files and tables under DATA_DIR."""
         from evals import mixeval
@@ -1311,7 +1448,7 @@ def create_app(
             "trend": sorted(trend.values(), key=lambda m: m["key"]),
             "calibration": await runtime.calibration.summary() if runtime.calibration is not None else [],
             "min_records": calibration_min(),
-            "cache": await costview.cache_stats(runtime.threads.db, runtime.settings.user_id),
+            "cache": await costview.cache_stats(runtime.threads.db, me().user_id),
             "searches": await asyncio.to_thread(q.load_searches, data_dir),
             "qualifications": [{k: v for k, v in row.items() if k not in ("samples", "probes")}
                                for row in await asyncio.to_thread(q.load_results, data_dir)],
@@ -1323,7 +1460,7 @@ def create_app(
 
         return MIN_RECORDS
 
-    @app.get("/api/costs/estimate")
+    @api.get("/costs/estimate")
     async def costs_estimate(mode: str = "coding", mix: str = ""):
         """The projected cost of a run before it starts. An estimate: it is labelled as one."""
         if mode not in MODES:
@@ -1334,13 +1471,13 @@ def create_app(
             slots = {slot: runtime.settings.endpoint for slot in ("planner", "executor", "writer")}
         else:
             slots = {slot: active.primary(slot) for slot in ("planner", "executor", "writer")}
-        return await costview.estimate(runtime.threads.db, runtime.settings.user_id, mode,
+        return await costview.estimate(runtime.threads.db, me().user_id, mode,
                                        active.name if active is not None else None, slots,
                                        runtime.settings.limits.max_cost_usd)
 
     # --- compare two threads (a fork against its parent, or two forks) -------
 
-    @app.get("/api/compare")
+    @api.get("/compare")
     async def compare(a: str, b: str):
         sides = []
         for thread_id in (a, b):
@@ -1364,9 +1501,113 @@ def create_app(
             })
         return {"a": sides[0], "b": sides[1]}
 
+    # --- artifacts: what a run made, as files (`deployment-and-api.md` R2) -----
+
+    def artifact_roots(thread_id: str) -> dict[str, Path]:
+        paths = runtime.paths(thread_id)
+        return {"artifacts": paths.artifacts, "drafts": paths.drafts, "workspace": paths.workspace}
+
+    def list_artifacts(thread_id: str, limit: int = 2000) -> tuple[list[dict[str, Any]], bool]:
+        rows: list[dict[str, Any]] = []
+        for kind, root in artifact_roots(thread_id).items():
+            if not root.is_dir():
+                continue
+            for folder, names, files in root.walk():
+                names[:] = sorted(n for n in names if n != ".git" and not (folder / n).is_symlink())
+                for name in sorted(files):
+                    target = folder / name
+                    if target.is_symlink() or not target.is_file():
+                        continue
+                    if len(rows) >= limit:
+                        return rows, True
+                    rows.append({"kind": kind, "path": target.relative_to(root).as_posix(),
+                                 "size": target.stat().st_size})
+        return rows, False
+
+    @api.get("/threads/{thread_id}/artifacts")
+    async def artifacts(thread_id: str):
+        """The files of this thread: its report and brief, its drafts, and its workspace."""
+        await find(thread_id)
+        rows, more = await asyncio.to_thread(list_artifacts, thread_id)
+        return {"artifacts": rows, "truncated": more}
+
+    @api.get("/threads/{thread_id}/artifacts/{kind}/{path:path}")
+    async def artifact(thread_id: str, kind: str, path: str):
+        """One file, as it is on disk. Sent as a download, never as a page: its content is untrusted."""
+        await find(thread_id)
+        root = artifact_roots(thread_id).get(kind)
+        if root is None:
+            raise fail(404, f"no artifact kind {kind!r}")
+        top = root.resolve()
+        target = (top / path).resolve()
+        # Only a file inside this thread's own directory, whatever the path says.
+        if top not in target.parents or not target.is_file() or ".git" in target.relative_to(top).parts:
+            raise fail(404, f"no artifact {path!r}")
+        return FileResponse(target, media_type="application/octet-stream", filename=target.name)
+
+    # --- API keys (`deployment-and-api.md` R2) -------------------------------
+    # Managed by a signed-in user only: a key cannot make, list or revoke keys.
+
+    def key_store() -> auth.KeyStore:
+        if keys is None:
+            raise fail(503, "API keys are not available in this process")
+        return keys
+
+    @api.get("/keys")
+    async def keys_list():
+        """This user's keys. Never a key's value: it is not stored."""
+        return {"keys": await key_store().list(me().user_id), "scopes": list(auth.SCOPES),
+                "may_grant_admin": me().admin}
+
+    @api.post("/keys")
+    async def keys_create(request: Request):
+        """Make a key. Its value is in this answer and nowhere else, ever."""
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise fail(400, "send a JSON object with name and scopes")
+        try:
+            record, value = await key_store().create(me().user_id, body.get("name"), body.get("scopes"),
+                                                     admin=me().admin)
+        except auth.AuthError as exc:
+            raise fail(403 if "only an admin" in str(exc) else 400, str(exc)) from exc
+        audit.add(me().user_id, "API key created", {"key": record["id"], "name": record["name"],
+                                                    "scopes": record["scopes"]})
+        return {"key": record, "value": value}
+
+    @api.delete("/keys/{key_id}")
+    async def keys_revoke(key_id: str):
+        if not await key_store().revoke(me().user_id, key_id):
+            raise fail(404, f"no active key {key_id!r}")
+        audit.add(me().user_id, "API key revoked", {"key": key_id})
+        return {"ok": True}
+
+    @api.get("/costs/keys")
+    async def costs_by_key():
+        """What this user's runs cost, by the API key that started them."""
+        store = key_store()
+        return {"keys": await costview.by_key(runtime.threads.db, me().user_id, await store.list(me().user_id),
+                                              await store.threads_by_key())}
+
+    @api.get("/costs/users")
+    async def costs_by_user():
+        """What every user's runs cost. For an admin."""
+        if not me().allows("admin"):
+            raise fail(403, "this needs an admin user", guard="scope", scope="admin")
+        return {"users": await costview.by_user(runtime.threads.db)}
+
+    # --- the schema ----------------------------------------------------------
+
+    @api.get("/openapi.json", include_in_schema=False)
+    async def openapi_schema():
+        return JSONResponse(build_openapi(app))
+
+    app.include_router(api, prefix="/api/v1")
+    app.include_router(api, prefix="/api", include_in_schema=False)
+    app.state.api = api  # the routes themselves, for whoever needs to list them
+
     # --- the built UI ------------------------------------------------------
 
-    @app.get("/{path:path}")
+    @app.get("/{path:path}", include_in_schema=False)
     async def ui(path: str):
         if path.startswith("api/"):
             raise fail(404, "not found")

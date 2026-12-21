@@ -109,6 +109,8 @@ class Runtime:
     threads: Any = None  # app.threads.ThreadStore
     # Per-thread choices, loaded from the thread registry when a run starts.
     thread_safety: dict[str, str] = field(default_factory=dict)
+    # Whose thread each one is (Phase 13). A thread not seen yet belongs to the process's own user.
+    owners: dict[str, str] = field(default_factory=dict)
     thread_policy: dict[str, str] = field(default_factory=dict)
     thread_mix: dict[str, str | None] = field(default_factory=dict)
     limit_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -224,6 +226,7 @@ class Runtime:
         if info is None:
             return
         self.thread_safety[info.thread_id] = info.safety
+        self.owners[info.thread_id] = info.user_id
         self.thread_modes[info.thread_id] = info.mode
         self.thread_policy[info.thread_id] = info.content_policy
         self.thread_mix[info.thread_id] = info.mix
@@ -231,9 +234,13 @@ class Runtime:
         if info.workspace is not None:
             self.bindings[info.thread_id] = info.workspace
 
+    def user_of(self, thread_id: str) -> str:
+        """The user a thread belongs to. Its files, memories and costs are kept under that user."""
+        return self.owners.get(thread_id, self.settings.user_id)
+
     def paths(self, thread_id: str) -> ThreadPaths:
         return ThreadPaths(
-            self.settings.data_dir, self.settings.user_id, thread_id, self.bindings.get(thread_id)
+            self.settings.data_dir, self.user_of(thread_id), thread_id, self.bindings.get(thread_id)
         ).ensure()
 
 
@@ -495,7 +502,7 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
         fitted = replace(limits, tool_output_limit=tool_output_limit(shared.ladder(state, "executor")[pos][0], limits))
         deps = ToolDeps(
             workspace=paths.workspace, logs=paths.logs, limits=fitted, emit=emit, sandbox=runtime.sandbox,
-            emit_live=live, memory=runtime.memory, user_id=runtime.settings.user_id, thread_id=thread_id,
+            emit_live=live, memory=runtime.memory, user_id=runtime.user_of(thread_id), thread_id=thread_id,
             tainted=bool(state.get("tainted_by_untrusted")),
             first_taint=(state.get("taint_sources") or [None])[0],
         )
@@ -957,7 +964,7 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
                 if confidence is not None:
                     endpoint = shared.ladder(state, role)[position(state, role)][0]
                     await runtime.calibration.record(
-                        runtime.settings.user_id, thread_id, model=endpoint.model, host=endpoint.host,
+                        runtime.user_of(thread_id), thread_id, model=endpoint.model, host=endpoint.host,
                         role=role, confidence=confidence, outcome=result.ok, kind="tests")
         if result.ok:
             return update

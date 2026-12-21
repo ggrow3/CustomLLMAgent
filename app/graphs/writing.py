@@ -213,7 +213,7 @@ def build_writing_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | No
         handed_over = None
         if state.get("from_thread"):
             brief = await asyncio.to_thread(
-                read_brief, runtime.settings.data_dir, runtime.settings.user_id, state["from_thread"])
+                read_brief, runtime.settings.data_dir, runtime.user_of(thread_id), state["from_thread"])
             handed_over = brief_text(brief)
         verdict: str | None = None
         issues: list[str] = []

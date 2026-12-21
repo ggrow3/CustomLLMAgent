@@ -1,0 +1,24 @@
+# The reverse proxy of remote mode (docker-compose.remote.yml). It terminates
+# TLS and passes everything to the app. It is the only service with a
+# published port, and that port is 443.
+#
+#   PUBLIC_HOST   the name users reach the server at, such as agent.example.com
+#   TLS_EMAIL     your address: Caddy then gets a certificate for PUBLIC_HOST
+#                 from Let's Encrypt, proving the name over port 443 itself
+#                 (TLS-ALPN). Left unset, Caddy signs the certificate with its
+#                 own local authority, which browsers do not trust until you
+#                 install that authority's root certificate.
+{
+	# Nothing listens on port 80, so there is no redirect from http to serve.
+	auto_https disable_redirects
+}
+
+{$PUBLIC_HOST}:443 {
+	tls {$TLS_EMAIL:internal}
+	encode zstd gzip
+	header Strict-Transport-Security "max-age=31536000"
+	reverse_proxy app:8787 {
+		# The event stream is sent on as it is produced.
+		flush_interval -1
+	}
+}

@@ -1,0 +1,145 @@
+# Remote mode: the agent as a server that users sign in to (README, "Remote
+# deployment"). For a cloud VM. Local mode does not use this file.
+#
+#   docker compose -f docker-compose.remote.yml up -d --build
+#
+# Set these in .env next to this file before starting:
+#
+#   PUBLIC_HOST         the name users reach the server at (agent.example.com)
+#   TLS_EMAIL           your address, for a Let's Encrypt certificate (see Caddyfile)
+#   POSTGRES_PASSWORD   a long random password for the bundled database
+#   AUTH_MODE           password or oidc (oidc also needs OIDC_ISSUER,
+#                       OIDC_CLIENT_ID and OIDC_CLIENT_SECRET)
+#   AGENT_DATA_DIR      an absolute directory on this host for run data,
+#                       such as /srv/agent/data
+#   SEARXNG_SECRET, CRAWL4AI_API_TOKEN   long random strings
+#
+# and the users in config/users.yaml. Only the proxy publishes a port: 443.
+# Every other service is reachable from inside this stack alone.
+services:
+  # TLS and nothing else. The one published port.
+  caddy:
+    image: caddy:2.11.2
+    ports:
+      - "443:443"
+    environment:
+      - PUBLIC_HOST=${PUBLIC_HOST:?set PUBLIC_HOST to the name users reach this server at}
+      - TLS_EMAIL=${TLS_EMAIL:-internal}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - agent-caddy-data:/data
+      - agent-caddy-config:/config
+    depends_on:
+      - app
+    restart: unless-stopped
+
+  app:
+    build: .
+    environment:
+      - PUBLIC_URL=https://${PUBLIC_HOST:?set PUBLIC_HOST to the name users reach this server at}
+      - AUTH_MODE=${AUTH_MODE:?set AUTH_MODE to password or oidc}
+      - OIDC_ISSUER=${OIDC_ISSUER:-}
+      - OIDC_CLIENT_ID=${OIDC_CLIENT_ID:-}
+      - OIDC_CLIENT_SECRET=${OIDC_CLIENT_SECRET:-}
+      - DB_BACKEND=postgres
+      - POSTGRES_URI=postgresql://agent:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/agent
+      # Run data. The same path inside the container as on the host, because
+      # the host's Docker mounts a thread's workspace into its sandbox by path.
+      - DATA_DIR=${AGENT_DATA_DIR:?set AGENT_DATA_DIR to an absolute directory on this host}
+      # The services below share this container's network, so they are at
+      # localhost: "this host only" holds for them as it does in local mode.
+      - SEARXNG_URL=http://localhost:8080
+      - CRAWL4AI_URL=http://localhost:11235
+      - CRAWL4AI_API_TOKEN=${CRAWL4AI_API_TOKEN:-}
+      - PHOENIX_URL=http://localhost:6006
+      - SANDBOX_IMAGE=agent-sandbox:latest
+      # Models: a mix from config/mixes.yaml, and the keys its models name.
+      - AGENT_MIX=${AGENT_MIX:-}
+      - LOCAL_ONLY=${LOCAL_ONLY:-false}
+      - MAX_COST_USD=${MAX_COST_USD:-}
+      - BASE_URL=${BASE_URL:-}
+      - MODEL=${MODEL:-}
+      - API_KEY=${API_KEY:-}
+      - CONTEXT_WINDOW=${CONTEXT_WINDOW:-}
+      - FREE_CLOUD_API_KEY=${FREE_CLOUD_API_KEY:-}
+      - PAID_CLOUD_API_KEY=${PAID_CLOUD_API_KEY:-}
+    volumes:
+      - ${AGENT_DATA_DIR:?set AGENT_DATA_DIR to an absolute directory on this host}:${AGENT_DATA_DIR}
+      # Users, mixes and styles, edited on the host.
+      - ./config:/app/config
+      # The app starts sandbox containers through the host's Docker. Whoever
+      # controls the app therefore controls this host's Docker: see the
+      # README's limits before exposing this server.
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      postgres:
+        condition: service_healthy
+      sandbox:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:18.6
+    environment:
+      - POSTGRES_USER=agent
+      - POSTGRES_DB=agent
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes:
+      - agent-remote-postgres:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agent -d agent"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  # Web search, inside the app's network: http://localhost:8080 to the app,
+  # unreachable to anything else.
+  searxng:
+    image: docker.io/searxng/searxng:latest
+    network_mode: "service:app"
+    volumes:
+      - ./searxng:/etc/searxng:rw
+    environment:
+      - SEARXNG_SECRET=${SEARXNG_SECRET:-}
+    restart: unless-stopped
+
+  # Page fetch for Research, inside the app's network (localhost:11235).
+  crawl4ai:
+    image: unclecode/crawl4ai:latest
+    network_mode: "service:app"
+    shm_size: 1g
+    environment:
+      - CRAWL4AI_API_TOKEN=${CRAWL4AI_API_TOKEN:-}
+    restart: unless-stopped
+
+  # Traces, inside the app's network (localhost:6006). Its own page is not
+  # published: read traces through an SSH tunnel to the host if you need them.
+  phoenix:
+    image: arizephoenix/phoenix:version-23.2.0
+    network_mode: "service:app"
+    environment:
+      - PHOENIX_WORKING_DIR=/mnt/data
+      - PHOENIX_ENABLE_AUTH=false
+      - PHOENIX_TELEMETRY_ENABLED=false
+      - PHOENIX_ALLOW_EXTERNAL_RESOURCES=false
+      - PHOENIX_DISABLE_MODEL_COST_AUTO_UPDATE=true
+    volumes:
+      - agent-remote-phoenix:/mnt/data
+    restart: unless-stopped
+
+  # Builds the image every shell command runs in (sandbox/Dockerfile). It
+  # starts nothing that stays: the app makes one container per command, with
+  # no network and only that thread's workspace mounted.
+  sandbox:
+    build: ./sandbox
+    image: agent-sandbox:latest
+    network_mode: none
+    command: ["true"]
+    restart: "no"
+
+volumes:
+  agent-caddy-config:
+  agent-caddy-data:
+  agent-remote-phoenix:
+  agent-remote-postgres:

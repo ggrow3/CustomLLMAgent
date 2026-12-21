@@ -334,7 +334,7 @@ def model_calls(runtime: Any) -> SimpleNamespace:
         """Build the context message for this run, and taint the thread when what
         goes into it is untrusted: a memory saved by a tainted thread, or
         another thread's brief."""
-        user = runtime.settings.user_id
+        user = runtime.user_of(thread_id)
         mode = state.get("mode") or "coding"
         update: dict[str, Any] = {}
         sources: list[dict[str, Any]] = []
@@ -425,7 +425,7 @@ def model_calls(runtime: Any) -> SimpleNamespace:
                 await bus.emit(thread_id, "lesson", {"text": text, "rejected": True, "reason": why, "mode": mode})
                 continue
             saved = await runtime.memory.save_lesson(
-                runtime.settings.user_id, text, mode=mode, model=model, thread_id=thread_id,
+                runtime.user_of(thread_id), text, mode=mode, model=model, thread_id=thread_id,
                 outcome=state.get("status"))
             if saved is not None:
                 await bus.emit(thread_id, "lesson", {"id": saved["id"], "text": text, "rejected": False,

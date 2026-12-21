@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { api, statusLabel, type Cost, type Estimate, type MixOption } from '../api'
+import { store } from '../store'
 
 // The cost dashboard (`ui.md` U12). Every figure comes from the event log on
 // the server: rewound work and refused replies are in it.
@@ -33,8 +34,14 @@ interface Overview {
   threads: { thread_id: string; task: string | null; mode: string; mix: string | null; cost_text: string }[]
 }
 
+interface Spend { tokens_in: number; tokens_out: number; cost_text: string; threads: number }
+interface KeySpend extends Spend { key: string | null; name: string; scopes: string[]; revoked: number | null }
+interface UserSpend extends Spend { user: string }
+
 const route = useRoute()
 const router = useRouter()
+const byKey = ref<KeySpend[]>([])
+const byUser = ref<UserSpend[]>([])
 const overview = ref<Overview | null>(null)
 const run = ref<ThreadCosts | null>(null)
 const runError = ref('')
@@ -77,6 +84,9 @@ async function load(first = false): Promise<void> {
   try {
     overview.value = await api<Overview>('/api/costs')
     await loadRun()
+    byKey.value = (await api<{ keys: KeySpend[] }>('/api/costs/keys')).keys
+    // Every user's totals are for an admin; the server refuses anyone else.
+    byUser.value = store.admin ? (await api<{ users: UserSpend[] }>('/api/costs/users')).users : []
     state.value = 'ready'
   } catch (cause) {
     if (first) {
@@ -244,6 +254,42 @@ onBeforeUnmount(() => window.clearTimeout(timer))
               </li>
             </ul>
           </div>
+        </template>
+
+        <h2 class="section">By API key</h2>
+        <p class="muted">
+          Your runs, by the key that started them. Runs started in the browser are the last row.
+          <RouterLink to="/keys">Manage API keys</RouterLink>
+        </p>
+        <table class="plain numeric" data-testid="costs-by-key">
+          <thead><tr><th>Key</th><th>Threads</th><th>Tokens</th><th>Cost</th></tr></thead>
+          <tbody>
+            <tr v-for="row in byKey" :key="row.key ?? 'none'" data-testid="cost-key-row" :data-key="row.key ?? ''">
+              <td>
+                {{ row.name }}
+                <span v-if="row.key" class="muted mono">{{ row.key }} · {{ row.scopes.join(', ') }}{{ row.revoked ? ' · revoked' : '' }}</span>
+              </td>
+              <td>{{ row.threads }}</td>
+              <td>{{ tokens(row) }}</td>
+              <td data-testid="cost-key-text">{{ row.cost_text }}</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <template v-if="store.admin && store.deploy === 'remote'">
+          <h2 class="section">By user</h2>
+          <p class="muted">Every user's total, for an admin. Figures only: no prompts and no thread ids.</p>
+          <table class="plain numeric" data-testid="costs-by-user">
+            <thead><tr><th>User</th><th>Threads</th><th>Tokens</th><th>Cost</th></tr></thead>
+            <tbody>
+              <tr v-for="row in byUser" :key="row.user" data-testid="cost-user-row" :data-user="row.user">
+                <td>{{ row.user }}</td>
+                <td>{{ row.threads }}</td>
+                <td>{{ tokens(row) }}</td>
+                <td data-testid="cost-user-text">{{ row.cost_text }}</td>
+              </tr>
+            </tbody>
+          </table>
         </template>
 
         <h2 class="section">Before a run: estimate</h2>

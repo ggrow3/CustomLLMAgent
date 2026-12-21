@@ -228,3 +228,58 @@ def estimate_text(row: Mapping[str, Any]) -> str:
     runs = "run" if row["runs"] == 1 else "runs"
     return (f"Estimate: about ${row['usd']:.4f}{spread}, from the token counts of your last "
             f"{row['runs']} {row['mode']} {runs} at this mix's prices.")
+
+
+# --- per user and per API key (`phase-13.md`) --------------------------------
+
+async def _spend_by_thread(db: Any, user_id: str | None = None) -> dict[str, tuple[str, dict[str, Any]]]:
+    """thread id -> (its user, what its model calls cost), from the event record."""
+    where, args = ("WHERE t.user_id = ? AND", (user_id,)) if user_id is not None else ("WHERE", ())
+    cur = await db.execute(
+        "SELECT e.thread_id, t.user_id, e.data FROM events e JOIN threads t ON t.thread_id = e.thread_id "
+        f"{where} e.type = 'model_call'", args)
+    spent: dict[str, tuple[str, dict[str, Any]]] = {}
+    for thread_id, owner, raw in await cur.fetchall():
+        _add(spent.setdefault(thread_id, (owner, empty_cost()))[1], json.loads(raw))
+    return spent
+
+
+def _sum(costs: list[dict[str, Any]]) -> dict[str, Any]:
+    total = empty_cost()
+    for cost in costs:
+        for name, value in cost.items():
+            if isinstance(value, (int, float)):
+                total[name] = total.get(name, 0) + value
+    return {**total, "cost_text": format_cost(total), "threads": len(costs)}
+
+
+async def by_key(db: Any, user_id: str, keys: list[dict[str, Any]], started: dict[str, str]) -> list[dict[str, Any]]:
+    """One user's spend, by the API key that started each thread.
+
+    `started`: thread id -> key id. A fork counts with its own events, under
+    the key that made the fork if a key did. Threads started in the browser
+    are the last row, with no key.
+    """
+    spent = await _spend_by_thread(db, user_id)
+    rows = []
+    for key in keys:
+        mine = [cost for thread_id, (_, cost) in spent.items() if started.get(thread_id) == key["id"]]
+        rows.append({"key": key["id"], "name": key["name"], "scopes": key["scopes"],
+                     "revoked": key["revoked"], **_sum(mine)})
+    known = {key["id"] for key in keys}
+    rest = [cost for thread_id, (_, cost) in spent.items() if started.get(thread_id) not in known]
+    rows.append({"key": None, "name": "Signed in (no key)", "scopes": [], "revoked": None, **_sum(rest)})
+    return rows
+
+
+async def by_user(db: Any) -> list[dict[str, Any]]:
+    """Every user's spend, for an admin. Figures only: no task text, no thread ids."""
+    cur = await db.execute("SELECT thread_id, user_id FROM threads")
+    owners = {thread_id: owner for thread_id, owner in await cur.fetchall()}
+    spent = await _spend_by_thread(db)
+    rows = []
+    for user in sorted(set(owners.values())):
+        costs = [cost for _, (owner, cost) in spent.items() if owner == user]
+        rows.append({"user": user, **_sum(costs),
+                     "threads": sum(1 for owner in owners.values() if owner == user)})
+    return rows
