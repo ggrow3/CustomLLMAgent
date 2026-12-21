@@ -42,6 +42,11 @@ async def list_checkpoints(graph: Any, thread_id: str) -> list[dict[str, Any]]:
                 "next": list(snap.next),
                 "status": snap.values.get("status"),
                 "snapshot_sha": snap.values.get("snapshot_sha"),
+                # What the thread had spent when this checkpoint was written.
+                "cost": snap.values.get("cost") or empty_cost(),
+                "steps": snap.values.get("step_count", 0),
+                "tainted": bool(snap.values.get("tainted_by_untrusted")),
+                "created": snap.created_at,
             }
         )
     return rows
@@ -116,8 +121,14 @@ async def fork(
     new_id = validate_id(new_id or uuid.uuid4().hex[:12], "thread id")
     if (await graph.aget_state(_config(new_id))).values:
         raise TimeTravelError(f"thread {new_id!r} already exists")
+    parent = await runtime.threads.get(parent_id)
+    inherited: dict[str, Any] = {}
+    if parent is not None:
+        # A fork keeps its parent's guards and limits; it never starts looser.
+        inherited = {"safety": parent.safety, "content_policy": parent.content_policy,
+                     "task": parent.task, "limits": parent.limits}
     await runtime.threads.register(
-        new_id, runtime.settings.user_id, parent=parent_id, parent_checkpoint=checkpoint_id
+        new_id, runtime.settings.user_id, parent=parent_id, parent_checkpoint=checkpoint_id, **inherited
     )
     sha = source.checkpoint["channel_values"].get("snapshot_sha")
     workspace = runtime.paths(new_id).workspace

@@ -18,10 +18,12 @@ export interface ThreadView {
   activeNode: string | null
   cost: Cost
   taint: { kind: string; ref: string } | null // from the stream, before the node ends
+  // The sandbox command that is running now, with its output so far.
+  shell: { tool: string; command: string; text: string } | null
 }
 
 const REFRESH_ON = new Set([
-  'run_start', 'run_end', 'control', 'approval_request', 'approval_decision', 'taint', 'node',
+  'run_start', 'run_end', 'control', 'approval_request', 'approval_decision', 'taint', 'node', 'rewind',
 ])
 
 export function emptyCost(): Cost {
@@ -44,6 +46,7 @@ export function openThread(id: string) {
     activeNode: null,
     cost: emptyCost(),
     taint: null,
+    shell: null,
   })
   let source: EventSource | null = null
   let closed = false
@@ -82,6 +85,14 @@ export function openThread(id: string) {
       view.live[data.call] = (view.live[data.call] ?? '') + data.text
       return
     }
+    if (type === 'shell_start') {
+      view.shell = { tool: data.tool, command: data.command, text: '' }
+      return
+    }
+    if (type === 'shell_output') {
+      if (view.shell) view.shell.text += data.text
+      return
+    }
     if (!eventId || eventId <= view.lastId) return // a duplicate after a reconnect
     view.lastId = eventId
     view.events.push({ id: eventId, type, ts: 0, data })
@@ -96,9 +107,12 @@ export function openThread(id: string) {
       else view.cost.unknown_calls += 1
     }
     if (type === 'taint' && !view.taint) view.taint = { kind: data.kind, ref: data.ref }
+    if (type === 'tool_result' && view.shell && data.tool === view.shell.tool) view.shell = null
+    if (type === 'model_error' && view.liveCall === data.call) view.liveCall = null
     if (type === 'node') view.activeNode = data.name
     if (type === 'run_end') {
       view.liveCall = null
+      view.shell = null
       if (data.status !== 'awaiting_approval') view.activeNode = null
     }
     if (REFRESH_ON.has(type)) refreshSoon()
@@ -107,7 +121,7 @@ export function openThread(id: string) {
   const TYPES = [
     'run_start', 'node', 'model_call', 'tool_call', 'tool_result', 'approval_request',
     'approval_decision', 'taint', 'snapshot', 'rewind', 'fork', 'run_end', 'control',
-    'model_start', 'model_delta',
+    'model_start', 'model_delta', 'model_error', 'shell_start', 'shell_output',
   ]
 
   function connect(): void {

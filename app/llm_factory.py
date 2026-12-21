@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import math
+import time
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -22,7 +23,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable
 
 import httpx2 as httpx
 from pydantic_ai import PartDeltaEvent, PartStartEvent, TextPart, TextPartDelta
-from pydantic_ai.messages import ModelMessage, ModelResponse
+from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelResponse
 from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.models.wrapper import WrapperModel
@@ -31,6 +32,7 @@ from pydantic_ai.settings import ModelSettings
 
 from app.config import Endpoint, Limits
 from app.costs import check_cap_before_call, cost_of_call
+from app.redact import scrub, scrub_text
 from app.safety import StepLimitExceeded
 from app.state import empty_cost, sum_cost
 
@@ -154,6 +156,11 @@ class Budget:
     steps_before: int = 0
     spent_before: float = 0.0
     emit: Emit | None = None  # the persisted model_call event
+    emit_error: Emit | None = None  # the persisted model_error event
+    # Stores what the call sent and received: (call id, fields).
+    store: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None
+    request: dict[str, Any] | None = None
+    started: float = 0.0
     emit_live: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None  # transient
     step_delta: int = 0
     cost_delta: dict[str, Any] = field(default_factory=empty_cost)
@@ -205,6 +212,24 @@ class GuardedModel(WrapperModel):
             max_tokens_out=limits.max_output_tokens,
         )
         b.current_call = uuid.uuid4().hex[:12]
+        b.started = time.monotonic()
+        sent = {**(model_settings or {}), "max_tokens": limits.max_output_tokens}
+        b.request = scrub(
+            {
+                "model": b.endpoint.model,
+                "host": b.endpoint.host,
+                "role": b.role,
+                # Exactly what was handed to the model: the conversation, the
+                # tools it was offered and the settings.
+                "messages": ModelMessagesTypeAdapter.dump_python(messages, mode="json"),
+                "tools": [
+                    {"name": tool.name, "description": tool.description, "parameters": tool.parameters_json_schema}
+                    for tool in params.function_tools
+                ],
+                "settings": {k: v for k, v in sent.items() if isinstance(v, (str, int, float, bool, type(None)))},
+            },
+            [b.endpoint.api_key],
+        )
         if b.emit_live is not None:
             await b.emit_live("model_start", {"call": b.current_call, "role": b.role})
         # The same bound the cap was checked against is sent to the model.
@@ -214,6 +239,11 @@ class GuardedModel(WrapperModel):
         b = self.budget
         usage = response.usage
         call = cost_of_call(b.endpoint, usage.input_tokens or 0, usage.output_tokens or 0)
+        duration = round(time.monotonic() - b.started, 3)
+        if b.store is not None and b.current_call and b.request is not None:
+            raw = ModelMessagesTypeAdapter.dump_python([response], mode="json")[0]
+            await b.store(b.current_call, {"request": b.request, "duration": duration,
+                                           "response": scrub(raw, [b.endpoint.api_key])})
         b.step_delta += 1
         b.cost_delta = sum_cost(b.cost_delta, call.as_delta())
         if b.emit is not None:
@@ -227,10 +257,25 @@ class GuardedModel(WrapperModel):
                     "tokens_out": call.tokens_out,
                     "cost_state": call.state,
                     "cost_usd": call.usd,
+                    "duration": duration,
                     # The final text. It equals the deltas, concatenated.
                     "text": response_text(response),
                 }
             )
+
+    async def _failed(self, exc: Exception) -> None:
+        """Record a request that failed: what was sent, and the error, without secrets."""
+        b = self.budget
+        if not b.current_call or b.request is None:
+            return
+        error = scrub_text(f"{type(exc).__name__}: {exc}", [b.endpoint.api_key])
+        duration = round(time.monotonic() - b.started, 3)
+        if b.store is not None:
+            await b.store(b.current_call, {"request": b.request, "duration": duration, "error": error})
+        if b.emit_error is not None:
+            await b.emit_error({"call": b.current_call, "role": b.role, "model": b.endpoint.model,
+                                "host": b.endpoint.host, "error": error, "duration": duration})
+        b.request = None
 
     async def request(
         self,
@@ -239,7 +284,11 @@ class GuardedModel(WrapperModel):
         model_request_parameters: ModelRequestParameters,
     ) -> ModelResponse:
         settings = await self._before(messages, model_settings, model_request_parameters)
-        response = await super().request(messages, settings, model_request_parameters)
+        try:
+            response = await super().request(messages, settings, model_request_parameters)
+        except Exception as exc:
+            await self._failed(exc)
+            raise
         await self._after(response)
         return response
 
@@ -252,8 +301,12 @@ class GuardedModel(WrapperModel):
         run_context: Any = None,
     ) -> AsyncIterator[StreamedResponse]:
         settings = await self._before(messages, model_settings, model_request_parameters)
-        async with super().request_stream(messages, settings, model_request_parameters, run_context) as stream:
-            yield stream
+        try:
+            async with super().request_stream(messages, settings, model_request_parameters, run_context) as stream:
+                yield stream
+        except Exception as exc:
+            await self._failed(exc)
+            raise
         # Reached only when the stream ran to its end. A call that is
         # cancelled part-way is not counted: its usage is not known.
         await self._after(stream.get())

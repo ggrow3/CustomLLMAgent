@@ -61,7 +61,30 @@ the server for a new one. The server listens on 127.0.0.1 only.
 The UI can pick the safety tier the server was started with or a stricter
 one. It cannot loosen a guard.
 
-UI components are [Quasar](https://quasar.dev) (MIT). Screenshots of the
+In a thread:
+
+- **Timeline**: filter by event type, node or text (the filter is part of the
+  URL). Click an event to open it in the **inspector**: for a model call, the
+  exact messages sent and the raw response; for a tool call, its arguments,
+  its result and a link to the full log when the result was truncated.
+- **Graph**: click a node to see that node's events.
+- **Checkpoints**: the files and state at each checkpoint, with **Rewind to
+  here** and **Fork from here**, and the tree of forks.
+- **Result**: one diff of everything the run changed; each hunk links to the
+  event that made it.
+- **Sandbox**: commands run in the container, with their output as it comes.
+
+Approvals show why the call was held. Keys: `a` approve, `r` reject, `e` edit,
+`j`/`k` next/previous; Enter does not approve. The **Inbox** lists approvals
+waiting in every thread; browser notifications are off until you enable them
+there.
+
+API keys and authorization headers are removed from model-call records before
+they are stored. Text that looks like one (`Authorization: ...`,
+`Bearer ...`) shows as `[removed]` in the inspector.
+
+UI components are [Quasar](https://quasar.dev) and
+[Vue Flow](https://vueflow.dev) (both MIT). Screenshots of the
 main views are in `tests/ui/screenshots/`.
 
 ## Safety tiers
@@ -84,7 +107,7 @@ no restrictions of its own on what the model may say.
 
 Everything a run produces is under `DATA_DIR` (default `./data`):
 
-- `agent.sqlite`: checkpoints, the event log, the thread registry
+- `agent.sqlite`: checkpoints, the event log, model-call records, the thread registry
 - `snapshots.git`: workspace snapshots for every thread
 - `<user>/workspaces/<thread>/`: the files a thread works on
 - `<user>/logs/<thread>/`: full tool outputs that were truncated
@@ -92,7 +115,7 @@ Everything a run produces is under `DATA_DIR` (default `./data`):
 
 ## What rewind does not undo
 
-`--rewind` puts a thread's state and workspace files back to a checkpoint and
+`--rewind` (or **Rewind to here** in the UI) puts a thread's state and workspace files back to a checkpoint and
 deletes files created after it. It does **not** undo:
 
 - **Ignored directories**: `.git`, `.venv`, `node_modules`, `__pycache__`
@@ -106,5 +129,5 @@ deletes files created after it. It does **not** undo:
 ## Checking a phase
 
 ```powershell
-powershell -File scripts/check.ps1 -Phase 3
+powershell -File scripts/check.ps1 -Phase 4
 ```

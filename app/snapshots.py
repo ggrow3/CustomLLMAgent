@@ -13,7 +13,9 @@ from __future__ import annotations
 import os
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
+from typing import Any
 
 from app.workspace import atomic_write_bytes, validate_id
 
@@ -46,8 +48,19 @@ def _git(repo: Path, *args: str, stdin: bytes | None = None, env: dict[str, str]
     return proc.stdout
 
 
+# Snapshots run in worker threads, and the server reads the repo from others:
+# the first use must create and configure it exactly once.
+_shadow_lock = threading.Lock()
+
+
 def ensure_shadow(data_dir: Path) -> Path:
     repo = shadow_repo(data_dir)
+    with _shadow_lock:
+        _create_shadow(repo)
+    return repo
+
+
+def _create_shadow(repo: Path) -> None:
     if not (repo / "HEAD").is_file():
         repo.mkdir(parents=True, exist_ok=True)
         subprocess.run(["git", "init", "--bare", "--quiet", str(repo)], check=True, capture_output=True)
@@ -61,7 +74,6 @@ def ensure_shadow(data_dir: Path) -> Path:
             ("commit.gpgsign", "false"),
         ):
             _git(repo, "config", key, value)
-    return repo
 
 
 def _walk(workspace: Path, ignore: tuple[str, ...]) -> list[str]:
@@ -192,3 +204,94 @@ def restore(
 
 def set_ref(data_dir: Path, thread_id: str, sha: str) -> None:
     _git(ensure_shadow(data_dir), "update-ref", thread_ref(thread_id), sha)
+
+
+# --- reading snapshots (the UI's checkpoint and result views) ----------------
+
+
+def files_at(data_dir: Path, sha: str) -> list[dict[str, Any]]:
+    """The files of a snapshot: path and size, sorted by path."""
+    out = _git(ensure_shadow(data_dir), "ls-tree", "-r", "-l", "-z", sha)
+    files = []
+    for entry in out.split(b"\0"):
+        if entry:
+            meta, path = entry.split(b"\t", 1)
+            size = meta.split()[3].decode()
+            files.append({"path": path.decode("utf-8"), "size": int(size) if size.isdigit() else 0})
+    return sorted(files, key=lambda f: f["path"])
+
+
+def read_file_at(data_dir: Path, sha: str, path: str) -> bytes:
+    """One file as it was in a snapshot."""
+    repo = ensure_shadow(data_dir)
+    blob = _tree_files(repo, sha).get(path)
+    if blob is None:
+        raise SnapshotError(f"no file {path!r} in that snapshot")
+    return _read_blobs(repo, [blob])[blob]
+
+
+def root_of(data_dir: Path, sha: str) -> str:
+    """The first snapshot in the history that leads to `sha`."""
+    return _git(ensure_shadow(data_dir), "rev-list", "--max-parents=0", sha).decode().split()[-1]
+
+
+def diff(data_dir: Path, old: str | None, new: str) -> list[dict[str, Any]]:
+    """What changed between two snapshots, as files with hunks."""
+    text = _git(
+        ensure_shadow(data_dir), "-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff",
+        "--no-renames", "-U3", old or EMPTY_TREE, new,
+    ).decode("utf-8", "replace")
+    return parse_diff(text)
+
+
+def parse_diff(text: str) -> list[dict[str, Any]]:
+    files: list[dict[str, Any]] = []
+    current_file: dict[str, Any] | None = None
+    hunk: dict[str, Any] | None = None
+    for line in text.splitlines():
+        if line.startswith("diff --git "):
+            # `diff --git a/<path> b/<path>`; without renames both paths are equal.
+            body = line[len("diff --git a/"):]
+            path = body[: (len(body) - 3) // 2]
+            current_file = {"path": path, "status": "modified", "binary": False, "hunks": [],
+                            "added": 0, "removed": 0}
+            files.append(current_file)
+            hunk = None
+        elif current_file is None:
+            continue
+        elif hunk is None and line.startswith("new file mode"):
+            current_file["status"] = "added"
+        elif hunk is None and line.startswith("deleted file mode"):
+            current_file["status"] = "deleted"
+        elif hunk is None and line.startswith("Binary files"):
+            current_file["binary"] = True
+        elif line.startswith("@@"):
+            new_part = line.split("+", 1)[1].split(" ", 1)[0]
+            start, _, count = new_part.partition(",")
+            hunk = {"header": line, "new_start": int(start), "new_count": int(count or 1), "lines": []}
+            current_file["hunks"].append(hunk)
+        elif hunk is not None and line[:1] in ("+", "-", " ", "\\"):
+            hunk["lines"].append(line)
+            if line.startswith("+"):
+                current_file["added"] += 1
+            elif line.startswith("-"):
+                current_file["removed"] += 1
+    return files
+
+
+def blame(data_dir: Path, sha: str, path: str) -> list[str]:
+    """For each line of a file in a snapshot, the snapshot that introduced it."""
+    out = _git(ensure_shadow(data_dir), "blame", "--porcelain", sha, "--", path).decode("utf-8", "replace")
+    commits: list[str] = []
+    for line in out.splitlines():
+        head = line.split(" ")
+        if len(head) >= 3 and len(head[0]) == 40 and head[1].isdigit() and head[2].isdigit():
+            commits.append(head[0])
+    return commits
+
+
+def last_change(data_dir: Path, old: str | None, new: str, path: str) -> str | None:
+    """The latest snapshot after `old`, up to `new`, that changed a path."""
+    span = f"{old}..{new}" if old else new
+    out = _git(ensure_shadow(data_dir), "log", "-1", "--format=%H", span, "--", path).decode().strip()
+    return out or None

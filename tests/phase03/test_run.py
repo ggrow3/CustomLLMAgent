@@ -382,7 +382,7 @@ async def test_p03_d10_limits_can_be_lowered_for_a_running_thread_and_raising_is
 
 
 def _comparable(events) -> list[tuple[str, dict[str, Any]]]:
-    drop = {"tool_call_id", "call", "sha", "cost"}
+    drop = {"tool_call_id", "call", "sha", "cost", "duration"}
     return [(e.type, {k: v for k, v in e.data.items() if k not in drop}) for e in events]
 
 

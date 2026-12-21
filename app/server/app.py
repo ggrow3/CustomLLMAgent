@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 
 from app.config import Endpoint, is_local_host, read_overrides, write_overrides
 from app.events import Event, format_cost
@@ -25,6 +25,12 @@ from app.runs import LimitRaised, RunManager, UsageError, effective_status, pend
 from app.safety import TIERS
 from app.server import health as health_checks
 from app.server.security import COOKIE, Security
+from app.snapshots import SnapshotError
+from app.snapshots import current as current_snapshot
+from app.snapshots import diff as snapshot_diff
+from app.snapshots import blame, files_at, last_change, read_file_at, root_of
+from app.timetravel import TimeTravelError, fork, list_checkpoints, rewind
+from app.tools.files import _LOG_NAME
 from app.workspace import validate_id
 
 UI_DIST = Path(__file__).resolve().parent.parent.parent / "ui" / "dist"
@@ -178,6 +184,7 @@ def create_app(
             "host": endpoint.host,
             "next": list(snapshot.next),
             "pending": [c for c in (calls or []) if c.get("needs_approval", True)],
+            "parent": info.parent,
             "parked_at_gate": bool(values.get("pending_call")) and not manager.active(thread_id),
             "limits": {"max_steps": limits.max_steps, "max_tool_retries": limits.max_tool_retries,
                        "max_cost_usd": limits.max_cost_usd},
@@ -316,6 +323,208 @@ def create_app(
             runtime.load_thread(info)
         accepted = await act(tighten_limits)(runtime, thread_id, await request.json())
         return {"ok": True, "accepted": accepted}
+
+    # --- inspector: call payloads and full tool logs -----------------------
+
+    @app.get("/api/threads/{thread_id}/calls/{call}")
+    async def call_payload(thread_id: str, call: str):
+        await find(thread_id)
+        payload = await runtime.bus.payload(thread_id, call)
+        if payload is None:
+            raise fail(404, "nothing was stored for this model call")
+        return payload
+
+    @app.get("/api/threads/{thread_id}/logs/{name}")
+    async def log(thread_id: str, name: str):
+        await find(thread_id)
+        target = runtime.paths(thread_id).logs / name
+        if not _LOG_NAME.match(name) or not target.is_file():
+            raise fail(404, f"no log {name!r}")
+        # Plain text, never HTML: a log is untrusted content.
+        return PlainTextResponse(target.read_bytes().decode("utf-8", "replace"))
+
+    # --- inbox: everything waiting on the user -----------------------------
+
+    @app.get("/api/inbox")
+    async def inbox():
+        items = []
+        for info in await runtime.threads.all(runtime.settings.user_id):
+            snapshot = await graph.aget_state(thread_config(info.thread_id))
+            if not snapshot.values or info.thread_id in manager.errors:
+                continue
+            if effective_status(snapshot.values, info.control, manager.active(info.thread_id)) != "awaiting_approval":
+                continue
+            sources = snapshot.values.get("taint_sources") or []
+            for index, call in enumerate(pending_calls(snapshot) or []):
+                if call.get("needs_approval", True):
+                    items.append({
+                        "thread_id": info.thread_id,
+                        "task": info.task or snapshot.values.get("task"),
+                        "kind": "approval",
+                        "index": index,
+                        "call": call,
+                        "taint_source": sources[0] if sources else None,
+                    })
+        return {"items": items, "count": len(items)}
+
+    # --- checkpoints, diffs, rewind, fork ----------------------------------
+
+    data_dir = runtime.settings.data_dir
+
+    async def checkpoint_rows(thread_id: str) -> list[dict[str, Any]]:
+        rows = await list_checkpoints(graph, thread_id)
+        for row in rows:
+            row["cost_text"] = format_cost(row["cost"])
+        return rows
+
+    @app.get("/api/threads/{thread_id}/checkpoints")
+    async def checkpoints(thread_id: str):
+        await find(thread_id)
+        return {"checkpoints": await checkpoint_rows(thread_id),
+                "spent": format_cost(await runtime.threads.spent(thread_id))}
+
+    async def checkpoint_row(thread_id: str, checkpoint_id: str) -> tuple[dict[str, Any], str | None]:
+        rows = await checkpoint_rows(thread_id)
+        for position, row in enumerate(rows):
+            if row["checkpoint_id"] == checkpoint_id:
+                # The snapshot before this one: the next older checkpoint with different files.
+                older = next((r["snapshot_sha"] for r in rows[position + 1:]
+                              if r["snapshot_sha"] and r["snapshot_sha"] != row["snapshot_sha"]), None)
+                return row, older
+        raise fail(404, f"no checkpoint {checkpoint_id!r} in this thread")
+
+    @app.get("/api/threads/{thread_id}/checkpoints/{checkpoint_id}")
+    async def checkpoint(thread_id: str, checkpoint_id: str):
+        await find(thread_id)
+        row, older = await checkpoint_row(thread_id, checkpoint_id)
+        state = await graph.aget_state(
+            {"configurable": {"thread_id": thread_id, "checkpoint_ns": "", "checkpoint_id": checkpoint_id}})
+        values = state.values
+        sha = row["snapshot_sha"]
+        files, changes = [], []
+        if sha:
+            files = await asyncio.to_thread(files_at, data_dir, sha)
+            if older:
+                changes = await asyncio.to_thread(snapshot_diff, data_dir, older, sha)
+        return {
+            **row,
+            "state": {
+                "status": values.get("status"),
+                "plan": values.get("plan"),
+                "result": values.get("result"),
+                "step_count": values.get("step_count", 0),
+                "tainted": bool(values.get("tainted_by_untrusted")),
+                "pending": bool(values.get("pending_call")),
+            },
+            "files": files,
+            "diff": changes,
+        }
+
+    @app.get("/api/threads/{thread_id}/checkpoints/{checkpoint_id}/file")
+    async def checkpoint_file(thread_id: str, checkpoint_id: str, path: str):
+        await find(thread_id)
+        row, _ = await checkpoint_row(thread_id, checkpoint_id)
+        if not row["snapshot_sha"]:
+            raise fail(404, "this checkpoint has no files")
+        try:
+            data = await asyncio.to_thread(read_file_at, data_dir, row["snapshot_sha"], path)
+        except SnapshotError as exc:
+            raise fail(404, str(exc)) from exc
+        if b"\0" in data[:8000]:
+            return PlainTextResponse(f"(binary file, {len(data)} bytes)")
+        return PlainTextResponse(data.decode("utf-8", "replace"))
+
+    @app.post("/api/threads/{thread_id}/rewind")
+    async def rewind_thread(thread_id: str, request: Request):
+        await find(thread_id)
+        if manager.active(thread_id):
+            raise fail(409, "stop the run before rewinding it")
+        body = await request.json()
+        try:
+            result = await rewind(runtime, graph, thread_id, str(body.get("checkpoint_id") or ""))
+        except TimeTravelError as exc:
+            raise fail(400, str(exc)) from exc
+        # A rewound thread waits for the user; it does not start by itself.
+        await runtime.threads.set_control(thread_id, "stopped")
+        return result
+
+    @app.post("/api/threads/{thread_id}/fork")
+    async def fork_thread(thread_id: str, request: Request):
+        await find(thread_id)
+        body = await request.json()
+        try:
+            result = await fork(runtime, graph, thread_id, str(body.get("checkpoint_id") or ""))
+        except TimeTravelError as exc:
+            raise fail(400, str(exc)) from exc
+        await runtime.threads.set_control(result["thread_id"], "stopped")
+        return {"thread_id": result["thread_id"], "checkpoint_id": result["checkpoint_id"]}
+
+    @app.get("/api/threads/{thread_id}/tree")
+    async def tree(thread_id: str):
+        """The thread's family: its root ancestor and every fork below it."""
+        await find(thread_id)
+        everyone = {t.thread_id: t for t in await runtime.threads.all(runtime.settings.user_id)}
+        top = thread_id
+        while everyone[top].parent in everyone:
+            top = everyone[top].parent
+        family, grew = [top], True
+        while grew:
+            more = [t for t in everyone.values() if t.parent in family and t.thread_id not in family]
+            family += [t.thread_id for t in more]
+            grew = bool(more)
+        return {"root": top, "threads": [
+            {"thread_id": t, "parent": everyone[t].parent, "parent_checkpoint": everyone[t].parent_checkpoint,
+             "task": everyone[t].task, "created": everyone[t].created}
+            for t in family
+        ]}
+
+    @app.get("/api/threads/{thread_id}/result")
+    async def result(thread_id: str):
+        """One combined diff of everything the run changed, each hunk linked to its event."""
+        info = await find(thread_id)
+        snapshot = await graph.aget_state(thread_config(thread_id))
+        # The thread's ref in the shadow repo moves the moment a snapshot is
+        # taken; the graph state follows when the node ends.
+        head = await asyncio.to_thread(current_snapshot, data_dir, thread_id) or snapshot.values.get("snapshot_sha")
+        if not head:
+            return {"files": [], "base": None, "head": None}
+        events = await runtime.bus.history(thread_id)
+        forked = next((e.data.get("sha") for e in events if e.type == "fork"), None)
+        base = forked if info.parent and forked else await asyncio.to_thread(root_of, data_dir, head)
+        files = await asyncio.to_thread(snapshot_diff, data_dir, base, head) if base != head else []
+
+        by_sha = {e.data.get("sha"): position for position, e in enumerate(events) if e.type == "snapshot"}
+
+        def event_for(sha: str | None, path: str) -> int | None:
+            """The event that made a change: the tool call behind the snapshot that recorded it."""
+            position = by_sha.get(sha)
+            if position is None:
+                return None
+            fallback = None
+            for earlier in reversed(events[:position]):
+                if earlier.type == "snapshot":
+                    break
+                if earlier.type != "tool_call":
+                    continue
+                args = earlier.data.get("args") or {}
+                if args.get("path") == path:
+                    return earlier.id
+                if fallback is None and earlier.data.get("tool") in ("run_shell", "run_tests"):
+                    fallback = earlier.id
+            return fallback or events[position].id
+
+        for changed in files:
+            path = changed["path"]
+            lines: list[str] = []
+            if changed["status"] != "deleted" and not changed["binary"]:
+                lines = await asyncio.to_thread(blame, data_dir, head, path)
+            latest = await asyncio.to_thread(last_change, data_dir, base, head, path)
+            for hunk in changed["hunks"]:
+                added = lines[hunk["new_start"] - 1: hunk["new_start"] - 1 + hunk["new_count"]]
+                made = [sha for sha in added if sha in by_sha]
+                hunk["event_id"] = event_for(max(made, key=lambda s: by_sha[s]) if made else latest, path)
+            changed["event_id"] = event_for(latest, path)
+        return {"files": files, "base": base, "head": head}
 
     # --- graph, health, settings -------------------------------------------
 

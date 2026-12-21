@@ -5,6 +5,7 @@ import { api } from '../api'
 // The graph comes from the compiled graph (get_graph()) and is rendered
 // once. The active node is shown by toggling classes on the rendered nodes.
 const props = defineProps<{ active: string | null; visited: string[] }>()
+const emit = defineEmits<{ select: [node: string] }>()
 const host = ref<HTMLElement | null>(null)
 const state = ref<'loading' | 'ready' | 'error'>('loading')
 const error = ref('')
@@ -24,6 +25,16 @@ function highlight(): void {
     el.classList.toggle('active', name === props.active)
     el.classList.toggle('visited', props.visited.includes(name))
     el.setAttribute('data-node', name)
+    if (!el.hasAttribute('tabindex')) {
+      // A node is a control: it filters the timeline to its events.
+      el.setAttribute('tabindex', '0')
+      el.setAttribute('role', 'button')
+      el.setAttribute('aria-label', `Show the timeline events of ${name}`)
+      el.addEventListener('click', () => emit('select', name))
+      el.addEventListener('keydown', (event) => {
+        if ((event as KeyboardEvent).key === 'Enter') emit('select', name)
+      })
+    }
   }
 }
 

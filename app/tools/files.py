@@ -39,6 +39,7 @@ class ToolDeps:
     limits: Limits
     emit: Emit
     sandbox: Any = None  # app.sandbox.Sandbox; shell commands run only there
+    emit_live: Any = None  # transient events: a command's output as it runs
     # Set by any tool that wrote files or ran a command (drives snapshots).
     changed: bool = False
     # Untrusted content that entered the thread during this node invocation.

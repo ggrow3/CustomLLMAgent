@@ -1,41 +1,55 @@
 <script setup lang="ts">
-import { reactive, ref } from 'vue'
-import { api, reasonText, type PendingCall } from '../api'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { gateReason, type PendingCall } from '../api'
+import { choiceFor, choiceLabel, choose, type Choice } from '../decisions'
 import type { ThreadHandle } from '../thread'
 
 const props = defineProps<{ handle: ThreadHandle }>()
-type Choice = { decision: 'approve' | 'reject' | 'edit'; args?: Record<string, unknown>; message?: string }
-const chosen = reactive<Record<string, Choice>>({})
 const editing = reactive<Record<string, string>>({})
 const rejecting = reactive<Record<string, string>>({})
 const error = ref('')
 const sending = ref(false)
+const current = ref(0)
 
-function label(choice: Choice | undefined): string {
-  return choice ? { approve: 'approved', reject: 'rejected', edit: 'edited' }[choice.decision] : ''
+const id = computed(() => props.handle.view.id)
+const calls = computed(() => props.handle.view.detail?.pending ?? [])
+const source = computed(() => props.handle.view.detail?.taint_sources?.[0] ?? null)
+
+watch(
+  () => calls.value.map((call) => call.tool_call_id).join(','),
+  () => {
+    current.value = 0
+  },
+)
+
+function move(step: number): void {
+  if (calls.value.length) current.value = (current.value + step + calls.value.length) % calls.value.length
 }
-function clear(record: Record<string, unknown>): void {
-  for (const key of Object.keys(record)) delete record[key]
+
+// After a decision, go to the next call that has none yet.
+function advance(): void {
+  const next = calls.value.findIndex((call) => !choiceFor(id.value, call.tool_call_id))
+  if (next >= 0) current.value = next
 }
 
 async function decide(call: PendingCall, choice: Choice): Promise<void> {
   error.value = ''
-  chosen[call.tool_call_id] = choice
   delete editing[call.tool_call_id]
   delete rejecting[call.tool_call_id]
-  const calls = props.handle.view.detail?.pending ?? []
-  if (!calls.every((c) => chosen[c.tool_call_id])) return // more calls in this request
   sending.value = true
   try {
-    const decisions = Object.fromEntries(calls.map((c) => [c.tool_call_id, chosen[c.tool_call_id]]))
-    await api(`/api/threads/${props.handle.view.id}/approve`, 'POST', { decisions })
-    await props.handle.refresh()
+    const sent = await choose(id.value, calls.value, call.tool_call_id, choice)
+    if (sent) await props.handle.refresh()
+    else advance()
   } catch (cause) {
     error.value = (cause as Error).message
   } finally {
-    clear(chosen)
     sending.value = false
   }
+}
+
+function startEdit(call: PendingCall): void {
+  editing[call.tool_call_id] = JSON.stringify(call.args, null, 2)
 }
 
 function saveEdit(call: PendingCall): void {
@@ -52,17 +66,72 @@ function saveEdit(call: PendingCall): void {
   }
   void decide(call, { decision: 'edit', args: args as Record<string, unknown> })
 }
+
+// A click that Enter produced on the focused button is not an approval.
+let lastKey = ''
+function approveClick(event: Event, call: PendingCall): void {
+  const byKeyboard = (event as MouseEvent).detail === 0 || (event as { qKeyEvent?: boolean }).qKeyEvent === true
+  if (byKeyboard && lastKey === 'Enter') return
+  void decide(call, { decision: 'approve' })
+}
+
+// Keyboard: a deliberate letter for each action. Enter never approves.
+function onKey(event: KeyboardEvent): void {
+  lastKey = event.key
+  const target = event.target as HTMLElement | null
+  if (event.ctrlKey || event.metaKey || event.altKey) return
+  if (target && (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable)) return
+  const call = calls.value[current.value]
+  if (!call || sending.value) return
+  switch (event.key) {
+    case 'a':
+      void decide(call, { decision: 'approve' })
+      break
+    case 'r':
+      rejecting[call.tool_call_id] = ''
+      break
+    case 'e':
+      startEdit(call)
+      break
+    case 'j':
+    case 'ArrowDown':
+      move(1)
+      break
+    case 'k':
+    case 'ArrowUp':
+      move(-1)
+      break
+    default:
+      return
+  }
+  event.preventDefault()
+}
+onMounted(() => window.addEventListener('keydown', onKey))
+onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
 </script>
 
 <template>
   <section class="approval" data-testid="approval-panel" aria-label="Approval needed">
-    <h2>Waiting on you</h2>
-    <div v-for="call in handle.view.detail?.pending ?? []" :key="call.tool_call_id" class="call"
-      data-testid="pending-call">
+    <div class="line" style="justify-content: space-between">
+      <h2 style="margin: 0">
+        Waiting on you
+        <span v-if="calls.length > 1" class="muted" data-testid="pending-count">· {{ calls.length }} items</span>
+      </h2>
+      <span class="keys muted" data-testid="approval-keys">
+        <kbd>a</kbd> approve · <kbd>r</kbd> reject · <kbd>e</kbd> edit · <kbd>j</kbd>/<kbd>k</kbd> next/previous
+      </span>
+    </div>
+    <div v-for="(call, index) in calls" :key="call.tool_call_id" class="call"
+      :class="{ current: index === current && calls.length > 1 }" data-testid="pending-call"
+      :data-current="index === current" @click="current = index">
       <div class="line">
         <b data-testid="pending-tool">{{ call.tool }}</b>
-        <span v-if="call.reasons.length" class="why" data-testid="pending-reason">{{ reasonText(call.reasons) }}</span>
-        <span v-if="chosen[call.tool_call_id]" class="muted">{{ label(chosen[call.tool_call_id]) }}</span>
+        <span v-if="call.reasons.length" class="why" data-testid="pending-reason">
+          {{ gateReason(call.reasons, source) }}
+        </span>
+        <q-badge v-if="choiceFor(id, call.tool_call_id)" outline data-testid="pending-choice">
+          {{ choiceLabel(choiceFor(id, call.tool_call_id)) }}
+        </q-badge>
       </div>
       <pre class="args" data-testid="pending-args">{{ JSON.stringify(call.args, null, 2) }}</pre>
       <template v-if="editing[call.tool_call_id] !== undefined">
@@ -75,8 +144,10 @@ function saveEdit(call: PendingCall): void {
         </div>
       </template>
       <template v-else-if="rejecting[call.tool_call_id] !== undefined">
-        <q-input v-model="rejecting[call.tool_call_id]" outlined dense label="Reason for the model (optional)"
-          data-testid="reject-reason" />
+        <q-input v-model="rejecting[call.tool_call_id]" outlined dense autofocus
+          label="Reason for the model (optional)" data-testid="reject-reason"
+          @keydown.enter.prevent="decide(call, { decision: 'reject', message: rejecting[call.tool_call_id] })"
+          @keydown.esc="delete rejecting[call.tool_call_id]" />
         <div class="actions">
           <q-btn color="negative" unelevated no-caps dense padding="xs md" label="Reject" :disable="sending"
             data-testid="reject-confirm"
@@ -85,10 +156,11 @@ function saveEdit(call: PendingCall): void {
         </div>
       </template>
       <div v-else class="actions">
+        <!-- Enter on the focused button does nothing: approving takes a click or the "a" key. -->
         <q-btn color="primary" unelevated no-caps dense padding="xs md" icon="check" label="Approve"
-          :disable="sending" data-testid="approve" @click="decide(call, { decision: 'approve' })" />
+          :disable="sending" data-testid="approve" @click="approveClick($event, call)" />
         <q-btn outline no-caps dense padding="xs md" label="Edit" :disable="sending" data-testid="edit"
-          @click="editing[call.tool_call_id] = JSON.stringify(call.args, null, 2)" />
+          @click="startEdit(call)" />
         <q-btn outline color="negative" no-caps dense padding="xs md" label="Reject" :disable="sending"
           data-testid="reject" @click="rejecting[call.tool_call_id] = ''" />
       </div>

@@ -167,3 +167,50 @@ a:focus-visible, button:focus-visible, input[type='radio']:focus-visible { outli
 .approval .args { background: var(--ground); border: 1px solid var(--line); border-radius: 6px;
   padding: 0.5rem 0.65rem; margin-top: 0.4rem; max-height: 220px; overflow: auto; }
 .full-width { width: 100%; }
+
+/* --- Phase 4: inspector, filters, approvals queue, checkpoints, results --- */
+.filters { display: flex; gap: 0.5rem; align-items: center; padding: 0.5rem 0.9rem; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+.filters .filter { width: 11rem; }
+.filters .filter.grow { flex: 1; min-width: 12rem; }
+.tl-wrap { display: flex; flex-direction: column; min-height: 0; }
+.tl-wrap .timeline { flex: 1; min-height: 0; }
+.ev { cursor: pointer; }
+.ev.selected { background: var(--panel); box-shadow: inset 3px 0 0 var(--accent); }
+.ev:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.approval .call { border-left: 3px solid transparent; padding-left: 0.5rem; }
+.approval .call.current { border-left-color: var(--accent); }
+.approval .why { color: var(--muted); }
+kbd { border: 1px solid var(--line); border-radius: 3px; padding: 0 0.3rem; font-family: ui-monospace, Consolas, monospace; font-size: 0.85em; background: var(--ground); }
+.inspector h3, .pane h3 { font-size: 0.85rem; margin: 0.8rem 0 0.3rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+.inspector pre.text, .pane pre.text, .log-card pre.text { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0.2rem 0 0; font-family: ui-monospace, Consolas, monospace; font-size: 0.8rem; max-height: 22rem; overflow: auto; background: var(--ground); border: 1px solid var(--line); border-radius: 4px; padding: 0.4rem 0.5rem; }
+.msg { border: 1px solid var(--line); border-radius: 4px; margin-bottom: 0.4rem; }
+.msg-kind { padding: 0.2rem 0.5rem; background: var(--panel); border-bottom: 1px solid var(--line); font-size: 0.8rem; color: var(--muted); }
+.part { padding: 0.35rem 0.5rem; }
+.part[data-untrusted="true"] { background: var(--warn-bg); }
+.log-card { width: 60rem; max-width: 92vw; }
+.log-card pre.text { max-height: 70vh; }
+.pane { padding: 0.9rem; overflow: auto; min-height: 0; }
+.add { color: #1a7f37; }
+.del { color: #b42318; }
+body.body--dark .add { color: #56d364; }
+body.body--dark .del { color: #ff7b72; }
+.file-list { margin: 0.4rem 0 0.8rem; max-width: 46rem; }
+.diff-file { border: 1px solid var(--line); border-radius: 4px; margin-bottom: 0.8rem; overflow: hidden; }
+.diff-head { display: flex; gap: 0.6rem; align-items: center; padding: 0.35rem 0.7rem; background: var(--panel); border-bottom: 1px solid var(--line); }
+.hunk-head { display: flex; justify-content: space-between; align-items: center; padding: 0.15rem 0.7rem; background: var(--ground); border-bottom: 1px solid var(--line); font-size: 0.8rem; }
+.diff pre.lines { margin: 0; font-family: ui-monospace, Consolas, monospace; font-size: 0.8rem; overflow-x: auto; }
+.diff pre.lines span { display: block; padding: 0 0.7rem; white-space: pre; }
+.diff pre.lines span.add { background: rgba(46, 160, 67, 0.15); color: inherit; }
+.diff pre.lines span.del { background: rgba(248, 81, 73, 0.15); color: inherit; }
+.cp-layout { display: grid; grid-template-columns: minmax(16rem, 22rem) 1fr; gap: 1rem; align-items: start; }
+.cp-list { max-height: 26rem; overflow: auto; }
+.tree { height: 9rem; border: 1px solid var(--line); border-radius: 4px; }
+.tree .vue-flow__node { font-family: ui-monospace, Consolas, monospace; font-size: 0.75rem; width: 190px; cursor: pointer; background: var(--ground); color: var(--fg); border-color: var(--line); }
+.tree .vue-flow__node.tree-current { border-color: var(--accent); border-width: 2px; }
+.shell-run { margin-bottom: 0.9rem; }
+.shell-run .prompt { font-weight: 600; }
+.inbox pre.args { margin: 0.3rem 0 0; font-size: 0.8rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+.inner.wide { max-width: 60rem; }
+.pane dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.2rem 0.9rem; margin: 0.2rem 0 0.6rem; }
+.pane dt { color: var(--muted); }
+.pane dd { margin: 0; }

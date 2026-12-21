@@ -30,9 +30,12 @@ EventType = Literal[
     "fork",
     "run_end",
     "control",
+    "model_error",
     # Transient (never persisted, id 0): live model output.
     "model_start",
     "model_delta",
+    "shell_start",
+    "shell_output",
 ]
 
 
@@ -59,6 +62,18 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS events_dedup
     ON events (thread_id, dedup_key) WHERE dedup_key IS NOT NULL;
+-- What each model call sent and received (A4). Secrets are removed before a
+-- row is written; see app/redact.py.
+CREATE TABLE IF NOT EXISTS payloads (
+    thread_id TEXT NOT NULL,
+    call      TEXT NOT NULL,
+    ts        REAL NOT NULL,
+    duration  REAL,
+    request   TEXT NOT NULL,
+    response  TEXT,
+    error     TEXT,
+    PRIMARY KEY (thread_id, call)
+);
 """
 
 
@@ -153,6 +168,32 @@ class EventBus:
                 await result
         return event
 
+    async def save_payload(
+        self, thread_id: str, call: str, *, request: Any, response: Any = None,
+        error: str | None = None, duration: float | None = None,
+    ) -> None:
+        """Store what one model call sent and received. The caller has scrubbed it."""
+        assert self._db is not None, "EventBus is not open"
+        async with self._lock:
+            await self._db.execute(
+                "INSERT OR REPLACE INTO payloads VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (thread_id, call, time.time(), duration, json.dumps(request),
+                 json.dumps(response) if response is not None else None, error),
+            )
+            await self._db.commit()
+
+    async def payload(self, thread_id: str, call: str) -> dict[str, Any] | None:
+        assert self._db is not None, "EventBus is not open"
+        cur = await self._db.execute(
+            "SELECT ts, duration, request, response, error FROM payloads WHERE thread_id = ? AND call = ?",
+            (thread_id, call),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            return None
+        return {"call": call, "ts": row[0], "duration": row[1], "request": json.loads(row[2]),
+                "response": json.loads(row[3]) if row[3] else None, "error": row[4]}
+
     async def history(self, thread_id: str, after_id: int = 0) -> list[Event]:
         assert self._db is not None, "EventBus is not open"
         cur = await self._db.execute(
@@ -231,6 +272,8 @@ def format_event(event: Event) -> str:
             return f"[rewind] to checkpoint {d.get('checkpoint_id')} (files at {str(d.get('sha'))[:12]})"
         case "fork":
             return f"[fork] from thread {d.get('parent')} checkpoint {d.get('checkpoint_id')}"
+        case "model_error":
+            return f"[model] {d.get('role')} model={d.get('model')} failed: {d.get('error')}"
         case "control":
             return f"[control] {d.get('action')}" + (f" {d.get('detail')}" if d.get("detail") else "")
         case "taint":

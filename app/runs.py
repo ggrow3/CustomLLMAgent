@@ -19,6 +19,7 @@ from typing import Any, Awaitable, Callable
 
 from langgraph.types import Command
 
+from app.redact import scrub_text
 from app.graphs.coding import Runtime, validate_decisions
 from app.snapshots import snapshot as take_snapshot
 from app.state import initial_state
@@ -277,7 +278,9 @@ class RunManager:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - reported to the UI, never lost
-                self.errors[thread_id] = f"{type(exc).__name__}: {exc}"
+                # A provider's error can echo the request back, key included.
+                self.errors[thread_id] = scrub_text(
+                    f"{type(exc).__name__}: {exc}", [self.runtime.settings.endpoint.api_key])
                 await self.runtime.bus.emit(
                     thread_id, "run_end",
                     {"status": "failed", "error": self.errors[thread_id], "steps": 0,

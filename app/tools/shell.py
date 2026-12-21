@@ -21,7 +21,14 @@ async def run_shell(ctx: RunContext[ToolDeps], command: str, network: bool = Fal
     deps = ctx.deps
     await deps.emit("tool_call", {"tool": "run_shell", "args": {"command": command, "network": network}})
     assert deps.sandbox is not None, "no sandbox configured"
-    result = await deps.sandbox.run(command, deps.workspace, network=network)
+    on_output = None
+    if deps.emit_live is not None:
+        await deps.emit_live("shell_start", {"tool": "run_shell", "command": command, "network": network})
+
+        async def on_output(text: str) -> None:
+            await deps.emit_live("shell_output", {"text": text})
+
+    result = await deps.sandbox.run(command, deps.workspace, network=network, on_output=on_output)
     deps.changed = True
     output = f"exit code: {result.exit_code}\n{result.output}"
     if network:

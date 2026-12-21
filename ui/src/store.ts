@@ -1,6 +1,6 @@
-import { reactive } from 'vue'
+import { reactive, watch } from 'vue'
 import { Dark } from 'quasar'
-import { api, ApiError, openSession, type ThreadSummary } from './api'
+import { api, ApiError, openSession, type InboxItem, type ThreadSummary } from './api'
 
 type Theme = 'light' | 'dark'
 
@@ -12,7 +12,36 @@ export const store = reactive({
   threadsLoading: true,
   theme: 'light' as Theme,
   inspectorOpen: true,
+  inbox: [] as InboxItem[],
+  // Browser notifications are off until the user turns them on with a click.
+  notify: false,
 })
+
+// The tab title carries the number of items waiting on the user.
+watch(
+  () => store.inbox.length,
+  (count, before) => {
+    document.title = count ? `(${count}) Agent` : 'Agent'
+    if (count > (before ?? 0) && store.notify && 'Notification' in window && Notification.permission === 'granted') {
+      const newest = store.inbox[store.inbox.length - 1]
+      new Notification('Agent: approval needed', { body: `${newest.call.tool} in "${newest.task ?? newest.thread_id}"` })
+    }
+  },
+)
+
+// Only ever called from a click.
+export async function enableNotifications(): Promise<string> {
+  if (!('Notification' in window)) return 'This browser has no notifications.'
+  const answer = await Notification.requestPermission()
+  store.notify = answer === 'granted'
+  localStorage.setItem('notify', store.notify ? 'on' : 'off')
+  return store.notify ? '' : 'The browser did not allow notifications.'
+}
+
+export function disableNotifications(): void {
+  store.notify = false
+  localStorage.setItem('notify', 'off')
+}
 
 function systemTheme(): Theme {
   return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
@@ -39,6 +68,8 @@ export async function start(): Promise<void> {
     store.signedOut = error instanceof ApiError && error.status === 401
     if (!store.signedOut) store.threadsError = (error as Error).message
   }
+  store.notify = localStorage.getItem('notify') === 'on' && 'Notification' in window &&
+    Notification.permission === 'granted'
   store.ready = true
   if (!store.signedOut) {
     await refreshThreads()
@@ -48,8 +79,12 @@ export async function start(): Promise<void> {
 
 export async function refreshThreads(): Promise<void> {
   try {
-    const data = await api<{ threads: ThreadSummary[] }>('/api/threads')
+    const [data, inbox] = await Promise.all([
+      api<{ threads: ThreadSummary[] }>('/api/threads'),
+      api<{ items: InboxItem[] }>('/api/inbox'),
+    ])
     store.threads = data.threads
+    store.inbox = inbox.items
     store.threadsError = ''
   } catch (error) {
     store.threadsError = (error as Error).message

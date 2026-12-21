@@ -8,6 +8,7 @@ import App from './App.vue'
 import HomePage from './pages/HomePage.vue'
 import NewRunPage from './pages/NewRunPage.vue'
 import HealthPage from './pages/HealthPage.vue'
+import InboxPage from './pages/InboxPage.vue'
 import SettingsPage from './pages/SettingsPage.vue'
 import ThreadPage from './pages/ThreadPage.vue'
 import { initTheme, start } from './store'
@@ -18,6 +19,7 @@ const router = createRouter({
     { path: '/', component: HomePage },
     { path: '/new', component: NewRunPage },
     { path: '/health', component: HealthPage },
+    { path: '/inbox', component: InboxPage },
     { path: '/settings', component: SettingsPage },
     { path: '/threads/:id', component: ThreadPage, props: true },
     { path: '/:rest(.*)', redirect: '/' },

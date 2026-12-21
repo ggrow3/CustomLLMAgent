@@ -8,10 +8,12 @@ the thread's workspace. Nothing here ever runs a command on the host.
 from __future__ import annotations
 
 import asyncio
+import codecs
 import os
 import uuid
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
+from typing import Awaitable, Callable
 
 DEFAULT_IMAGE = "agent-sandbox:latest"
 MOUNT_POINT = "/workspace"
@@ -123,8 +125,10 @@ class Sandbox:
             self._ready = True
 
     async def run(
-        self, command: str, workspace: Path, *, network: bool = False, timeout: float | None = None
+        self, command: str, workspace: Path, *, network: bool = False, timeout: float | None = None,
+        on_output: Callable[[str], Awaitable[None]] | None = None,
     ) -> SandboxResult:
+        """Run one command. `on_output` receives the output as it is produced."""
         await self.ensure_image()
         workspace.mkdir(parents=True, exist_ok=True)
         name = f"agent-sbx-{uuid.uuid4().hex[:12]}"
@@ -134,14 +138,30 @@ class Sandbox:
             *args, stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
         )
+        pieces: list[str] = []
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+
+        async def read() -> None:
+            assert proc.stdout is not None
+            while True:
+                chunk = await proc.stdout.read(4096)
+                text = decoder.decode(chunk, final=not chunk)
+                if text:
+                    pieces.append(text)
+                    if on_output is not None:
+                        await on_output(text)
+                if not chunk:
+                    break
+            await proc.wait()
+
         try:
-            out, _ = await asyncio.wait_for(proc.communicate(), limit)
+            await asyncio.wait_for(read(), limit)
         except asyncio.TimeoutError:
             await _exec("docker", "kill", name, timeout=30)
-            out, _ = await proc.communicate()
-            text = out.decode("utf-8", "replace")
-            return SandboxResult(124, text + f"\n[command stopped after {limit:g} seconds]", timed_out=True)
+            await proc.wait()
+            return SandboxResult(124, "".join(pieces) + f"\n[command stopped after {limit:g} seconds]",
+                                 timed_out=True)
         except asyncio.CancelledError:
             await asyncio.shield(_exec("docker", "kill", name, timeout=30))
             raise
-        return SandboxResult(proc.returncode or 0, out.decode("utf-8", "replace"))
+        return SandboxResult(proc.returncode or 0, "".join(pieces))

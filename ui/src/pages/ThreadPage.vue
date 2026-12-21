@@ -2,6 +2,9 @@
 import { computed, onBeforeUnmount, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import ApprovalPanel from '../components/ApprovalPanel.vue'
+import CheckpointsTab from '../components/CheckpointsTab.vue'
+import ResultTab from '../components/ResultTab.vue'
+import SandboxTab from '../components/SandboxTab.vue'
 import GraphView from '../components/GraphView.vue'
 import Inspector from '../components/Inspector.vue'
 import Timeline from '../components/Timeline.vue'
@@ -20,11 +23,22 @@ onBeforeUnmount(() => {
   if (current.value === handle) current.value = null
 })
 
-const tab = computed(() => (route.query.tab === 'graph' ? 'graph' : 'timeline'))
+const TABS = ['timeline', 'graph', 'checkpoints', 'result', 'sandbox']
+const tab = computed(() => {
+  const name = typeof route.query.tab === 'string' ? route.query.tab : ''
+  return TABS.includes(name) ? name : 'timeline'
+})
 const graphMounted = ref(tab.value === 'graph')
-function show(name: string): void {
+// The tab is part of the URL; the timeline's filters stay in it across tabs.
+function show(name: string, extra: Record<string, string> = {}): void {
   if (name === 'graph') graphMounted.value = true
-  void router.replace({ query: name === 'timeline' ? {} : { tab: name } })
+  const query: Record<string, any> = { ...route.query, ...extra, tab: name }
+  if (name === 'timeline') delete query.tab
+  void router.replace({ query })
+}
+// Clicking a graph node shows that node's events in the timeline.
+function filterNode(name: string): void {
+  show('timeline', { node: name })
 }
 const visited = computed(() => view.events.filter((e) => e.type === 'node').map((e) => e.data.name as string))
 </script>
@@ -50,6 +64,9 @@ const visited = computed(() => view.events.filter((e) => e.type === 'node').map(
           @update:model-value="show">
           <q-tab name="timeline" label="Timeline" data-testid="tab-timeline" />
           <q-tab name="graph" label="Graph" data-testid="tab-graph" />
+          <q-tab name="checkpoints" label="Checkpoints" data-testid="tab-checkpoints" />
+          <q-tab name="result" label="Result" data-testid="tab-result" />
+          <q-tab name="sandbox" label="Sandbox" data-testid="tab-sandbox" />
         </q-tabs>
         <q-space />
         <q-btn flat no-caps dense padding="xs sm" :aria-expanded="store.inspectorOpen"
@@ -60,7 +77,11 @@ const visited = computed(() => view.events.filter((e) => e.type === 'node').map(
       <div class="tabbody">
         <Timeline v-show="tab === 'timeline'" :view="view" />
         <!-- Kept mounted once opened, so the graph is rendered a single time. -->
-        <GraphView v-if="graphMounted" v-show="tab === 'graph'" :active="view.activeNode" :visited="visited" />
+        <GraphView v-if="graphMounted" v-show="tab === 'graph'" :active="view.activeNode" :visited="visited"
+          @select="filterNode" />
+        <CheckpointsTab v-if="tab === 'checkpoints'" :handle="handle" />
+        <ResultTab v-if="tab === 'result'" :view="view" />
+        <SandboxTab v-if="tab === 'sandbox'" :view="view" />
       </div>
     </section>
     <Inspector v-if="store.inspectorOpen" :handle="handle" />

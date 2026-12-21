@@ -1,11 +1,15 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
-import { formatCallCost, reasonText, type AgentEvent } from '../api'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { formatCallCost, gateReason, type AgentEvent } from '../api'
 import type { ThreadView } from '../thread'
 
 const props = defineProps<{ view: ThreadView }>()
+const route = useRoute()
+const router = useRouter()
 const box = ref<HTMLElement | null>(null)
 const following = ref(true)
+const collapsed = reactive(new Set<number>()) // ids of node events whose entries are hidden
 
 // Everything shown here is plain text: model output and tool content are
 // untrusted and are never rendered as HTML.
@@ -18,6 +22,8 @@ function title(event: AgentEvent): string {
       return d.name
     case 'model_call':
       return `${d.role} · ${d.model}`
+    case 'model_error':
+      return `${d.role} · ${d.model} failed`
     case 'tool_call':
       return d.tool
     case 'tool_result':
@@ -35,9 +41,9 @@ function title(event: AgentEvent): string {
     case 'run_end':
       return `Run ended: ${d.status}`
     case 'rewind':
-      return 'Rewound'
+      return `Rewound to checkpoint ${String(d.checkpoint_id).slice(0, 13)}`
     case 'fork':
-      return 'Forked'
+      return `Forked from thread ${d.parent}`
     default:
       return event.type
   }
@@ -45,7 +51,8 @@ function title(event: AgentEvent): string {
 function sub(event: AgentEvent): string {
   const d = event.data
   if (event.type === 'model_call') return `${d.tokens_in} in / ${d.tokens_out} out · ${formatCallCost(d)}`
-  if (event.type === 'approval_request') return reasonText(d.reasons)
+  if (event.type === 'model_error') return d.error ?? ''
+  if (event.type === 'approval_request') return gateReason(d.reasons, props.view.detail?.taint_sources?.[0])
   if (event.type === 'run_end' && d.error) return d.error
   return ''
 }
@@ -57,10 +64,63 @@ function body(event: AgentEvent): string {
   return ''
 }
 const LABELS: Record<string, string> = {
-  run_start: 'run', run_end: 'run', node: 'node', model_call: 'model', tool_call: 'tool', tool_result: 'result',
-  approval_request: 'approval', approval_decision: 'approval', taint: 'taint', snapshot: 'snapshot',
-  control: 'control', rewind: 'rewind', fork: 'fork',
+  run_start: 'run', run_end: 'run', node: 'node', model_call: 'model', model_error: 'model', tool_call: 'tool',
+  tool_result: 'result', approval_request: 'approval', approval_decision: 'approval', taint: 'taint',
+  snapshot: 'snapshot', control: 'control', rewind: 'rewind', fork: 'fork',
 }
+
+// --- filters, kept in the URL ---------------------------------------------
+const filterType = computed(() => (typeof route.query.type === 'string' ? route.query.type : ''))
+const filterNode = computed(() => (typeof route.query.node === 'string' ? route.query.node : ''))
+const filterText = computed(() => (typeof route.query.q === 'string' ? route.query.q : ''))
+const selected = computed(() => Number(route.query.event) || 0)
+
+function setQuery(change: Record<string, string | undefined>): void {
+  const query = { ...route.query, ...change }
+  for (const key of Object.keys(query)) if (!query[key]) delete query[key]
+  void router.replace({ query })
+}
+
+interface Row {
+  event: AgentEvent
+  node: string
+  nodeEvent: number
+}
+// Each event with the node it happened under.
+const rows = computed<Row[]>(() => {
+  let node = ''
+  let nodeEvent = 0
+  return props.view.events.map((event) => {
+    if (event.type === 'node') {
+      node = event.data.name
+      nodeEvent = event.id
+    }
+    return { event, node, nodeEvent }
+  })
+})
+const typeOptions = computed(() => [...new Set(props.view.events.map((e) => e.type))].sort())
+const nodeOptions = computed(() => [...new Set(rows.value.map((r) => r.node).filter(Boolean))])
+const filtering = computed(() => !!(filterType.value || filterNode.value || filterText.value))
+const shown = computed(() => {
+  const needle = filterText.value.toLowerCase()
+  return rows.value.filter(({ event, node, nodeEvent }) => {
+    if (filterType.value && event.type !== filterType.value) return false
+    if (filterNode.value && node !== filterNode.value) return false
+    if (needle && !(title(event) + ' ' + JSON.stringify(event.data)).toLowerCase().includes(needle)) return false
+    if (event.type !== 'node' && collapsed.has(nodeEvent)) return false
+    return true
+  })
+})
+function toggle(id: number): void {
+  if (collapsed.has(id)) collapsed.delete(id)
+  else collapsed.add(id)
+}
+function collapseAll(): void {
+  const nodes = rows.value.filter((r) => r.event.type === 'node').map((r) => r.event.id)
+  if (nodes.every((id) => collapsed.has(id))) collapsed.clear()
+  else nodes.forEach((id) => collapsed.add(id))
+}
+
 const liveText = computed(() => (props.view.liveCall ? props.view.live[props.view.liveCall] ?? '' : null))
 
 function onScroll(): void {
@@ -76,39 +136,77 @@ function jump(): void {
 watch(
   () => [props.view.events.length, liveText.value],
   async () => {
-    if (!following.value) return
+    if (!following.value || selected.value) return
     await nextTick()
     const el = box.value
     if (el) el.scrollTop = el.scrollHeight
   },
 )
-onMounted(jump)
+// A selected event (from a click, or a link in the Result tab) is brought into view.
+async function reveal(): Promise<void> {
+  if (!selected.value) return
+  await nextTick()
+  const el = box.value?.querySelector(`[data-id="${selected.value}"]`)
+  if (el) {
+    following.value = false
+    el.scrollIntoView({ block: 'nearest' })
+  }
+}
+watch(() => [selected.value, props.view.events.length > 0], reveal)
+onMounted(() => (selected.value ? reveal() : jump()))
 </script>
 
 <template>
   <div class="tl-wrap">
-  <div ref="box" class="timeline" data-testid="timeline" @scroll="onScroll">
-    <div v-if="!view.events.length && liveText === null" class="state" data-testid="timeline-empty">
-      {{ view.connected ? 'No events yet.' : 'Connecting to the event stream…' }}
+    <div class="filters" data-testid="timeline-filters">
+      <q-select :model-value="filterType || null" :options="typeOptions" label="Event type" dense outlined
+        clearable options-dense class="filter" data-testid="filter-type"
+        @update:model-value="setQuery({ type: $event ?? undefined })" />
+      <q-select :model-value="filterNode || null" :options="nodeOptions" label="Node" dense outlined clearable
+        options-dense class="filter" data-testid="filter-node"
+        @update:model-value="setQuery({ node: $event ?? undefined })" />
+      <q-input :model-value="filterText" label="Search events" dense outlined clearable debounce="150"
+        class="filter grow" data-testid="filter-text"
+        @update:model-value="setQuery({ q: $event ? String($event) : undefined })" />
+      <q-btn flat no-caps dense padding="xs sm" label="Collapse nodes" data-testid="collapse-all"
+        @click="collapseAll" />
+      <span v-if="filtering" class="muted" data-testid="filter-count">
+        {{ shown.length }} of {{ view.events.length }}
+      </span>
     </div>
-    <div v-for="event in view.events" :key="event.id" class="ev" :class="event.type"
-      data-testid="event" :data-type="event.type" :data-id="event.id">
-      <div class="kind">{{ LABELS[event.type] ?? event.type }}</div>
-      <div class="body">
-        <div>{{ title(event) }}</div>
-        <div v-if="sub(event)" class="sub">{{ sub(event) }}</div>
-        <pre v-if="body(event)" class="text" data-testid="event-text">{{ body(event) }}</pre>
+    <div ref="box" class="timeline" data-testid="timeline" @scroll="onScroll">
+      <div v-if="!view.events.length && liveText === null" class="state" data-testid="timeline-empty">
+        {{ view.connected ? 'No events yet.' : 'Connecting to the event stream…' }}
+      </div>
+      <div v-else-if="!shown.length && filtering" class="state" data-testid="timeline-no-match">
+        No events match the filter.
+      </div>
+      <div v-for="{ event } in shown" :key="event.id" class="ev" :class="[event.type, { selected: event.id === selected }]"
+        role="button" tabindex="0" :aria-pressed="event.id === selected"
+        data-testid="event" :data-type="event.type" :data-id="event.id"
+        @click="setQuery({ event: String(event.id) })" @keydown.enter="setQuery({ event: String(event.id) })">
+        <div class="kind">
+          <q-btn v-if="event.type === 'node'" flat round dense size="xs"
+            :icon="collapsed.has(event.id) ? 'chevron_right' : 'expand_more'"
+            :aria-label="collapsed.has(event.id) ? 'Show events under this node' : 'Hide events under this node'"
+            data-testid="collapse-node" @click.stop="toggle(event.id)" />
+          {{ LABELS[event.type] ?? event.type }}
+        </div>
+        <div class="body">
+          <div>{{ title(event) }}</div>
+          <div v-if="sub(event)" class="sub">{{ sub(event) }}</div>
+          <pre v-if="body(event)" class="text" data-testid="event-text">{{ body(event) }}</pre>
+        </div>
+      </div>
+      <div v-if="liveText !== null && !filtering" class="ev live" data-testid="live-call">
+        <div class="kind">model</div>
+        <div class="body">
+          <div>{{ view.liveRole }} · generating</div>
+          <pre class="text" data-testid="live-text">{{ liveText }}<span class="caret" aria-hidden="true" /></pre>
+        </div>
       </div>
     </div>
-    <div v-if="liveText !== null" class="ev live" data-testid="live-call">
-      <div class="kind">model</div>
-      <div class="body">
-        <div>{{ view.liveRole }} · generating</div>
-        <pre class="text" data-testid="live-text">{{ liveText }}<span class="caret" aria-hidden="true" /></pre>
-      </div>
-    </div>
-  </div>
-  <q-btn v-if="!following" class="jump" color="primary" unelevated rounded no-caps dense padding="xs md"
-    icon="arrow_downward" label="Jump to latest" data-testid="jump-latest" @click="jump" />
+    <q-btn v-if="!following" class="jump" color="primary" unelevated rounded no-caps dense padding="xs md"
+      icon="arrow_downward" label="Jump to latest" data-testid="jump-latest" @click="jump" />
   </div>
 </template>

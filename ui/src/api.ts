@@ -39,6 +39,7 @@ export interface ThreadDetail extends ThreadSummary {
   next: string[]
   pending: PendingCall[]
   limits: { max_steps: number; max_tool_retries: number; max_cost_usd: number | null }
+  parent: string | null
   steps: number
   result: string | null
   error: string | null
@@ -148,4 +149,62 @@ const REASONS: Record<string, string> = {
 // Why a call was gated, in words.
 export function reasonText(reasons: string[] | null | undefined): string {
   return (reasons ?? []).map((reason) => REASONS[reason] ?? reason).join('; ')
+}
+
+export interface TaintSource {
+  kind: string
+  ref: string
+  at?: number
+}
+
+export interface InboxItem {
+  thread_id: string
+  task: string | null
+  kind: string
+  index: number
+  call: PendingCall
+  taint_source: TaintSource | null
+}
+
+export interface DiffHunk {
+  header: string
+  new_start: number
+  new_count: number
+  lines: string[]
+  event_id?: number | null
+}
+
+export interface DiffFile {
+  path: string
+  status: string
+  binary: boolean
+  added: number
+  removed: number
+  hunks: DiffHunk[]
+  event_id?: number | null
+}
+
+// Why a call was gated, with the first taint source and when it entered.
+export function gateReason(reasons: string[] | null | undefined, source: TaintSource | null | undefined): string {
+  let text = reasonText(reasons)
+  if ((reasons ?? []).includes('taint') && source) {
+    const when = source.at ? ' at ' + new Date(source.at * 1000).toLocaleString() : ''
+    text += ` (first source: ${source.kind} ${source.ref}${when})`
+  }
+  return text
+}
+
+export async function apiText(path: string): Promise<string> {
+  const response = await fetch(path, { credentials: 'same-origin' })
+  const text = await response.text()
+  if (!response.ok) {
+    let message = `The request failed (HTTP ${response.status}).`
+    try {
+      message = JSON.parse(text).error || message
+    } catch {
+      /* not JSON */
+    }
+    throw new ApiError(message, response.status)
+  }
+  return text
 }

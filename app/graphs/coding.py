@@ -174,7 +174,15 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
         async def emit_live(type_: str, data: dict[str, Any]) -> None:
             await bus.publish(thread_id, type_, data)  # type: ignore[arg-type]
 
+        async def emit_error(data: dict[str, Any]) -> None:
+            await bus.emit(thread_id, "model_error", data)
+
+        async def store(call: str, fields: dict[str, Any]) -> None:
+            await bus.save_payload(thread_id, call, **fields)
+
         return Budget(
+            emit_error=emit_error,
+            store=store,
             endpoint=runtime.settings.endpoint,
             limits_fn=lambda: runtime.limits_for(thread_id),
             emit_live=emit_live,
@@ -228,8 +236,12 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
         async def emit(type_: str, data: dict[str, Any]) -> None:
             await bus.emit(thread_id, type_, data)  # type: ignore[arg-type]
 
+        async def live(type_: str, data: dict[str, Any]) -> None:
+            await bus.publish(thread_id, type_, data)  # type: ignore[arg-type]
+
         deps = ToolDeps(
-            workspace=paths.workspace, logs=paths.logs, limits=limits, emit=emit, sandbox=runtime.sandbox
+            workspace=paths.workspace, logs=paths.logs, limits=limits, emit=emit, sandbox=runtime.sandbox,
+            emit_live=live,
         )
         budget = await budget_for(state, thread_id, "executor")
         executor = build_executor(
@@ -434,7 +446,11 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
             workspace=paths.workspace, logs=paths.logs, limits=limits, emit=emit, sandbox=runtime.sandbox
         )
         await emit("tool_call", {"tool": "run_tests", "args": {"command": command}})
-        result = await runtime.sandbox.run(command, paths.workspace)
+        async def on_output(text: str) -> None:
+            await bus.publish(thread_id, "shell_output", {"text": text})
+
+        await bus.publish(thread_id, "shell_start", {"tool": "run_tests", "command": command})
+        result = await runtime.sandbox.run(command, paths.workspace, on_output=on_output)
         shown = await finish_output(
             deps, "run_tests", f"exit code: {result.exit_code}\n{result.output}",
             extra={"exit_code": result.exit_code, "network": False},
