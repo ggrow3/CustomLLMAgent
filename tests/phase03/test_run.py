@@ -502,7 +502,7 @@ async def test_p03_d12_status_bar_shows_tier_taint_policy_model_status_and_updat
         await expect(taint).to_have_text("contentclean")
 
         first.set()  # the tool brings untrusted content in; the node is still running
-        await expect(taint).to_have_text("contenttainted")
+        await expect(taint).to_have_text("contenttaintedhttps://example.com/page")
         await expect(taint).to_have_attribute("title", __import__("re").compile("web " + url))
         assert view.manager.active(thread_id) and not second.is_set()
         await expect(bar.get_by_test_id("guard-status")).to_have_text("statusrunning")
@@ -510,9 +510,9 @@ async def test_p03_d12_status_bar_shows_tier_taint_policy_model_status_and_updat
         second.set()
         await view.wait_status(thread_id, "done")
         await expect(bar.get_by_test_id("guard-status")).to_have_text("statusfinished")
-        await expect(taint).to_have_text("contenttainted")
+        await expect(taint).to_have_text("contenttaintedhttps://example.com/page")
         await page.reload()  # and it is the stored state, not only what the stream said
-        await expect(page.get_by_test_id("guard-taint")).to_have_text("contenttainted")
+        await expect(page.get_by_test_id("guard-taint")).to_have_text("contenttaintedhttps://example.com/page")
 
     # The other statuses: waiting on you, in the safe tier.
     async with ui(tmp_path / "safe", Script(call("write_file", path="a", content="b")), safety="safe") as view:

@@ -1,0 +1,22 @@
+# SearXNG settings for the agent's Research mode. Everything not set here
+# keeps SearXNG's default.
+use_default_settings: true
+
+server:
+  # Taken from the SEARXNG_SECRET environment variable (docker-compose.yml).
+  secret_key: "set-by-SEARXNG_SECRET"
+  # Only this machine can reach the instance, so its rate limiter is off.
+  limiter: false
+  image_proxy: false
+
+search:
+  # 0 = off, 1 = moderate, 2 = strict. Off by default (models-and-content.md M7).
+  # The agent also sends its own value with each request: SEARXNG_SAFESEARCH.
+  safe_search: 0
+  # The agent asks for JSON. Without "json" here SearXNG answers 403.
+  formats:
+    - html
+    - json
+
+# The engine list is SearXNG's own unless SEARXNG_ENGINES names engines, for
+# example SEARXNG_ENGINES=duckduckgo,wikipedia,arxiv

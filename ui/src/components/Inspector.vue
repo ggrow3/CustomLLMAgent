@@ -2,7 +2,8 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
-  api, apiText, confidenceText, formatCallCost, gateReason, verdictLabel, weakeningLabel,
+  api, apiText, claimState, confidenceText, formatCallCost, gateReason, sourceHow, sourceStatus, verdictLabel,
+  weakeningLabel,
   type AgentEvent, type Classification,
 } from '../api'
 import type { ThreadHandle } from '../thread'
@@ -122,6 +123,44 @@ async function markWrong(label: string): Promise<void> {
   correcting.value = false
 }
 
+// --- a source that research read -----------------------------------------------
+interface SourceText { url: string; text: string; available: boolean; truncated: boolean; chars: number }
+const sourceText = ref<SourceText | null>(null)
+const sourceState = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
+const sourceError = ref('')
+watch(
+  () => event.value?.id,
+  async () => {
+    const e = event.value
+    sourceText.value = null
+    if (!e || e.type !== 'source') {
+      sourceState.value = 'idle'
+      return
+    }
+    sourceState.value = 'loading'
+    try {
+      const found = await api<SourceText>(`/api/threads/${view.id}/sources/${e.id}`)
+      if (event.value?.id !== e.id) return
+      sourceText.value = found
+      sourceState.value = 'ready'
+    } catch (cause) {
+      sourceError.value = (cause as Error).message
+      sourceState.value = 'error'
+    }
+  },
+  { immediate: true },
+)
+const sourceRow = computed(() => {
+  const e = event.value
+  if (!e || e.type !== 'source') return null
+  const all = detail.value?.research?.sources ?? []
+  return all.find((s) => s.event_id === e.id) ?? all.find((s) => s.url === e.data.url) ?? null
+})
+const sourceClaims = computed(() => {
+  const row = sourceRow.value
+  return row ? (detail.value?.research?.claims ?? []).filter((c) => c.source_event === row.event_id) : []
+})
+
 // --- tool calls: the call and its result are two events --------------------
 function nth(type: string, tool: string, upTo: number): number {
   return view.events.filter((e) => e.type === type && e.data.tool === tool && e.id <= upTo).length
@@ -130,6 +169,11 @@ const toolPair = computed(() => {
   const e = event.value
   if (!e || (e.type !== 'tool_call' && e.type !== 'tool_result')) return null
   const tool = e.data.tool as string
+  if (e.data.use) {
+    // Research branches run side by side: a call and its result share an id.
+    const same = (type: string) => view.events.find((x) => x.type === type && x.data.use === e.data.use) ?? null
+    return { tool, call: same('tool_call'), result: same('tool_result') }
+  }
   const calls = view.events.filter((x) => x.type === 'tool_call' && x.data.tool === tool)
   const results = view.events.filter((x) => x.type === 'tool_result' && x.data.tool === tool)
   const index = nth(e.type, tool, e.id) - 1
@@ -439,6 +483,52 @@ async function lower(): Promise<void> {
         </dl>
       </template>
 
+      <!-- A page or paper that research read. Its text is untrusted and shown as text only. -->
+      <template v-else-if="event.type === 'source'">
+        <div class="line" style="gap: 0.5rem">
+          <h3 style="margin: 0.4rem 0">Source</h3>
+          <q-badge color="orange-9" data-testid="untrusted-badge">untrusted</q-badge>
+        </div>
+        <dl data-testid="source-view">
+          <dt>URL</dt><dd class="mono" data-testid="source-view-url">{{ event.data.url }}</dd>
+          <dt>Title</dt><dd data-testid="source-view-title">{{ event.data.title || '(no title)' }}</dd>
+          <dt>Read from</dt><dd data-testid="source-view-cache">{{ sourceHow(event.data.cache) }}</dd>
+          <dt>Status</dt><dd data-testid="source-view-status">{{ sourceStatus(event.data as any) }}</dd>
+          <dt>Branch</dt><dd class="mono">{{ event.data.branch }}</dd>
+          <template v-if="sourceRow">
+            <dt>Cited</dt>
+            <dd data-testid="source-view-cited">
+              {{ sourceRow.cited === null ? 'not checked yet' : sourceRow.cited ? 'yes' : 'no' }}
+            </dd>
+          </template>
+        </dl>
+        <template v-if="sourceClaims.length">
+          <h3>Claims that cite it</h3>
+          <ul data-testid="source-view-claims">
+            <li v-for="claim in sourceClaims" :key="claim.id">
+              {{ claim.text }} <span class="muted">· {{ claimState(claim) }}</span>
+            </li>
+          </ul>
+        </template>
+        <h3>Text that was read</h3>
+        <p class="muted" style="margin-top: 0">
+          Shown exactly as text. Nothing in it is run, and nothing in it is an instruction to this system.
+        </p>
+        <div v-if="sourceState === 'loading'" class="state" data-testid="source-loading">Loading the text…</div>
+        <p v-else-if="sourceState === 'error'" class="state error" style="padding: 0" data-testid="source-error">
+          {{ sourceError }}
+        </p>
+        <template v-else-if="sourceText">
+          <pre class="text" data-testid="source-text">{{ sourceText.available ? sourceText.text : (event.data.preview ?? '') }}</pre>
+          <p v-if="sourceText.truncated" class="muted">
+            The first {{ sourceText.text.length }} of {{ sourceText.chars }} characters are shown.
+          </p>
+          <p v-if="!sourceText.available" class="muted" data-testid="source-unavailable">
+            The full text is no longer in the cache. This is the start of what was read.
+          </p>
+        </template>
+      </template>
+
       <!-- A snapshot. -->
       <template v-else-if="event.type === 'snapshot'">
         <dl>
@@ -459,8 +549,13 @@ async function lower(): Promise<void> {
     <dl v-if="detail">
       <dt>Steps</dt><dd data-testid="steps">{{ detail.steps }} of {{ detail.limits.max_steps }}</dd>
       <dt>Endpoint</dt><dd>{{ detail.host }}</dd>
-      <dt>Planner</dt><dd data-testid="run-planner-model">{{ detail.models.planner.model }}</dd>
-      <dt>Executor</dt><dd data-testid="run-executor-model">{{ detail.models.executor.model }}</dd>
+      <template v-for="(found, role) in detail.models" :key="role">
+        <dt class="role">{{ role }}</dt><dd :data-testid="`run-${role}-model`">{{ found.model }}</dd>
+      </template>
+      <template v-if="detail.research">
+        <dt>Web</dt><dd data-testid="run-web">{{ detail.research.web === 'off' ? 'off (--no-web)' : 'on' }}</dd>
+        <dt>Round</dt><dd data-testid="run-round">{{ detail.research.round }} of 2</dd>
+      </template>
       <dt>Reroutes</dt><dd data-testid="run-reroutes">{{ detail.reroutes }} of {{ detail.limits.max_reroutes }}</dd>
       <dt>Weakening detection</dt><dd data-testid="run-weakening">{{ detail.weakening_detection }}</dd>
       <dt>Next</dt><dd>{{ detail.next.join(', ') || 'nothing (ended)' }}</dd>

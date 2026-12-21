@@ -117,14 +117,13 @@ async def test_p01_d11_cli_prints_every_transition_tool_call_approval_and_cost(s
         # Phase 2 made --safety sandboxed|autonomous, --workspace, --rewind,
         # --fork and --list-threads available; they are tested in tests/phase02.
         # Phase 3 made --ui available; it is tested in tests/phase03.
-        ["--mode", "research"],
+        # Phase 7 made --mode research and --no-web available; they are tested in tests/phase07.
         ["--mode", "writing"],
         ["--mix", "free_local"],
         ["--content-policy", "custom"],
         ["--metacognition", "full"],
         ["--deploy", "remote"],
         ["--clear-memory"],
-        ["--no-web"],
         ["--require-zdr"],
         ["--style", "plain"],
         ["--from-thread", "t0"],

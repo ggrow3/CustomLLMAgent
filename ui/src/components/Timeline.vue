@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { formatCallCost, gateReason, type AgentEvent } from '../api'
+import { formatCallCost, gateReason, sourceHow, type AgentEvent } from '../api'
 import type { ThreadView } from '../thread'
 
 const props = defineProps<{ view: ThreadView }>()
@@ -19,9 +19,23 @@ function title(event: AgentEvent): string {
     case 'run_start':
       return d.resumed ? 'Run resumed' : `Run started (${d.mode}, safety ${d.safety})`
     case 'node':
-      return d.name
+      return d.branch ? `${d.name} · ${d.branch}` : d.name
     case 'model_call':
-      return `${d.role} · ${d.model}`
+      return d.branch ? `${d.role} ${d.branch} · ${d.model}` : `${d.role} · ${d.model}`
+    case 'branch_start':
+      return `Branch ${d.id} started`
+    case 'branch_end':
+      return `Branch ${d.id} ${d.status === 'done' ? 'finished' : 'ended: ' + String(d.status).replace(/_/g, ' ')}`
+    case 'search':
+      return `${d.engine ?? 'Web'} search: ${d.query}`
+    case 'source':
+      return d.ok ? `Read ${d.url}` : `Could not read ${d.url}`
+    case 'verify':
+      return `Citation check: ${d.verified} of ${d.total} claims found at their source`
+    case 'round':
+      return `Round ${d.round}: one more round for what is still open`
+    case 'report':
+      return `Report written: ${(d.files ?? []).join(', ')}`
     case 'model_error':
       return `${d.role} · ${d.model} failed`
     case 'tool_call':
@@ -77,6 +91,22 @@ function sub(event: AgentEvent): string {
     return `${why} · reroute ${d.reroutes} of ${d.max_reroutes}`
   }
   if (event.type === 'coverage') return `left out: ${(d.missing ?? []).join('; ')}`
+  if (event.type === 'branch_start') return d.question ?? ''
+  if (event.type === 'branch_end') {
+    const open = d.unanswered ? ` · open: ${d.unanswered}` : ''
+    return `${d.claims} claim(s) · ${d.sources} source(s)${open}`
+  }
+  if (event.type === 'search') return `${d.branch} · ${d.results} result(s) · ${sourceHow(d.cache)}`
+  if (event.type === 'source') {
+    return `${d.branch} · ${sourceHow(d.cache)} · untrusted${d.ok ? '' : ' · ' + (d.error ?? 'failed')}`
+  }
+  if (event.type === 'verify') return `${d.dropped} dropped`
+  if (event.type === 'round') return (d.questions ?? []).join('; ')
+  if (event.type === 'report') {
+    const gaps = (d.gaps ?? []).length
+    return `${d.claims} claim(s) · ${d.dropped} dropped · ${d.sources} source(s), ${d.uncited} not cited · ${gaps} open gap(s)`
+  }
+  if (event.type === 'tool_call' && d.branch) return d.branch
   if (event.type === 'monitor') {
     const found = (d.findings ?? []).join('; ') || d.reason
     return d.decision === 'continue' ? found : `${found} · replans ${d.replans} of ${d.max_replans}`
@@ -96,6 +126,8 @@ const LABELS: Record<string, string> = {
   snapshot: 'snapshot', control: 'control', rewind: 'rewind', fork: 'fork',
   monitor: 'monitor', ask_human: 'question', human_answer: 'question',
   refusal: 'refusal', reroute: 'reroute', coverage: 'coverage',
+  branch_start: 'branch', branch_end: 'branch', search: 'search', source: 'source', verify: 'verify',
+  round: 'round', report: 'report',
 }
 
 // --- filters, kept in the URL ---------------------------------------------

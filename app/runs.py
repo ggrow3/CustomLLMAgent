@@ -175,6 +175,7 @@ async def run_thread(
     safety: str | None = None,
     content_policy: str | None = None,
     pause_requested: Callable[[], bool] = lambda: False,
+    mode: str = "coding",
 ) -> dict[str, Any]:
     """Start or resume a thread and drive it until it ends or parks.
 
@@ -212,6 +213,7 @@ async def run_thread(
             safety=safety or runtime.settings.safety,
             content_policy=content_policy or runtime.settings.content_policy,
             task=task,
+            mode=mode,
         )
         runtime.load_thread(info)
         # The starting point for rewind: the files as they are before the run.
@@ -219,13 +221,15 @@ async def run_thread(
             take_snapshot, runtime.settings.data_dir, thread_id,
             runtime.paths(thread_id).workspace, message="start",
         )
-        graph_input = initial_state(task, snapshot_sha=baseline)
+        graph_input = initial_state(task, mode=mode, snapshot_sha=baseline)
 
     runtime.paths(thread_id)
     await runtime.bus.emit(
         thread_id,
         "run_start",
-        {"mode": "coding", "safety": runtime.safety_for(thread_id), "resumed": resume},
+        {"mode": runtime.thread_modes.get(thread_id, "coding"), "safety": runtime.safety_for(thread_id),
+         "resumed": resume,
+         **({"web": "off"} if runtime.web is not None and runtime.web.no_web else {})},
     )
     try:
         await _drive(runtime, graph, thread_id, graph_input, snapshot, approver, pause_requested)
@@ -289,10 +293,11 @@ class RunManager:
 
         self.tasks[thread_id] = asyncio.create_task(body(), name=f"run-{thread_id}")
 
-    async def start(self, thread_id: str, task: str, *, safety: str, content_policy: str) -> None:
+    async def start(self, thread_id: str, task: str, *, safety: str, content_policy: str,
+                    mode: str = "coding") -> None:
         if (await self.graph.aget_state(thread_config(thread_id))).values:
             raise UsageError(f"thread {thread_id!r} already exists")
-        self._spawn(thread_id, task=task, safety=safety, content_policy=content_policy,
+        self._spawn(thread_id, task=task, safety=safety, content_policy=content_policy, mode=mode,
                     approver=self._approver(thread_id))
 
     async def resume(self, thread_id: str) -> None:

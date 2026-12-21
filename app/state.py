@@ -93,6 +93,19 @@ def sum_tallies(left: dict[str, dict[str, int]] | None, right: dict[str, dict[st
     return merged
 
 
+def merge_records(left: dict[str, dict[str, Any]] | None, right: dict[str, dict[str, Any]] | None):
+    """Records keyed by id, written by parallel branches. A later record for a key
+    is laid over the earlier one; `branches` (who read a source) is a union."""
+    merged = {key: dict(value) for key, value in (left or {}).items()}
+    for key, value in (right or {}).items():
+        old = merged.get(key, {})
+        new = {**old, **value}
+        if "branches" in old or "branches" in value:
+            new["branches"] = sorted({*old.get("branches", []), *value.get("branches", [])})
+        merged[key] = new
+    return merged
+
+
 def empty_cost() -> dict[str, Any]:
     return {
         "usd": 0.0,
@@ -172,6 +185,16 @@ class AgentState(TypedDict, total=False):
     accepted_reply: dict[str, Any] | None  # a set-aside reply the user chose to keep
     resume_role: str | None  # the role the next node runs for, after a reroute or an answer
 
+    # Research (`phase-07.md`). Branches run in parallel, so what they write
+    # has a reducer; the rest is written by nodes that run alone.
+    queries: list[dict[str, Any]]  # the sub-questions being fanned out: {id, question, round}
+    research_round: int
+    branches: Annotated[dict[str, dict[str, Any]], merge_records]  # branch id -> its record
+    sources: Annotated[dict[str, dict[str, Any]], merge_records]  # URL -> what was read there
+    claims: list[dict[str, Any]] | None  # every claim after the citation check
+    gaps: list[str]
+    report_body: str | None
+
 
 def initial_state(task: str, mode: str = "coding", snapshot_sha: str | None = None) -> AgentState:
     return AgentState(
@@ -209,4 +232,11 @@ def initial_state(task: str, mode: str = "coding", snapshot_sha: str | None = No
         refusal_pending=None,
         accepted_reply=None,
         resume_role=None,
+        queries=[],
+        research_round=1,
+        branches={},
+        sources={},
+        claims=None,
+        gaps=[],
+        report_body=None,
     )

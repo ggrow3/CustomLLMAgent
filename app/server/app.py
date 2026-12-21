@@ -37,13 +37,18 @@ from app.tools.files import _LOG_NAME
 from app.workspace import validate_id
 
 UI_DIST = Path(__file__).resolve().parent.parent.parent / "ui" / "dist"
+from app.graphs import MODES  # noqa: E402
+from app.graphs.coding import RUNNING  # noqa: E402
+from app.graphs.research import BRIEF_FILE, REPORT_FILE  # noqa: E402
+from app.tools.web import normalise_url  # noqa: E402
+
 HealthFn = Callable[[], Awaitable[list[dict[str, Any]]]]
 
 # What the new-run form offers, and the phase that adds what is not there yet.
 FORM_OPTIONS = {
     "modes": [
         {"value": "coding", "label": "Coding", "phase": None},
-        {"value": "research", "label": "Research", "phase": 7},
+        {"value": "research", "label": "Research", "phase": None},
         {"value": "writing", "label": "Writing", "phase": 8},
     ],
     "content_policies": [
@@ -182,9 +187,12 @@ def create_app(
             rung = min((values.get("ladder_position") or {}).get(role, 0), len(ladder) - 1)
             return {"model": ladder[rung][0].model, "host": ladder[rung][0].host, "rung": rung}
 
-        endpoint = ladder[model_of("executor")["rung"]][0]
+        research = info.mode == "research"
+        roles = ("planner", "researcher", "synthesiser") if research else ("planner", "executor")
+        endpoint = ladder[model_of(roles[1])["rung"]][0]
         return {
             **row,
+            "research": await research_view(thread_id, values) if research else None,
             "safety": info.safety,
             "content_policy": info.content_policy,
             "tainted": bool(values.get("tainted_by_untrusted")),
@@ -198,7 +206,7 @@ def create_app(
             "limits": {"max_steps": limits.max_steps, "max_tool_retries": limits.max_tool_retries,
                        "max_cost_usd": limits.max_cost_usd, "max_replans": limits.max_replans,
                        "max_reroutes": limits.max_reroutes},
-            "models": {"planner": model_of("planner"), "executor": model_of("executor")},
+            "models": {role: model_of(role) for role in roles},
             "ladder_size": len(ladder),
             "reroutes": values.get("reroutes", 0),
             "weakening_detection": "on" if runtime.judge_model is not None else "off",
@@ -212,6 +220,75 @@ def create_app(
             "error": manager.errors.get(thread_id),
         }
 
+    async def research_view(thread_id: str, values: dict[str, Any]) -> dict[str, Any]:
+        """A research run as it stands: branches, sources, claims and gaps.
+
+        Branches that are still running have not written to the graph state
+        yet, so they and what they have read come from the event stream.
+        """
+        events = await runtime.bus.history(thread_id)
+        known = values.get("sources") or {}
+        branches: dict[str, dict[str, Any]] = {}
+        sources: dict[str, dict[str, Any]] = {}
+        for event in events:
+            d = event.data
+            if event.type == "branch_start":
+                branches[d["id"]] = {"id": d["id"], "question": d["question"], "round": d["round"],
+                                     "status": "running", "claims": None, "sources": 0, "searches": 0,
+                                     "unanswered": None, "error": None, "event_id": event.id}
+            elif event.type == "branch_end" and d["id"] in branches:
+                branches[d["id"]] |= {"status": d["status"], "claims": d["claims"], "unanswered": d["unanswered"],
+                                      "error": d.get("error")}
+            elif event.type == "search" and d.get("branch") in branches:
+                branches[d["branch"]]["searches"] += 1
+            elif event.type == "source":
+                key = normalise_url(d["url"])
+                seen = sources.get(key)
+                state = known.get(key) or {}
+                sources[key] = {
+                    "url": d["url"], "title": d.get("title") or "", "kind": d.get("kind"), "ok": bool(d.get("ok")),
+                    "status": d.get("status"), "error": d.get("error"), "chars": d.get("chars"),
+                    # The first read says whether the network was used; a later read of the same page is a hit.
+                    "cache": seen["cache"] if seen else d.get("cache"),
+                    "cited": state.get("cited"),  # None until the citation check has run
+                    "branches": sorted({*(seen["branches"] if seen else []), d.get("branch")} - {None}),
+                    "event_id": seen["event_id"] if seen else event.id,
+                }
+        for key, source in sources.items():
+            for branch in source["branches"]:
+                if branch in branches:
+                    branches[branch]["sources"] += 1
+        claims = [
+            {**{k: c.get(k) for k in ("id", "branch", "text", "url", "quote", "confidence", "verified", "dropped",
+                                      "reason")},
+             "source_event": (sources.get(normalise_url(c["url"])) or {}).get("event_id") if c.get("url") else None}
+            for c in (values.get("claims") or [])
+        ]
+        ended = values.get("status") not in (None, RUNNING)
+        return {
+            "round": values.get("research_round", 1),
+            "web": "off" if runtime.web is not None and runtime.web.no_web else "on",
+            "branches": list(branches.values()),
+            "sources": list(sources.values()),
+            "claims": claims,
+            "checked": values.get("claims") is not None,
+            "gaps": values.get("gaps") or [],
+            "finished": ended and values.get("report_body") is not None,
+        }
+
+    @app.get("/api/threads/{thread_id}/sources/{event_id}")
+    async def source_text(thread_id: str, event_id: int):
+        """The text that was read from one source, for the inspector. It is untrusted."""
+        await find(thread_id)
+        event = next((e for e in await runtime.bus.history(thread_id)
+                      if e.id == event_id and e.type == "source"), None)
+        if event is None:
+            raise fail(404, f"no source event {event_id}")
+        text = await runtime.web.text_of(event.data["url"]) if event.data.get("ok") else None
+        limit = 200_000
+        return {"url": event.data["url"], "text": (text or "")[:limit], "available": text is not None,
+                "truncated": bool(text) and len(text) > limit, "chars": len(text or "")}
+
     @app.post("/api/threads")
     async def start(request: Request):
         body = await request.json()
@@ -221,7 +298,7 @@ def create_app(
         policy = body.get("content_policy", "open")
         if not task:
             raise fail(400, "a prompt is required")
-        if mode != "coding":
+        if mode not in ("coding", "research"):
             raise fail(400, f"mode {mode!r}: not available yet")
         if policy != "open":
             raise fail(400, f"content policy {policy!r}: not available yet")
@@ -238,7 +315,7 @@ def create_app(
             raise fail(409, f"cannot start: {names} failing", failing=failing)
         thread_id = uuid.uuid4().hex[:12]
         try:
-            await manager.start(thread_id, task, safety=safety, content_policy=policy)
+            await manager.start(thread_id, task, safety=safety, content_policy=policy, mode=mode)
         except UsageError as exc:
             raise fail(400, str(exc)) from exc
         return {"thread_id": thread_id}
@@ -600,6 +677,15 @@ def create_app(
         """One combined diff of everything the run changed, each hunk linked to its event."""
         info = await find(thread_id)
         snapshot = await graph.aget_state(thread_config(thread_id))
+        if info.mode == "research":
+            # A research run's result is its report (`architecture.md` A13).
+            folder = runtime.paths(thread_id).artifacts
+            report = folder / REPORT_FILE
+            text = await asyncio.to_thread(report.read_text, "utf-8") if report.exists() else None
+            return {"mode": "research", "ready": text is not None, "body": snapshot.values.get("report_body"),
+                    "report": text, "folder": str(folder),
+                    "artifacts": [name for name in (REPORT_FILE, BRIEF_FILE) if (folder / name).exists()],
+                    "files": []}
         # The thread's ref in the shadow repo moves the moment a snapshot is
         # taken; the graph state follows when the node ends.
         head = await asyncio.to_thread(current_snapshot, data_dir, thread_id) or snapshot.values.get("snapshot_sha")
@@ -646,8 +732,8 @@ def create_app(
     # --- graph, health, settings -------------------------------------------
 
     @app.get("/api/graph")
-    async def graph_view():
-        drawn = graph.get_graph()
+    async def graph_view(mode: str = "coding"):
+        drawn = graph.get_graph(mode if mode in MODES else "coding")
         nodes = [name for name in drawn.nodes if not name.startswith("__")]
         # LangGraph wraps the start and end labels in <p>; they are plain text here.
         source = drawn.draw_mermaid().replace("<p>", "").replace("</p>", "")
@@ -663,7 +749,8 @@ def create_app(
     @app.get("/api/health")
     async def health_view():
         rows = await get_health()
-        return {"rows": rows, "blocking": {"coding": [r["id"] for r in health_checks.blocking(rows)]}}
+        return {"rows": rows, "blocking": {mode: [r["id"] for r in health_checks.blocking(rows, mode)]
+                                           for mode in health_checks.NEEDS}}
 
     def ladder_view() -> list[dict[str, Any]]:
         return [{

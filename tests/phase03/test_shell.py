@@ -74,7 +74,8 @@ async def test_p03_d03_new_run_form_starts_a_coding_run_and_labels_later_options
         await expect(page).to_have_url(view.base + "/new")
 
         # Options that are not built yet are shown, disabled, with their phase.
-        for value, phase in (("research", 7), ("writing", 8)):
+        # (Research arrived in Phase 7; it is tested in tests/phase07.)
+        for value, phase in (("writing", 8),):
             option = page.locator(f'[data-testid="mode-option"][data-value="{value}"]')
             await expect(option).to_contain_text(f"arrives in Phase {phase}")
             await expect(option.get_by_role("radio")).to_have_attribute("aria-disabled", "true")
@@ -108,7 +109,7 @@ async def test_p03_d03_new_run_form_starts_a_coding_run_and_labels_later_options
         await expect(page.get_by_test_id("run-status")).to_have_text("finished")
 
         # The server refuses what the form does not offer.
-        for body, status in (({"task": "x", "mode": "research"}, 400), ({"task": "x", "safety": "autonomous"}, 403)):
+        for body, status in (({"task": "x", "mode": "writing"}, 400), ({"task": "x", "safety": "autonomous"}, 403)):
             assert (await view.post("/api/threads", body))["status"] == status
 
 

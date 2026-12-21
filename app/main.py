@@ -23,7 +23,11 @@ from pydantic_ai.models import Model
 
 from app.config import ConfigError, NotAvailableYet, Settings, load_settings
 from app.events import EventBus, cli_printer
+from app.graphs import Graphs
 from app.graphs.coding import AWAITING_APPROVAL, Runtime, build_coding_graph
+from app.graphs.research import build_research_graph
+from app.tools.cache import CACHE_FILE, Cache
+from app.tools.web import Web
 from app.llm_factory import allowed_hosts, build_endpoint_model, build_judge_model
 from app.sandbox import SandboxError
 from app.server import DEFAULT_PORT, BindRefused, serve
@@ -51,6 +55,7 @@ async def open_runtime(
         AsyncSqliteSaver.from_conn_string(str(db_path)) as saver,
         EventBus(db_path) as bus,
         ThreadStore(db_path) as threads,
+        Cache(settings.data_dir / CACHE_FILE, settings.web.cache_ttl_hours) as cache,
     ):
         if printer is not None:
             bus.subscribe(cli_printer(printer))
@@ -69,7 +74,19 @@ async def open_runtime(
             threads=threads,
             **runtime_kwargs,
         )
-        yield runtime, build_coding_graph(runtime, saver)
+        own_web = runtime.web is None
+        if own_web:
+            runtime.web = Web(settings.web, cache, no_web=settings.no_web)
+        elif getattr(runtime.web, "cache", None) is None:
+            runtime.web.cache = cache  # a test's client, on this run's cache
+        try:
+            yield runtime, Graphs(runtime, {
+                "coding": build_coding_graph(runtime, saver),
+                "research": build_research_graph(runtime, saver),
+            })
+        finally:
+            if own_web:
+                await runtime.web.close()
 
 
 # --- the CLI approval prompt -----------------------------------------------
@@ -150,13 +167,15 @@ def cli_approver(
 # Flags that belong to later phases. They are recognised so that using one
 # gives a clear "not available yet" instead of an argparse error.
 _LATER_VALUE_FLAGS = ("--mix", "--deploy", "--style", "--from-thread")
-_LATER_SWITCHES = ("--require-zdr", "--no-web", "--clear-memory")
+_LATER_SWITCHES = ("--require-zdr", "--clear-memory")
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agent", description="Local-first agent system.")
     parser.add_argument("task", nargs="?", help="what the agent should do")
-    parser.add_argument("--mode", default="coding")
+    parser.add_argument("--mode", default="coding", help="coding (default) or research")
+    parser.add_argument("--no-web", action="store_true",
+                        help="research makes no search or fetch request")
     parser.add_argument("--safety", default="safe", help="safe (default), sandboxed or autonomous")
     parser.add_argument("--confirm-autonomous", action="store_true",
                         help="required with --safety autonomous")
@@ -189,7 +208,7 @@ def check_flags_available(args: argparse.Namespace) -> None:
         if getattr(args, flag[2:].replace("-", "_")):
             raise NotAvailableYet(flag)
     allowed = {
-        "mode": (("coding",), ("research", "writing")),
+        "mode": (("coding", "research"), ("writing",)),
         "safety": (("safe", "sandboxed", "autonomous"), ()),
         "content_policy": (("open",), ("custom",)),
         "metacognition": (("off", "light"), ("full",)),
@@ -257,7 +276,7 @@ async def run_cli(
             env = {**from_file, **env}
         settings = load_settings(
             env, safety=args.safety, content_policy=args.content_policy, user_id=args.user_id,
-            metacognition=args.metacognition,
+            metacognition=args.metacognition, no_web=args.no_web,
         )
         thread_id = args.thread_id or uuid.uuid4().hex[:12]
         ThreadPaths(settings.data_dir, settings.user_id, thread_id)  # validates both IDs
@@ -295,6 +314,7 @@ async def run_cli(
                 resume=args.resume,
                 approver=approver_inner,
                 workspace=Path(args.workspace) if args.workspace else None,
+                mode=args.mode,
             )
     except asyncio.CancelledError:
         # Ctrl+C. run_thread has already recorded the stop; this is the same

@@ -47,7 +47,67 @@ export interface Assessment {
   unknowns: string[]
 }
 
+export interface ResearchBranch {
+  id: string
+  question: string
+  round: number
+  status: string // running, done, refused, or the limit that stopped it
+  claims: number | null
+  sources: number
+  searches: number
+  unanswered: string | null
+  error: string | null
+  event_id: number
+}
+export interface ResearchSource {
+  url: string
+  title: string
+  kind: string | null
+  ok: boolean
+  status: number | null
+  error: string | null
+  chars: number | null
+  cache: 'hit' | 'fetch' | null
+  cited: boolean | null // null until the citation check has run
+  branches: string[]
+  event_id: number
+}
+export interface ResearchClaim {
+  id: string
+  branch: string
+  text: string
+  url: string
+  quote: string
+  confidence: number | null
+  verified: boolean
+  dropped: boolean
+  reason: string
+  source_event: number | null
+}
+export interface ResearchView {
+  round: number
+  web: 'on' | 'off'
+  branches: ResearchBranch[]
+  sources: ResearchSource[]
+  claims: ResearchClaim[]
+  checked: boolean
+  gaps: string[]
+  finished: boolean
+}
+
+export function sourceHow(cache: string | null | undefined): string {
+  return cache === 'hit' ? 'cache hit' : cache === 'fetch' ? 'fetched' : 'unknown'
+}
+export function sourceStatus(source: { ok: boolean; status: number | null; error: string | null }): string {
+  if (source.ok) return source.status ? `read (HTTP ${source.status})` : 'read'
+  return `failed: ${source.error ?? (source.status ? 'HTTP ' + source.status : 'no reason given')}`
+}
+export function claimState(claim: { verified: boolean; dropped: boolean }): string {
+  return claim.dropped ? 'dropped' : claim.verified ? 'verified' : 'not verified'
+}
+
 export interface ThreadDetail extends ThreadSummary {
+  research: ResearchView | null
   safety: string
   content_policy: string
   tainted: boolean
@@ -60,7 +120,7 @@ export interface ThreadDetail extends ThreadSummary {
     max_steps: number; max_tool_retries: number; max_cost_usd: number | null; max_replans: number
     max_reroutes: number
   }
-  models: { planner: RoleModel; executor: RoleModel }
+  models: Record<string, RoleModel>
   ladder_size: number
   reroutes: number
   weakening_detection: 'on' | 'off'

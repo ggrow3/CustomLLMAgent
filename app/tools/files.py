@@ -313,6 +313,11 @@ TOOL_KINDS: dict[str, ToolKind] = {
     "write_file": "write",
     "apply_patch": "write",
     "run_shell": "shell",
+    # Research (`phase-07.md`): these only read, and what they read is untrusted.
+    "web_search": "read",
+    "fetch_page": "read",
+    "arxiv_search": "read",
+    "scholar_search": "read",
 }
 
 

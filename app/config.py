@@ -11,7 +11,7 @@ from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
-CURRENT_PHASE = 6
+CURRENT_PHASE = 7
 
 
 class ConfigError(Exception):
@@ -88,6 +88,22 @@ class Limits:
 
 
 @dataclass(frozen=True)
+class WebSettings:
+    """Where Research finds and reads pages (`phase-07.md`)."""
+
+    searxng_url: str = "http://localhost:8080"
+    # 0: off (the default, `models-and-content.md` M7), 1: moderate, 2: strict.
+    safesearch: int = 0
+    engines: tuple[str, ...] = ()  # empty: the SearXNG instance's own defaults
+    crawl4ai_url: str = "http://localhost:11235"
+    crawl4ai_token: str | None = None  # a secret: never shown, logged or returned
+    cache_ttl_hours: float = 24.0
+    max_branches: int = 4
+    page_chars: int = 12_000  # how much of a fetched page a model is given
+    timeout: float = 60.0
+
+
+@dataclass(frozen=True)
 class Settings:
     data_dir: Path
     endpoint: Endpoint
@@ -107,6 +123,9 @@ class Settings:
     # A role's soft-refusal rate above this reroutes it. Per-role values win.
     soft_tolerance: float = 0.5
     soft_tolerance_by_role: dict[str, float] = field(default_factory=dict)
+    web: WebSettings = field(default_factory=WebSettings)
+    # --no-web: Research makes no search or fetch request at all.
+    no_web: bool = False
 
     def tolerance_for(self, role: str) -> float:
         return self.soft_tolerance_by_role.get(role, self.soft_tolerance)
@@ -164,7 +183,7 @@ def write_overrides(data_dir: Path, values: dict[str, object]) -> None:
 
 _LADDER_NAME = re.compile(r"^LADDER_(\d+)_(.+)$")
 _LADDER_FIELDS = ("BASE_URL", "MODEL", "API_KEY_ENV", "CONTEXT_WINDOW", "PRICE_IN", "PRICE_OUT")
-TOLERANCE_ROLES = ("planner", "executor", "writer", "synthesiser", "critic")
+TOLERANCE_ROLES = ("planner", "executor", "researcher", "writer", "synthesiser", "critic")
 
 
 def load_ladder(env: dict[str, str]) -> tuple[Endpoint, ...]:
@@ -226,6 +245,31 @@ def load_judge(env: dict[str, str]) -> Endpoint | None:
     return judge
 
 
+def load_web(env: dict[str, str]) -> WebSettings:
+    """Where Research searches and fetches. All of it has a default for a local docker compose."""
+    defaults = WebSettings()
+    safesearch = _num(env, "SEARXNG_SAFESEARCH", int, defaults.safesearch)
+    if safesearch not in (0, 1, 2):
+        raise ConfigError(f"SEARXNG_SAFESEARCH is 0 (off), 1 (moderate) or 2 (strict), got {safesearch}")
+    branches = _num(env, "RESEARCH_MAX_BRANCHES", int, defaults.max_branches)
+    if not 1 <= branches <= 16:
+        raise ConfigError(f"RESEARCH_MAX_BRANCHES is from 1 to 16, got {branches}")
+    urls = {}
+    for name, default in (("SEARXNG_URL", defaults.searxng_url), ("CRAWL4AI_URL", defaults.crawl4ai_url)):
+        urls[name] = (env.get(name) or "").strip() or default
+        if not urls[name].startswith(("http://", "https://")):
+            raise ConfigError(f"{name} must start with http:// or https://")
+    return WebSettings(
+        searxng_url=urls["SEARXNG_URL"],
+        safesearch=safesearch,
+        engines=tuple(e.strip() for e in (env.get("SEARXNG_ENGINES") or "").split(",") if e.strip()),
+        crawl4ai_url=urls["CRAWL4AI_URL"],
+        crawl4ai_token=(env.get("CRAWL4AI_API_TOKEN") or "").strip() or None,
+        cache_ttl_hours=_num(env, "WEB_CACHE_TTL_HOURS", float, defaults.cache_ttl_hours),
+        max_branches=branches,
+    )
+
+
 def _fraction(env: dict[str, str], name: str, default: float | None) -> float | None:
     value = _num(env, name, float, default)
     if value is not None and value > 1:
@@ -241,6 +285,7 @@ def load_settings(
     user_id: str = "local",
     dotenv: bool = True,
     metacognition: str = "light",
+    no_web: bool = False,
 ) -> Settings:
     if env is None:
         if dotenv:
@@ -302,4 +347,6 @@ def load_settings(
         judge=load_judge(env),
         soft_tolerance=_fraction(env, "SOFT_REFUSAL_TOLERANCE", 0.5),
         soft_tolerance_by_role=by_role,
+        web=load_web(env),
+        no_web=no_web,
     )

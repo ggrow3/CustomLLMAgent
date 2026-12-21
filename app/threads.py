@@ -120,6 +120,7 @@ class ThreadStore:
         content_policy: str = "open",
         task: str | None = None,
         limits: dict[str, Any] | None = None,
+        mode: str = "coding",
     ) -> ThreadInfo:
         """Record a new thread. Binding a directory takes its exclusive lock."""
         assert self._db is not None
@@ -134,15 +135,15 @@ class ThreadStore:
             if row:
                 raise WorkspaceLocked(workspace, row[0])
         info = ThreadInfo(thread_id, user_id, workspace, parent, parent_checkpoint, time.time(),
-                          safety=safety, content_policy=content_policy, task=task, limits=limits)
+                          safety=safety, content_policy=content_policy, task=task, limits=limits, mode=mode)
         try:
             await self._db.execute(
                 "INSERT INTO threads (thread_id, user_id, workspace, workspace_key, parent, "
-                "parent_checkpoint, created, safety, content_policy, task, limits) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "parent_checkpoint, created, safety, content_policy, task, limits, mode) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (thread_id, user_id, str(workspace) if workspace else None, key, parent,
                  parent_checkpoint, info.created, safety, content_policy, task,
-                 json.dumps(limits) if limits else None),
+                 json.dumps(limits) if limits else None, mode),
             )
             await self._db.commit()
         except aiosqlite.IntegrityError as exc:

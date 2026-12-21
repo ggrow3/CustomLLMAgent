@@ -217,6 +217,12 @@ class Budget:
     on_verdict: Callable[[dict[str, Any], ModelResponse, dict[str, Any]], Awaitable[None]] | None = None
     messages: list[ModelMessage] | None = None
     refusals: dict[str, dict[str, int]] = field(default_factory=dict)  # "role|model" -> counts
+    # Budgets that run in parallel on the same thread (research branches),
+    # this one included. They are counted against the same limits.
+    peers: list["Budget"] | None = None
+    # A request has passed the checks and has not been counted yet. Parallel
+    # branches count each other's, so together they cannot pass the step limit.
+    in_flight: bool = False
 
     @property
     def limits(self) -> Limits:
@@ -224,11 +230,11 @@ class Budget:
 
     @property
     def steps(self) -> int:
-        return self.steps_before + self.step_delta
+        return self.steps_before + sum(b.step_delta for b in (self.peers or [self]))
 
     @property
     def spent(self) -> float:
-        return self.spent_before + self.cost_delta["usd"]
+        return self.spent_before + sum(b.cost_delta["usd"] for b in (self.peers or [self]))
 
 
 def response_text(response: ModelResponse) -> str:
@@ -250,7 +256,8 @@ class GuardedModel(WrapperModel):
         limits = b.limits
         if b.before_request is not None:
             b.before_request(messages)
-        if b.steps >= limits.max_steps:
+        under_way = sum(peer.in_flight for peer in (b.peers or []) if peer is not b)
+        if b.steps + under_way >= limits.max_steps:
             raise StepLimitExceeded(limits.max_steps)
 
         estimated = estimate_tokens(messages, params)
@@ -265,6 +272,7 @@ class GuardedModel(WrapperModel):
             estimated_tokens_in=estimated,
             max_tokens_out=limits.max_output_tokens,
         )
+        b.in_flight = True  # no await since the checks: a peer cannot slip in between
         b.current_call = uuid.uuid4().hex[:12]
         b.messages = messages
         b.started = time.monotonic()
@@ -300,6 +308,7 @@ class GuardedModel(WrapperModel):
             await b.store(b.current_call, {"request": b.request, "duration": duration,
                                            "response": scrub(raw, [b.endpoint.api_key])})
         b.step_delta += 1
+        b.in_flight = False
         b.cost_delta = sum_cost(b.cost_delta, call.as_delta())
         # The reply is classified before anything acts on it. A refused call
         # has been paid for: its cost is counted above, whatever follows.
@@ -348,12 +357,15 @@ class GuardedModel(WrapperModel):
     ) -> ModelResponse:
         settings = await self._before(messages, model_settings, model_request_parameters)
         try:
-            response = await super().request(messages, settings, model_request_parameters)
-        except Exception as exc:
-            await self._failed(exc)
-            raise
-        await self._after(response)
-        return response
+            try:
+                response = await super().request(messages, settings, model_request_parameters)
+            except Exception as exc:
+                await self._failed(exc)
+                raise
+            await self._after(response)
+            return response
+        finally:
+            self.budget.in_flight = False
 
     @asynccontextmanager
     async def request_stream(
@@ -365,14 +377,17 @@ class GuardedModel(WrapperModel):
     ) -> AsyncIterator[StreamedResponse]:
         settings = await self._before(messages, model_settings, model_request_parameters)
         try:
-            async with super().request_stream(messages, settings, model_request_parameters, run_context) as stream:
-                yield stream
-        except Exception as exc:
-            await self._failed(exc)
-            raise
-        # Reached only when the stream ran to its end. A call that is
-        # cancelled part-way is not counted: its usage is not known.
-        await self._after(stream.get())
+            try:
+                async with super().request_stream(messages, settings, model_request_parameters, run_context) as stream:
+                    yield stream
+            except Exception as exc:
+                await self._failed(exc)
+                raise
+            # Reached only when the stream ran to its end. A call that is
+            # cancelled part-way is not counted: its usage is not known.
+            await self._after(stream.get())
+        finally:
+            self.budget.in_flight = False
 
 
 def stream_handler(budget: Budget):

@@ -25,6 +25,7 @@ export interface ThreadView {
 const REFRESH_ON = new Set([
   'run_start', 'run_end', 'control', 'approval_request', 'approval_decision', 'taint', 'node', 'rewind',
   'monitor', 'ask_human', 'human_answer', 'reroute',
+  'branch_start', 'branch_end', 'source', 'verify', 'round', 'report',
 ])
 
 export function emptyCost(): Cost {
@@ -107,7 +108,11 @@ export function openThread(id: string) {
       else if (data.cost_state === 'local') view.cost.local_calls += 1
       else view.cost.unknown_calls += 1
     }
-    if (type === 'taint' && !view.taint) view.taint = { kind: data.kind, ref: data.ref }
+    if (type === 'taint') {
+      // The status bar names a source. A page's URL says more than a search query does.
+      const isUrl = (ref: string) => /^https?:/.test(ref)
+      if (!view.taint || (!isUrl(view.taint.ref) && isUrl(data.ref))) view.taint = { kind: data.kind, ref: data.ref }
+    }
     if (type === 'tool_result' && view.shell && data.tool === view.shell.tool) view.shell = null
     if (type === 'model_error' && view.liveCall === data.call) view.liveCall = null
     if (type === 'node') view.activeNode = data.name
@@ -124,6 +129,7 @@ export function openThread(id: string) {
     'approval_decision', 'taint', 'snapshot', 'rewind', 'fork', 'run_end', 'control',
     'model_start', 'model_delta', 'model_error', 'shell_start', 'shell_output',
     'monitor', 'ask_human', 'human_answer', 'refusal', 'reroute', 'coverage',
+    'branch_start', 'branch_end', 'search', 'source', 'verify', 'round', 'report',
   ]
 
   function connect(): void {

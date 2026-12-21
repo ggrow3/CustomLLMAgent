@@ -37,6 +37,14 @@ EventType = Literal[
     "refusal",
     "reroute",
     "coverage",
+    # Research (`phase-07.md`).
+    "branch_start",
+    "branch_end",
+    "search",
+    "source",
+    "verify",
+    "round",
+    "report",
     # Transient (never persisted, id 0): live model output.
     "model_start",
     "model_delta",
@@ -319,6 +327,26 @@ def format_event(event: Event) -> str:
         case "coverage":
             did = "sent back to the planner" if d.get("action") == "sent_back" else "added as steps"
             return f"[coverage] the plan left out: {'; '.join(d.get('missing') or [])} ({did})"
+        case "branch_start":
+            return f"[branch] {d.get('id')} started: {d.get('question')}"
+        case "branch_end":
+            return (f"[branch] {d.get('id')} {d.get('status')}: {d.get('claims')} claim(s), "
+                    f"{d.get('sources')} source(s), cost={format_cost(d.get('cost') or {})}")
+        case "search":
+            where = d.get("engine") or "web"
+            return f"[search] {d.get('branch')} {where}: {d.get('query')!r} -> {d.get('results')} ({d.get('cache')})"
+        case "source":
+            state = "read" if d.get("ok") else f"failed: {d.get('error')}"
+            return f"[source] {d.get('branch')} {d.get('url')} ({d.get('cache')}, {state})"
+        case "verify":
+            return f"[verify] {d.get('verified')} of {d.get('total')} claim(s) found at their source; {d.get('dropped')} dropped"
+        case "round":
+            return f"[round] {d.get('round')}: still open: {'; '.join(d.get('questions') or [])}"
+        case "report":
+            gaps = d.get("gaps") or []
+            return (f"[report] {', '.join(d.get('files') or [])}: {d.get('claims')} claim(s), {d.get('dropped')} dropped, "
+                    f"{d.get('sources')} source(s) read, {d.get('uncited')} not cited, "
+                    + (f"open gaps: {'; '.join(gaps)}" if gaps else "no open gaps"))
         case "snapshot":
             return f"[snapshot] {str(d.get('sha'))[:12]} after {d.get('node')}"
         case "rewind":

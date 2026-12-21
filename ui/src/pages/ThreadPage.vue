@@ -5,7 +5,10 @@ import ApprovalPanel from '../components/ApprovalPanel.vue'
 import CheckpointsTab from '../components/CheckpointsTab.vue'
 import ResultTab from '../components/ResultTab.vue'
 import SandboxTab from '../components/SandboxTab.vue'
+import FanOut from '../components/FanOut.vue'
 import GraphView from '../components/GraphView.vue'
+import ResearchResult from '../components/ResearchResult.vue'
+import SourcesTab from '../components/SourcesTab.vue'
 import Inspector from '../components/Inspector.vue'
 import Timeline from '../components/Timeline.vue'
 import { statusLabel } from '../api'
@@ -23,7 +26,8 @@ onBeforeUnmount(() => {
   if (current.value === handle) current.value = null
 })
 
-const TABS = ['timeline', 'graph', 'checkpoints', 'result', 'sandbox']
+const TABS = ['timeline', 'graph', 'sources', 'checkpoints', 'result', 'sandbox']
+const research = computed(() => view.detail?.mode === 'research')
 const tab = computed(() => {
   const name = typeof route.query.tab === 'string' ? route.query.tab : ''
   return TABS.includes(name) ? name : 'timeline'
@@ -39,6 +43,10 @@ function show(name: string, extra: Record<string, string> = {}): void {
 // Clicking a graph node shows that node's events in the timeline.
 function filterNode(name: string): void {
   show('timeline', { node: name })
+}
+// Clicking a research branch shows that branch's events.
+function filterBranch(id: string): void {
+  show('timeline', { q: `"branch":"${id}"` })
 }
 const visited = computed(() => view.events.filter((e) => e.type === 'node').map((e) => e.data.name as string))
 </script>
@@ -64,9 +72,10 @@ const visited = computed(() => view.events.filter((e) => e.type === 'node').map(
           @update:model-value="show">
           <q-tab name="timeline" label="Timeline" data-testid="tab-timeline" />
           <q-tab name="graph" label="Graph" data-testid="tab-graph" />
+          <q-tab v-if="research" name="sources" label="Sources" data-testid="tab-sources" />
           <q-tab name="checkpoints" label="Checkpoints" data-testid="tab-checkpoints" />
           <q-tab name="result" label="Result" data-testid="tab-result" />
-          <q-tab name="sandbox" label="Sandbox" data-testid="tab-sandbox" />
+          <q-tab v-if="!research" name="sandbox" label="Sandbox" data-testid="tab-sandbox" />
         </q-tabs>
         <q-space />
         <q-btn flat no-caps dense padding="xs sm" :aria-expanded="store.inspectorOpen"
@@ -77,11 +86,16 @@ const visited = computed(() => view.events.filter((e) => e.type === 'node').map(
       <div class="tabbody">
         <Timeline v-show="tab === 'timeline'" :view="view" />
         <!-- Kept mounted once opened, so the graph is rendered a single time. -->
-        <GraphView v-if="graphMounted" v-show="tab === 'graph'" :active="view.activeNode" :visited="visited"
+        <!-- Research: the run as it fans out. Coding: the compiled graph. -->
+        <FanOut v-if="research && graphMounted" v-show="tab === 'graph'" :view="view" @select="filterBranch"
+          @node="filterNode" />
+        <GraphView v-else-if="graphMounted" v-show="tab === 'graph'" :active="view.activeNode" :visited="visited"
           @select="filterNode" />
+        <SourcesTab v-if="research && tab === 'sources'" :view="view" />
         <CheckpointsTab v-if="tab === 'checkpoints'" :handle="handle" />
-        <ResultTab v-if="tab === 'result'" :view="view" />
-        <SandboxTab v-if="tab === 'sandbox'" :view="view" />
+        <ResearchResult v-if="research && tab === 'result'" :view="view" />
+        <ResultTab v-else-if="tab === 'result'" :view="view" />
+        <SandboxTab v-if="!research && tab === 'sandbox'" :view="view" />
       </div>
     </section>
     <Inspector v-if="store.inspectorOpen" :handle="handle" />

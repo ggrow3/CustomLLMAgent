@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import { api, ApiError } from '../api'
 import { refreshThreads } from '../store'
@@ -18,7 +18,9 @@ interface Row { id: string; name: string; ok: boolean; detail: string; fix: stri
 
 const router = useRouter()
 const options = ref<Options | null>(null)
-const failing = ref<Row[]>([])
+const rows = ref<Row[]>([])
+const needs = ref<Record<string, string[]>>({})
+const refused = ref<Row[] | null>(null) // what the server named when it refused to start
 const state = ref<'loading' | 'ready' | 'error'>('loading')
 const loadError = ref('')
 const error = ref('')
@@ -30,7 +32,16 @@ const TIER_HELP: Record<string, string> = {
   sandboxed: 'writes and sandboxed commands run without asking',
   autonomous: 'nothing is asked',
 }
+// What this mode needs that is failing now.
+const failing = computed<Row[]>(
+  () => refused.value ?? rows.value.filter((row) => !row.ok && (needs.value[form.mode] ?? []).includes(row.id)),
+)
+watch(() => form.mode, () => (refused.value = null))
 const blocked = computed(() => failing.value.length > 0)
+const PROMPTS: Record<string, string> = {
+  coding: 'What should the agent do in its workspace?',
+  research: 'What should be researched? The run searches the web and writes a cited report.',
+}
 const canStart = computed(
   () => !blocked.value && !starting.value && form.task.trim().length > 0 &&
     (form.safety !== 'autonomous' || form.confirm === 'autonomous'),
@@ -44,7 +55,9 @@ async function load(): Promise<void> {
       api<{ rows: Row[]; blocking: Record<string, string[]> }>('/api/health'),
     ])
     options.value = opts
-    failing.value = health.rows.filter((row) => health.blocking.coding.includes(row.id))
+    rows.value = health.rows
+    // Every row a mode needs; the server lists the ones failing now.
+    needs.value = Object.fromEntries(Object.entries(health.blocking).map(([mode, ids]) => [mode, ids]))
     state.value = 'ready'
   } catch (cause) {
     loadError.value = (cause as Error).message
@@ -62,7 +75,7 @@ async function submit(): Promise<void> {
     await router.push(`/threads/${result.thread_id}`)
   } catch (cause) {
     error.value = (cause as Error).message
-    if (cause instanceof ApiError && cause.body.failing) failing.value = cause.body.failing
+    if (cause instanceof ApiError && cause.body.failing) refused.value = cause.body.failing
   } finally {
     starting.value = false
   }
@@ -93,7 +106,7 @@ onMounted(load)
         <div class="field">
           <label for="task">Prompt</label>
           <q-input v-model="form.task" for="task" type="textarea" outlined rows="5"
-            placeholder="What should the agent do in its workspace?" data-testid="task-input" />
+            :placeholder="PROMPTS[form.mode]" data-testid="task-input" />
         </div>
         <div class="field">
           <span id="safety-label" class="label">Safety tier</span>
@@ -104,6 +117,10 @@ onMounted(load)
               <small>{{ TIER_HELP[tier.value] }}</small>
             </div>
           </div>
+          <span v-if="form.mode === 'research'" class="hint" data-testid="research-tier-note">
+            Research agents have no tool that writes a file or runs a command, so the tier does not change what
+            they can do. What they read from the web is untrusted.
+          </span>
           <span class="hint">
             The server was started with <span class="mono">--safety {{ options.ceiling }}</span>. A looser tier
             needs the command line.

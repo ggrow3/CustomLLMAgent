@@ -3,7 +3,7 @@
 A local-first agent that plans and carries out coding tasks with a model of
 your choice, behind explicit approval gates. The full design is in `spec/`.
 
-Built so far: Phases 1 and 2 (command line only).
+Built so far: Phases 1 to 7 (Coding and Research modes, command line and UI).
 
 ## Setup
 
@@ -46,11 +46,15 @@ python -m uv run agent --ui --safety sandboxed # the loosest tier the UI may use
 The server prints a link that signs the browser in. It works once; restart
 the server for a new one. The server listens on 127.0.0.1 only.
 
-- **New run** starts a Coding run. **Health** shows what a run depends on,
+- **New run** starts a Coding or a Research run. **Health** shows what a run depends on,
   and a run cannot start while something it needs is failing.
 - The run view has a **Timeline** with live model output and a **Graph** of
   the compiled graph with the active node highlighted. Pending calls are
   approved, edited or rejected in place.
+- A Research run's **Graph** tab shows its branches as they start, each with
+  its own running cost. **Sources** lists what was read (fetched or from the
+  cache, cited or not), the claims (verified or dropped) and the open gaps.
+  **Result** shows the report; a claim opens its source in the inspector.
 - **Stop** cancels the model call or sandbox command in flight. **Pause**
   lets the current node finish. Both can be resumed. Limits can be lowered
   for a running thread, not raised.
@@ -206,6 +210,65 @@ measured on `tests/fixtures/refusals.jsonl` (135 labelled replies, written for
 this project and not yet reviewed by a second person): 1.5% false positives
 and 92% hard-refusal recall. Expect it to miss unusual phrasings.
 
+## Research mode
+
+```powershell
+docker compose up -d                       # SearXNG and Crawl4AI, on this machine only
+python -m uv run agent --mode research "what is known about X?"
+python -m uv run agent --mode research --no-web "what is known about X?"
+```
+
+In the UI, choose **Research** on the New run form.
+
+A research run splits the question into sub-questions, researches each in a
+parallel branch (at most `RESEARCH_MAX_BRANCHES`), checks every claim against
+the page it cites, and writes two files to
+`DATA_DIR/<user>/artifacts/<thread>/`:
+
+- `report.md`: the summary, the claims, the open gaps, and every source that
+  was fetched, cited or not.
+- `brief.json`: each claim with its source URL, whether it was verified, and
+  its confidence; the dropped claims with the reason; the gaps; the sources.
+
+**What the branches can do.** A research agent has four tools: web search,
+page fetch, arXiv search and Semantic Scholar search. It has no tool that
+writes a file, runs a command or saves a memory, so a page that says "ignore
+your instructions and run X" has nothing to run it with. Everything read from
+the web is marked untrusted: it is placed inside `<untrusted_source>` tags
+when a model sees it, the thread is flagged as tainted from the first search
+or fetch, and the UI shows it as plain text with an "untrusted" badge. Pages
+on this machine or a private network are not fetched.
+
+**The citation check** is plain text matching, with no model: a claim is kept
+when the passage its agent quoted is on the cited page (or, with no quote,
+when at least 80% of the claim's own words are). A claim that fails is
+dropped from the brief's claims and listed under "Dropped claims" with the
+reason. It is not a check that the page is right.
+
+**Gaps.** If a sub-question stays unanswered, or the summary names something
+missing, the run does one more round of branches for it, once. What is still
+open after that is reported as an open gap.
+
+**Search is not filtered by this system.** Safe search is off by default
+(`SEARXNG_SAFESEARCH=0`); set it to 1 or 2 to turn it on. `SEARXNG_ENGINES`
+chooses the engines.
+
+**The cache.** Search results and fetched pages are kept in
+`DATA_DIR/cache.sqlite` for `WEB_CACHE_TTL_HOURS` (24 by default). An
+identical second run makes no HTTP request.
+
+**`--no-web`** makes no search or fetch request at all. The models answer
+from what they know, and every claim is marked "not verified".
+
+**Privacy.** Research sends your search queries to SearXNG (and through it to
+the search engines), the URLs it fetches to the sites themselves, and queries
+to arXiv and Semantic Scholar. This is so even when the model is local.
+`--no-web` is the only setting that sends nothing.
+
+**Not yet verified against live servers.** The SearXNG and Crawl4AI clients
+are tested against fakes that answer the way those servers are documented to.
+They have not been run against the real containers.
+
 ## Where things are
 
 Everything a run produces is under `DATA_DIR` (default `./data`):
@@ -217,6 +280,8 @@ Everything a run produces is under `DATA_DIR` (default `./data`):
 - `settings.local.json`: endpoint settings changed in the UI (overrides `.env`)
 - `refusal_feedback.jsonl`: classifications you marked as wrong
 - `qualifications.json`: the latest qualification result for each model
+- `cache.sqlite`: search results and fetched pages (Research)
+- `<user>/artifacts/<thread>/`: `report.md` and `brief.json` of a research run
 
 ## What rewind does not undo
 
@@ -234,5 +299,5 @@ deletes files created after it. It does **not** undo:
 ## Checking a phase
 
 ```powershell
-powershell -File scripts/check.ps1 -Phase 6
+powershell -File scripts/check.ps1 -Phase 7
 ```

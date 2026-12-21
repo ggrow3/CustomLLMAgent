@@ -6,8 +6,13 @@ import type { ThreadView } from '../thread'
 const props = defineProps<{ view: ThreadView }>()
 const detail = computed(() => props.view.detail)
 const tainted = computed(() => !!detail.value?.tainted || props.view.taint !== null)
+// The first URL that was read, if there is one; otherwise the first source of any kind.
+const taintFirst = computed(() => {
+  const all = detail.value?.taint_sources ?? []
+  return all.find((s) => /^https?:/.test(s.ref)) ?? all[0] ?? props.view.taint
+})
 const taintTitle = computed(() => {
-  const first = detail.value?.taint_sources?.[0] ?? props.view.taint
+  const first = taintFirst.value
   if (!first) return 'No untrusted content has entered this thread.'
   const at = 'at' in first ? Number(first.at) : 0
   const when = at ? new Date(at * 1000).toLocaleString() : ''
@@ -34,6 +39,7 @@ const tokens = computed(() => `${props.view.cost.tokens_in} in / ${props.view.co
     <q-chip dense outline class="chip" data-testid="guard-tier"><span class="k">safety</span><b>{{ detail.safety }}</b></q-chip>
     <q-chip dense outline class="chip" :class="{ tainted }" :title="taintTitle" data-testid="guard-taint">
       <span class="k">content</span><b>{{ tainted ? 'tainted' : 'clean' }}</b>
+      <span v-if="tainted && taintFirst" class="taint-ref" data-testid="guard-taint-source">{{ taintFirst.ref }}</span>
     </q-chip>
     <q-chip dense outline class="chip" data-testid="guard-policy"><span class="k">policy</span><b>{{ detail.content_policy }}</b></q-chip>
     <q-chip dense outline class="chip" data-testid="guard-model"><span class="k">model</span><b>{{ detail.model }}</b></q-chip>

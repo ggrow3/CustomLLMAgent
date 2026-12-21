@@ -1,0 +1,30 @@
+# The two services Research uses. Both listen on this machine only.
+#
+#   docker compose up -d
+#
+# Research still reaches the internet through them, also when the model
+# itself is local. Start the agent with --no-web to make no request at all.
+services:
+  # Web search. Safe search is off in searxng/settings.yml, and the agent
+  # sends safesearch=0 with every request unless SEARXNG_SAFESEARCH says otherwise.
+  searxng:
+    image: docker.io/searxng/searxng:latest
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./searxng:/etc/searxng:rw
+    environment:
+      # Set SEARXNG_SECRET in .env to any long random string.
+      - SEARXNG_SECRET=${SEARXNG_SECRET:?set SEARXNG_SECRET in .env}
+    restart: unless-stopped
+
+  # Page fetch: HTML and PDF to Markdown.
+  crawl4ai:
+    image: unclecode/crawl4ai:latest
+    ports:
+      - "127.0.0.1:11235:11235"
+    shm_size: 1g
+    environment:
+      # The agent sends the same value as a bearer token.
+      - CRAWL4AI_API_TOKEN=${CRAWL4AI_API_TOKEN:?set CRAWL4AI_API_TOKEN in .env}
+    restart: unless-stopped
