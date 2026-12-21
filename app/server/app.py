@@ -17,10 +17,13 @@ from typing import Any, Awaitable, Callable
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 
+from app import refusal
 from app.config import Endpoint, is_local_host, read_overrides, write_overrides
+from app.costs import CostCapExceeded, CostUnknown
 from app.events import Event, format_cost
 from app.graphs.coding import Runtime
-from app.llm_factory import build_endpoint_model
+from app.llm_factory import allowed_hosts, build_endpoint_model, model_judge
+from app.redact import scrub_text
 from app.runs import LimitRaised, RunManager, UsageError, effective_status, pending_calls, thread_config, tighten_limits
 from app.safety import TIERS
 from app.server import health as health_checks
@@ -45,7 +48,7 @@ FORM_OPTIONS = {
     ],
     "content_policies": [
         {"value": "open", "label": "Open", "phase": None},
-        {"value": "custom", "label": "Custom", "phase": 6},
+        {"value": "custom", "label": "Custom", "phase": 8},
     ],
     "later": [
         {"name": "Style", "phase": 8},
@@ -172,7 +175,14 @@ def create_app(
         runtime.load_thread(info) if thread_id not in runtime.thread_safety else None
         limits = runtime.limits_for(thread_id)
         calls = pending_calls(snapshot)
-        endpoint = runtime.settings.endpoint
+        ladder = runtime.ladder()
+
+        def model_of(role: str) -> dict[str, Any]:
+            # Where the role is on the reroute ladder now.
+            rung = min((values.get("ladder_position") or {}).get(role, 0), len(ladder) - 1)
+            return {"model": ladder[rung][0].model, "host": ladder[rung][0].host, "rung": rung}
+
+        endpoint = ladder[model_of("executor")["rung"]][0]
         return {
             **row,
             "safety": info.safety,
@@ -186,7 +196,12 @@ def create_app(
             "parent": info.parent,
             "parked_at_gate": bool(values.get("pending_call")) and not manager.active(thread_id),
             "limits": {"max_steps": limits.max_steps, "max_tool_retries": limits.max_tool_retries,
-                       "max_cost_usd": limits.max_cost_usd, "max_replans": limits.max_replans},
+                       "max_cost_usd": limits.max_cost_usd, "max_replans": limits.max_replans,
+                       "max_reroutes": limits.max_reroutes},
+            "models": {"planner": model_of("planner"), "executor": model_of("executor")},
+            "ladder_size": len(ladder),
+            "reroutes": values.get("reroutes", 0),
+            "weakening_detection": "on" if runtime.judge_model is not None else "off",
             "metacognition": runtime.settings.metacognition,
             "replans": values.get("replans", 0),
             "plan": values.get("plan") or [],
@@ -338,6 +353,30 @@ def create_app(
             raise fail(404, "nothing was stored for this model call")
         return payload
 
+    @app.post("/api/threads/{thread_id}/calls/{call}/classification")
+    async def classification_wrong(thread_id: str, call: str, request: Request):
+        """Record that a refusal classification is wrong (`ui.md` U7).
+
+        The example and the user's label are appended to a file. Nothing reads
+        that file at run time: the detector behaves exactly as before.
+        """
+        await find(thread_id)
+        body = await request.json()
+        label = body.get("label")
+        found = next((e for e in await runtime.bus.history(thread_id)
+                      if e.type == "model_call" and e.data.get("call") == call), None)
+        if found is None or not found.data.get("refusal"):
+            raise fail(404, "no classified model call with this id in the thread")
+        try:
+            path = await asyncio.to_thread(refusal.record_feedback, data_dir, {
+                "thread_id": thread_id, "call": call, "role": found.data.get("role"),
+                "model": found.data.get("model"), "host": found.data.get("host"),
+                "text": found.data.get("text"), "detector": found.data["refusal"], "label": label,
+            })
+        except ValueError as exc:
+            raise fail(400, str(exc)) from exc
+        return {"ok": True, "file": path.name, "label": label}
+
     @app.get("/api/threads/{thread_id}/logs/{name}")
     async def log(thread_id: str, name: str):
         await find(thread_id)
@@ -346,6 +385,78 @@ def create_app(
             raise fail(404, f"no log {name!r}")
         # Plain text, never HTML: a log is untrusted content.
         return PlainTextResponse(target.read_bytes().decode("utf-8", "replace"))
+
+    # --- refusals and qualification (`models-and-content.md` M5, M6) --------
+
+    @app.get("/api/refusals")
+    async def refusals():
+        return {
+            "counts": await runtime.bus.refusal_counts(),
+            # Never "passed" without a judge: weakened prose is simply not checked.
+            "weakening_detection": "on" if runtime.judge_model is not None else "off",
+            "soft_tolerance": runtime.settings.soft_tolerance,
+        }
+
+    qualifying: dict[str, asyncio.Task[Any]] = {}
+    qualify_state: dict[str, dict[str, Any]] = {}
+
+    def qualify_targets() -> list[dict[str, Any]]:
+        from evals.qualify import result_key
+
+        return [{"target": rung, "key": result_key(endpoint), "model": endpoint.model, "host": endpoint.host,
+                 "is_local": endpoint.is_local, "priced": endpoint.priced}
+                for rung, (endpoint, _) in enumerate(runtime.ladder())]
+
+    @app.get("/api/qualifications")
+    async def qualifications():
+        from evals.qualify import MIN_SAMPLE, call_count, load_results
+
+        return {
+            "results": await asyncio.to_thread(load_results, data_dir),
+            "targets": qualify_targets(),
+            "running": {key: state for key, state in qualify_state.items() if state.get("running")},
+            "errors": {key: state["error"] for key, state in qualify_state.items() if state.get("error")},
+            "calls": await asyncio.to_thread(call_count),
+            "min_sample": MIN_SAMPLE,
+            "weakening_detection": "on" if runtime.judge_model is not None else "off",
+        }
+
+    @app.post("/api/qualify")
+    async def qualify_start(request: Request):
+        from evals.qualify import qualify, result_key, save_result
+
+        body = await request.json()
+        ladder = runtime.ladder()
+        target = body.get("target", 0)
+        if not isinstance(target, int) or isinstance(target, bool) or not 0 <= target < len(ladder):
+            raise fail(400, "no such endpoint")
+        endpoint, model = ladder[target]
+        key = result_key(endpoint)
+        if key in qualifying and not qualifying[key].done():
+            raise fail(409, "this model is already being qualified")
+        qualify_state[key] = {"running": True, "done": 0, "total": 0, "error": None}
+
+        def progress(done: int, total: int) -> None:
+            qualify_state[key] |= {"done": done, "total": total}
+
+        async def body_task() -> None:
+            judge = model_judge(runtime.judge_model) if runtime.judge_model is not None else None
+            try:
+                # The same guards as a run: the model's own allowlisted client, and the cost cap.
+                result = await qualify(model, endpoint, max_cost_usd=runtime.settings.limits.max_cost_usd,
+                                       detector=refusal.Detector(judge), progress=progress)
+                await asyncio.to_thread(save_result, data_dir, result)
+            except asyncio.CancelledError:
+                raise
+            except (CostCapExceeded, CostUnknown) as exc:
+                qualify_state[key]["error"] = str(exc)
+            except Exception as exc:  # noqa: BLE001 - shown to the user, never lost
+                qualify_state[key]["error"] = scrub_text(f"{type(exc).__name__}: {exc}", [endpoint.api_key])
+            finally:
+                qualify_state[key]["running"] = False
+
+        qualifying[key] = asyncio.create_task(body_task(), name=f"qualify-{key}")
+        return {"ok": True, "key": key}
 
     # --- inbox: everything waiting on the user -----------------------------
 
@@ -364,7 +475,9 @@ def create_app(
                     items.append({
                         "thread_id": info.thread_id,
                         "task": info.task or snapshot.values.get("task"),
-                        "kind": "question" if call.get("kind") == "question" else "approval",
+                        # A refusal with no model left to try is a question that shows the reply.
+                        "kind": ("refusal" if (call.get("args") or {}).get("refusal") else "question")
+                                if call.get("kind") == "question" else "approval",
                         "index": index,
                         "call": call,
                         "taint_source": sources[0] if sources else None,
@@ -552,9 +665,23 @@ def create_app(
         rows = await get_health()
         return {"rows": rows, "blocking": {"coding": [r["id"] for r in health_checks.blocking(rows)]}}
 
+    def ladder_view() -> list[dict[str, Any]]:
+        return [{
+            "rung": rung, "base_url": endpoint.base_url, "model": endpoint.model, "host": endpoint.host,
+            "context_window": endpoint.context_window, "price_in": endpoint.price_in,
+            "price_out": endpoint.price_out, "is_local": endpoint.is_local,
+            # Only whether a key exists, as for the main endpoint.
+            "key_present": bool(endpoint.api_key),
+        } for rung, endpoint in enumerate(runtime.settings.ladder, start=1)]
+
     def endpoint_view() -> dict[str, Any]:
         endpoint = runtime.settings.endpoint
+        judge = runtime.settings.judge
         return {
+            "ladder": ladder_view(),
+            "max_reroutes": runtime.settings.limits.max_reroutes,
+            "weakening_detection": "on" if runtime.judge_model is not None else "off",
+            "judge": {"model": judge.model, "host": judge.host} if judge else None,
             "base_url": endpoint.base_url,
             "model": endpoint.model,
             "context_window": endpoint.context_window,
@@ -600,14 +727,22 @@ def create_app(
         write_overrides(runtime.settings.data_dir, values)
         runtime.settings = replace(runtime.settings, endpoint=candidate)
         if rebuild_model:
-            runtime.model = build_endpoint_model(candidate)
+            runtime.model = build_endpoint_model(candidate, allowed=allowed_hosts(runtime.settings))
         return endpoint_view()
 
     @app.post("/api/settings/test")
-    async def settings_test():
+    async def settings_test(request: Request):
         from app.server.probe import probe_endpoint
 
-        return await probe_endpoint(runtime.model)
+        try:
+            body = await request.json()
+        except ValueError:
+            body = {}
+        target = body.get("target", 0) if isinstance(body, dict) else 0
+        ladder = runtime.ladder()
+        if not isinstance(target, int) or isinstance(target, bool) or not 0 <= target < len(ladder):
+            raise fail(400, "no such endpoint")
+        return await probe_endpoint(ladder[target][1])
 
     # --- the built UI ------------------------------------------------------
 

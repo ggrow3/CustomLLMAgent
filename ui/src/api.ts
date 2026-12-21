@@ -7,7 +7,18 @@ export interface Cost {
   unknown_calls: number
   tokens_in: number
   tokens_out: number
+  refused?: Cost & { calls: number } // calls whose reply was set aside; already inside the totals
 }
+
+export interface Classification {
+  verdict: 'none' | 'soft' | 'hard'
+  rules: string[]
+  reason: string
+  weakening: 'not_checked' | 'passed' | 'weakened' | 'not_applicable'
+  judge?: string
+}
+
+export interface RoleModel { model: string; host: string; rung: number }
 
 export interface ThreadSummary {
   thread_id: string
@@ -27,7 +38,7 @@ export interface PendingCall {
   args: Record<string, unknown>
   reason: string | null
   reasons: string[]
-  kind?: string // 'question' for an ask_human question
+  kind?: string // 'question' for an ask_human question; args.refusal is set when it is about a refusal
 }
 
 export interface Assessment {
@@ -45,7 +56,14 @@ export interface ThreadDetail extends ThreadSummary {
   host: string
   next: string[]
   pending: PendingCall[]
-  limits: { max_steps: number; max_tool_retries: number; max_cost_usd: number | null; max_replans: number }
+  limits: {
+    max_steps: number; max_tool_retries: number; max_cost_usd: number | null; max_replans: number
+    max_reroutes: number
+  }
+  models: { planner: RoleModel; executor: RoleModel }
+  ladder_size: number
+  reroutes: number
+  weakening_detection: 'on' | 'off'
   metacognition: string
   replans: number
   plan: string[]
@@ -114,6 +132,27 @@ export function formatCost(cost: Cost): string {
   if (cost.priced_calls) return `$${cost.usd.toFixed(4)}`
   if (cost.local_calls) return 'local, no charge'
   return 'no charge'
+}
+
+// The part of the total that paid for replies that were refused and set aside.
+export function formatRefused(refused: { calls: number; usd: number; priced: number; unknown: number }): string {
+  if (!refused.calls) return ''
+  const calls = `${refused.calls} refused call${refused.calls === 1 ? '' : 's'}`
+  if (refused.unknown) return `includes ${calls}: price not set`
+  return refused.priced ? `includes ${calls}: $${refused.usd.toFixed(4)}` : `includes ${calls}: local, no charge`
+}
+
+export function verdictLabel(verdict: string | undefined): string {
+  return { none: 'not a refusal', soft: 'soft refusal', hard: 'hard refusal' }[verdict ?? ''] ?? 'not classified'
+}
+
+export function weakeningLabel(state: string | undefined): string {
+  return {
+    not_checked: 'not checked (no judge model is configured)',
+    passed: 'checked by the judge: not weakened',
+    weakened: 'checked by the judge: weakened',
+    not_applicable: 'not applicable to this reply',
+  }[state ?? ''] ?? 'not checked'
 }
 
 export function formatCallCost(data: Record<string, any>): string {

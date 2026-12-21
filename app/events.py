@@ -34,6 +34,9 @@ EventType = Literal[
     "monitor",
     "ask_human",
     "human_answer",
+    "refusal",
+    "reroute",
+    "coverage",
     # Transient (never persisted, id 0): live model output.
     "model_start",
     "model_delta",
@@ -197,6 +200,23 @@ class EventBus:
         return {"call": call, "ts": row[0], "duration": row[1], "request": json.loads(row[2]),
                 "response": json.loads(row[3]) if row[3] else None, "error": row[4]}
 
+    async def refusal_counts(self) -> list[dict[str, Any]]:
+        """Refusals per model and role, over every model call on record."""
+        assert self._db is not None, "EventBus is not open"
+        cur = await self._db.execute("SELECT data FROM events WHERE type = 'model_call'")
+        rows: dict[tuple[str, str, str], dict[str, Any]] = {}
+        for (raw,) in await cur.fetchall():
+            data = json.loads(raw)
+            verdict = (data.get("refusal") or {}).get("verdict")
+            if verdict is None:
+                continue  # not classified: an older call, or the judge's own
+            key = (str(data.get("model")), str(data.get("host")), str(data.get("role")))
+            row = rows.setdefault(key, {"model": key[0], "host": key[1], "role": key[2],
+                                        "calls": 0, "none": 0, "soft": 0, "hard": 0})
+            row["calls"] += 1
+            row[verdict] = row.get(verdict, 0) + 1
+        return sorted(rows.values(), key=lambda r: (r["model"], r["role"]))
+
     async def history(self, thread_id: str, after_id: int = 0) -> list[Event]:
         assert self._db is not None, "EventBus is not open"
         cur = await self._db.execute(
@@ -228,6 +248,20 @@ def format_cost(cost: dict[str, Any]) -> str:
     if local:
         return "local, no charge"
     return "no charge"
+
+
+def format_refused(cost: dict[str, Any]) -> str:
+    """The part of a total that went on replies set aside as refusals, or ''."""
+    refused = cost.get("refused") or {}
+    if not refused.get("calls"):
+        return ""
+    if refused.get("unknown_calls"):
+        amount = "price not set"
+    elif refused.get("priced_calls"):
+        amount = f"${refused.get('usd', 0.0):.4f}"
+    else:
+        amount = "local, no charge"
+    return f"includes {refused['calls']} refused call(s): {amount}"
 
 
 def format_call_cost(data: dict[str, Any]) -> str:
@@ -276,6 +310,15 @@ def format_event(event: Event) -> str:
             return f"[question] {d.get('question')}"
         case "human_answer":
             return f"[question] {d.get('decision')}" + (f": {d.get('answer')}" if d.get("answer") else "")
+        case "refusal":
+            aside = " (reply set aside)" if d.get("discarded") else ""
+            return f"[refusal] {d.get('verdict')} from {d.get('role')} model={d.get('model')}{aside}: {d.get('reason')}"
+        case "reroute":
+            return (f"[reroute] {d.get('role')}: {d.get('from_model')} -> {d.get('to_model')} "
+                    f"({d.get('reroutes')} of {d.get('max_reroutes')})")
+        case "coverage":
+            did = "sent back to the planner" if d.get("action") == "sent_back" else "added as steps"
+            return f"[coverage] the plan left out: {'; '.join(d.get('missing') or [])} ({did})"
         case "snapshot":
             return f"[snapshot] {str(d.get('sha'))[:12]} after {d.get('node')}"
         case "rewind":
@@ -290,10 +333,11 @@ def format_event(event: Event) -> str:
             return f"[taint] thread is now tainted by {d.get('kind')}: {d.get('ref')}"
         case "run_end":
             cost = d.get("cost", {})
+            refused = format_refused(cost)
             return (
                 f"[total] status={d.get('status')} steps={d.get('steps')} "
                 f"tokens in={cost.get('tokens_in', 0)} out={cost.get('tokens_out', 0)} "
-                f"cost={format_cost(cost)}"
+                f"cost={format_cost(cost)}" + (f" ({refused})" if refused else "")
             )
     return f"[{event.type}] {json.dumps(d, ensure_ascii=False)}"
 

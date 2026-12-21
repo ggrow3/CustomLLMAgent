@@ -58,7 +58,7 @@ async function turnOn(): Promise<void> {
           :data-thread="item.thread_id">
           <q-item-section>
             <q-item-label>
-              <b>{{ item.kind === 'question' ? 'Question' : item.call.tool }}</b> ·
+              <b>{{ item.kind === 'refusal' ? 'Refusal' : item.kind === 'question' ? 'Question' : item.call.tool }}</b> ·
               <RouterLink :to="`/threads/${item.thread_id}`" data-testid="inbox-thread">
                 {{ item.task || item.thread_id }}
               </RouterLink>
@@ -69,8 +69,9 @@ async function turnOn(): Promise<void> {
             <q-item-label caption data-testid="inbox-reason">
               {{ gateReason(item.call.reasons, item.taint_source) }}
             </q-item-label>
-            <template v-if="item.kind === 'question'">
+            <template v-if="item.kind !== 'approval'">
               <p class="question" data-testid="inbox-question">{{ item.call.args.question }}</p>
+              <pre v-if="item.kind === 'refusal'" class="args refused" data-testid="inbox-refusal-text">{{ (item.call.args.refusal as any).text }}</pre>
               <q-input v-model="answers[item.call.tool_call_id]" type="textarea" outlined dense rows="2"
                 label="Your answer" data-testid="inbox-answer-text" />
             </template>
@@ -80,11 +81,14 @@ async function turnOn(): Promise<void> {
             </p>
           </q-item-section>
           <q-item-section side top>
-            <div v-if="item.kind === 'question'" class="line">
+            <div v-if="item.kind !== 'approval'" class="line">
               <q-btn color="primary" unelevated no-caps dense padding="xs md" label="Send answer"
                 :disable="sending[item.thread_id] || !(answers[item.call.tool_call_id] ?? '').trim()"
                 data-testid="inbox-answer-send"
                 @click="decide(item, { decision: 'answer', answer: answers[item.call.tool_call_id].trim() })" />
+              <q-btn v-if="item.kind === 'refusal'" outline no-caps dense padding="xs md"
+                label="Use this reply as it is" :disable="sending[item.thread_id]" data-testid="inbox-answer-accept"
+                @click="decide(item, { decision: 'accept' })" />
               <q-btn outline color="negative" no-caps dense padding="xs md" label="Stop the run"
                 :disable="sending[item.thread_id]" data-testid="inbox-answer-stop"
                 @click="decide(item, { decision: 'stop' })" />

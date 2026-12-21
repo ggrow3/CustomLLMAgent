@@ -31,7 +31,7 @@ Approver = Callable[[list[dict[str, Any]]], Awaitable[dict[str, dict[str, Any]] 
 
 STOPPED = "stopped"
 PAUSED = "paused"
-TIGHTENABLE = ("max_steps", "max_tool_retries", "max_cost_usd", "max_replans")
+TIGHTENABLE = ("max_steps", "max_tool_retries", "max_cost_usd", "max_replans", "max_reroutes")
 
 
 class UsageError(Exception):
@@ -280,7 +280,7 @@ class RunManager:
             except Exception as exc:  # noqa: BLE001 - reported to the UI, never lost
                 # A provider's error can echo the request back, key included.
                 self.errors[thread_id] = scrub_text(
-                    f"{type(exc).__name__}: {exc}", [self.runtime.settings.endpoint.api_key])
+                    f"{type(exc).__name__}: {exc}", [endpoint.api_key for endpoint, _ in self.runtime.ladder()])
                 await self.runtime.bus.emit(
                     thread_id, "run_end",
                     {"status": "failed", "error": self.errors[thread_id], "steps": 0,

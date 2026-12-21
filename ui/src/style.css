@@ -222,3 +222,17 @@ body.body--dark .del { color: #ff7b72; }
 .signal { border: 1px solid var(--line); border-radius: 4px; padding: 0.35rem 0.5rem; margin-bottom: 0.4rem; }
 .signal.fired { border-color: #b42318; background: var(--warn-bg); }
 .ev.monitor .body > div:first-child, .ev.ask_human .body > div:first-child { font-weight: 600; }
+
+/* --- Phase 6: refusals and qualification --- */
+.classification { border: 1px solid var(--line); border-radius: 4px; padding: 0.4rem 0.6rem; margin: 0.6rem 0; background: var(--ground); }
+.classification h3 { margin-top: 0; }
+.classification[data-verdict="hard"], .classification[data-verdict="soft"] { border-color: #b42318; }
+.ev.refusal .body > div:first-child, .ev.reroute .body > div:first-child { font-weight: 600; }
+pre.refused { border-left: 3px solid #b42318; white-space: pre-wrap; }
+table.plain { width: 100%; border-collapse: collapse; margin: 0.4rem 0 0.8rem; }
+table.plain th, table.plain td { text-align: left; vertical-align: top; padding: 0.35rem 0.6rem 0.35rem 0; border-bottom: 1px solid var(--line); }
+table.plain th { font-weight: 600; white-space: nowrap; }
+table.plain td .muted { display: block; }
+h2.section { margin-top: 2rem; padding-top: 1rem; border-top: 1px solid var(--line); }
+.subhead { font-weight: 600; margin: 1rem 0 0.3rem; }
+.targets { display: flex; flex-direction: column; gap: 0.5rem; margin: 0.6rem 0 1rem; }

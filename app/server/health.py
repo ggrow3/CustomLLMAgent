@@ -14,23 +14,27 @@ def _row(id_: str, name: str, ok: bool, detail: str, fix: str = "") -> dict[str,
     return {"id": id_, "name": name, "ok": ok, "detail": detail, "fix": "" if ok else fix}
 
 
-async def check_endpoint(settings: Settings) -> dict[str, Any]:
-    endpoint = settings.endpoint
+async def check_endpoint(settings: Settings, rung: int = 0) -> dict[str, Any]:
+    """Is the endpoint answering? `rung` 0 is the endpoint from .env; n is the n-th ladder endpoint."""
+    endpoint = settings.endpoint if rung == 0 else settings.ladder[rung - 1]
+    id_, name = ("endpoint", "Model endpoint") if rung == 0 else (f"ladder_{rung}", f"Ladder endpoint {rung}")
     url = endpoint.base_url.rstrip("/") + "/models"
     headers = {"Authorization": f"Bearer {endpoint.api_key}"} if endpoint.api_key else {}
-    fix = f"Start the model server at {endpoint.base_url}, or correct the address in Settings."
+    fix = (f"Start the model server at {endpoint.base_url}, or correct the address in Settings." if rung == 0
+           else f"Start the model server at {endpoint.base_url}, or correct LADDER_{rung}_BASE_URL in .env. "
+                "Until then a reroute to this model will fail.")
     try:
         async with guarded_http_client({endpoint.host}) as client:
             response = await client.get(url, headers=headers, timeout=4.0)
     except Exception as exc:  # noqa: BLE001 - any failure is "not reachable"
-        return _row("endpoint", "Model endpoint", False, f"{endpoint.host}: {type(exc).__name__}", fix)
+        return _row(id_, name, False, f"{endpoint.host}: {type(exc).__name__}", fix)
     if response.status_code in (401, 403):
-        return _row("endpoint", "Model endpoint", False,
+        return _row(id_, name, False,
                     f"{endpoint.host} refused the request (HTTP {response.status_code})",
                     "Check the API key in .env.")
     if response.status_code >= 500:
-        return _row("endpoint", "Model endpoint", False, f"{endpoint.host} answered HTTP {response.status_code}", fix)
-    return _row("endpoint", "Model endpoint", True, f"{endpoint.host} is reachable, model {endpoint.model}")
+        return _row(id_, name, False, f"{endpoint.host} answered HTTP {response.status_code}", fix)
+    return _row(id_, name, True, f"{endpoint.host} is reachable, model {endpoint.model}")
 
 
 def check_key(settings: Settings) -> dict[str, Any]:
@@ -61,8 +65,12 @@ async def check_image(settings: Settings, docker_ok: bool) -> dict[str, Any]:
 
 
 async def run_checks(settings: Settings) -> list[dict[str, Any]]:
-    endpoint, docker = await asyncio.gather(check_endpoint(settings), check_docker())
-    return [endpoint, check_key(settings), docker, await check_image(settings, docker["ok"])]
+    endpoint, docker, *ladder = await asyncio.gather(
+        check_endpoint(settings), check_docker(),
+        *(check_endpoint(settings, rung) for rung in range(1, len(settings.ladder) + 1)))
+    # A ladder endpoint that is down does not stop a run from starting: it
+    # matters only if a reroute reaches it.
+    return [endpoint, check_key(settings), docker, await check_image(settings, docker["ok"]), *ladder]
 
 
 # What a mode needs before a run may start.

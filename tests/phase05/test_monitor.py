@@ -292,9 +292,10 @@ async def test_p05_d06_with_metacognition_off_there_is_no_monitor_and_no_self_as
     script = Script(call("list_files", **LIST), repeat_last=True, plans=[PLAN_WITH_ASSESSMENT])
     async with harness(off, script) as h:
         drawn = h.graph.get_graph()
+        # AskHuman stays (Phase 6): a refusal with no model left to try pauses there in every mode.
         assert set(drawn.nodes) == {"__start__", "__end__", "RecallMemory", "Plan", "Execute", "ApprovalGate",
-                                    "TestAndVerify", "Reflect"}
-        assert "Monitor" not in drawn.draw_mermaid() and "AskHuman" not in drawn.draw_mermaid()
+                                    "TestAndVerify", "Reflect", "AskHuman"}
+        assert "Monitor" not in drawn.draw_mermaid()
         values = await h.run()
         events = await h.events()
     assert values["status"] == "max_steps"  # the loop ran to the limit: nothing watched it

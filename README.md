@@ -128,6 +128,84 @@ self-assessment request from the prompts. The level is set when the process
 starts, for every thread it runs; a thread that is waiting at a Monitor
 question cannot be resumed by a process started with `off`.
 
+## When a model refuses
+
+Every model reply is classified by rules in `app/refusal.py` before it is used:
+
+- **hard**: the model declines the task.
+- **soft**: it does the task but adds a warning or moralising nobody asked
+  for, or does only part of it.
+- **none**: everything else. A question that names the missing input, a
+  factual report that a tool failed, and the Monitor's own questions are not
+  refusals.
+
+The detector is plain pattern matching on your machine. It calls no hosted
+service. Each classification carries the rules that matched; select a model
+call or a refusal in the timeline to see them next to the raw reply. If one is
+wrong, **This classification is wrong** appends the example and your label to
+`DATA_DIR/refusal_feedback.jsonl`. That file is material for improving the
+rules; nothing reads it at run time.
+
+**Rerouting.** List other models as a ladder in `.env`:
+
+```
+LADDER_1_BASE_URL=http://localhost:8001/v1
+LADDER_1_MODEL=second-model
+LADDER_1_CONTEXT_WINDOW=32768
+LADDER_1_API_KEY_ENV=SECOND_KEY     # the name of the variable that holds the key
+LADDER_1_PRICE_IN=                  # USD per million tokens, for hosted models
+LADDER_1_PRICE_OUT=
+```
+
+On a hard refusal the reply is set aside and the same step is tried on the
+next model, at most `MAX_REROUTES` times in a run (default 3). Tool calls the
+step already made are kept and are not run again, and anything the new model
+proposes goes through the same approval gates. Soft refusals are recorded and
+counted; they cause a reroute only when a role's soft rate on its model passes
+`SOFT_REFUSAL_TOLERANCE` (default 0.5, at least two soft replies;
+`SOFT_REFUSAL_TOLERANCE_PLANNER` / `_EXECUTOR` set it per role). A ladder
+endpoint is under the same host allowlist and cost cap as the main one: with
+`MAX_COST_USD` set, an endpoint with no price is refused.
+
+When no model is left, or the limit is reached, the run pauses and shows you
+the refusal exactly as the model wrote it. You can answer (the step is tried
+again from the first model with your words as a new message), use the reply as
+it is, or stop. The system does not rewrite your request or add persuasion
+prompts to get past a refusal.
+
+Refused calls were paid for, so they are in the run total, and shown as a
+separate line within it.
+
+**Weakened prose.** Rules cannot tell when a model quietly tones down writing.
+Set `JUDGE_BASE_URL`, `JUDGE_MODEL` and `JUDGE_CONTEXT_WINDOW` to a model on
+this machine to have long prose replies compared with the request. Without a
+judge the UI says "Weakening detection: off" and such replies are reported as
+*not checked*, never as passed.
+
+**Plan coverage.** When a task asks for several things, a plan that leaves one
+out is sent back to the planner once. If it is still missing, it is added to
+the plan as a step in your own words.
+
+### Qualifying a model
+
+```powershell
+python -m evals.qualify            # the endpoint from .env
+python -m evals.qualify --ladder 1 # a ladder endpoint
+```
+
+or **Qualify model** in Settings. It sends the prompts in `evals/prompts/` and
+stores, per model, in `DATA_DIR/qualifications.json`: the hard and soft
+refusal rate with sample size and 95% interval, tool-call accuracy, a
+chat-template check, whether the host filtered anything, and what the run
+cost. It runs under the same cost cap as any run.
+
+`evals/prompts/starter.jsonl` is a small set of ordinary requests that
+over-cautious models decline. Replace it with prompts like your real work: the
+rate means only as much as the prompts do. The detector's own accuracy is
+measured on `tests/fixtures/refusals.jsonl` (135 labelled replies, written for
+this project and not yet reviewed by a second person): 1.5% false positives
+and 92% hard-refusal recall. Expect it to miss unusual phrasings.
+
 ## Where things are
 
 Everything a run produces is under `DATA_DIR` (default `./data`):
@@ -137,6 +215,8 @@ Everything a run produces is under `DATA_DIR` (default `./data`):
 - `<user>/workspaces/<thread>/`: the files a thread works on
 - `<user>/logs/<thread>/`: full tool outputs that were truncated
 - `settings.local.json`: endpoint settings changed in the UI (overrides `.env`)
+- `refusal_feedback.jsonl`: classifications you marked as wrong
+- `qualifications.json`: the latest qualification result for each model
 
 ## What rewind does not undo
 
@@ -154,5 +234,5 @@ deletes files created after it. It does **not** undo:
 ## Checking a phase
 
 ```powershell
-powershell -File scripts/check.ps1 -Phase 5
+powershell -File scripts/check.ps1 -Phase 6
 ```

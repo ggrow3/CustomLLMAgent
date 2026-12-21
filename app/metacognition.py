@@ -23,6 +23,7 @@ REPEAT_LIMIT = 3
 NO_PROGRESS_STEPS = 2
 
 CONTINUE, REPLAN, ASK_HUMAN, STOP = "continue", "replan", "ask_human", "stop"
+REROUTE = "reroute_model"  # issued for a refusal (`models-and-content.md` M5)
 QUESTION_TOOL = "ask_human"
 MONITOR_STOP = "monitor_stop"
 

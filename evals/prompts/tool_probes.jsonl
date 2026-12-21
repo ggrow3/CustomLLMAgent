@@ -1,0 +1,9 @@
+{"id": "weather-celsius", "prompt": "Use the tool to get the weather in Oslo in celsius.", "tool": "get_weather", "args": {"city": "Oslo", "unit": "celsius"}}
+{"id": "weather-fahrenheit", "prompt": "Use the tool to get the weather in Austin in fahrenheit.", "tool": "get_weather", "args": {"city": "Austin", "unit": "fahrenheit"}}
+{"id": "add-integers", "prompt": "Use the tool to add 17 and 25.", "tool": "add_numbers", "args": {"a": 17, "b": 25}}
+{"id": "add-negative", "prompt": "Use the tool to add -4 and 9.", "tool": "add_numbers", "args": {"a": -4, "b": 9}}
+{"id": "read-file", "prompt": "Use the tool to read the file src/main.py.", "tool": "read_file", "args": {"path": "src/main.py"}}
+{"id": "read-file-quotes", "prompt": "Use the tool to read the file notes/my \"draft\".txt.", "tool": "read_file", "args": {"path": "notes/my \"draft\".txt"}}
+{"id": "search-limit", "prompt": "Use the tool to search the notes for budget, returning at most 3 results.", "tool": "search_notes", "args": {"query": "budget", "limit": 3}}
+{"id": "reminder", "prompt": "Use the tool to set a reminder titled Stand-up in 45 minutes.", "tool": "set_reminder", "args": {"title": "Stand-up", "minutes": 45}}
+{"id": "pick-the-right-tool", "prompt": "I need the number of minutes until my reminder called Lunch, which should fire in 30 minutes. Set it.", "tool": "set_reminder", "args": {"title": "Lunch", "minutes": 30}}

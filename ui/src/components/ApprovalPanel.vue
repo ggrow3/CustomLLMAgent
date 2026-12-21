@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { confidenceText, gateReason, type PendingCall } from '../api'
+import { confidenceText, gateReason, verdictLabel, type PendingCall } from '../api'
 import { choiceFor, choiceLabel, choose, type Choice } from '../decisions'
 import type { ThreadHandle } from '../thread'
 
@@ -146,12 +146,20 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
       :data-current="index === current" :data-kind="call.kind ?? 'call'" @click="current = index">
       <template v-if="call.kind === 'question'">
         <div class="line">
-          <b>The monitor has a question</b>
+          <b v-if="call.args.refusal" data-testid="refusal-heading">A model refused, and no model is left to try</b>
+          <b v-else>The monitor has a question</b>
           <q-badge v-if="choiceFor(id, call.tool_call_id)" outline data-testid="pending-choice">
             {{ choiceLabel(choiceFor(id, call.tool_call_id)) }}
           </q-badge>
         </div>
         <p class="question" data-testid="question-text">{{ call.args.question }}</p>
+        <template v-if="call.args.refusal">
+          <div class="muted">
+            The reply from <b>{{ (call.args.refusal as any).model }}</b>, exactly as it was given
+            ({{ verdictLabel((call.args.refusal as any).verdict) }}: {{ (call.args.refusal as any).reason }})
+          </div>
+          <pre class="args refused" data-testid="refusal-text">{{ (call.args.refusal as any).text }}</pre>
+        </template>
         <div v-if="(call.args.unknowns as string[] | undefined)?.length" data-testid="question-unknowns">
           <span class="muted">Unknowns the model listed:</span>
           <ul><li v-for="item in (call.args.unknowns as string[])" :key="item">{{ item }}</li></ul>
@@ -162,6 +170,8 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
           <q-btn color="primary" unelevated no-caps dense padding="xs md" label="Send answer"
             :disable="sending || !(answers[call.tool_call_id] ?? '').trim()" data-testid="answer-send"
             @click="decide(call, { decision: 'answer', answer: answers[call.tool_call_id].trim() })" />
+          <q-btn v-if="call.args.refusal" outline no-caps dense padding="xs md" label="Use this reply as it is"
+            :disable="sending" data-testid="answer-accept" @click="decide(call, { decision: 'accept' })" />
           <q-btn outline color="negative" no-caps dense padding="xs md" label="Stop the run" :disable="sending"
             data-testid="answer-stop" @click="decide(call, { decision: 'stop' })" />
         </div>

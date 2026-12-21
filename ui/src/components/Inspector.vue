@@ -1,7 +1,10 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { api, apiText, confidenceText, formatCallCost, gateReason, type AgentEvent } from '../api'
+import {
+  api, apiText, confidenceText, formatCallCost, gateReason, verdictLabel, weakeningLabel,
+  type AgentEvent, type Classification,
+} from '../api'
 import type { ThreadHandle } from '../thread'
 
 const props = defineProps<{ handle: ThreadHandle }>()
@@ -81,6 +84,44 @@ watch(
   { immediate: true },
 )
 
+// --- refusal classification ---------------------------------------------
+// Shown for a model call and for the refusal event raised from it.
+const classified = computed<{ call: string; found: Classification; text: string } | null>(() => {
+  const e = event.value
+  if (!e) return null
+  if (e.type === 'model_call' && e.data.refusal) return { call: e.data.call, found: e.data.refusal, text: e.data.text ?? '' }
+  if (e.type === 'refusal') {
+    return {
+      call: e.data.call,
+      found: { verdict: e.data.verdict, rules: e.data.rules, reason: e.data.reason, weakening: e.data.weakening },
+      text: e.data.text ?? '',
+    }
+  }
+  return null
+})
+const otherLabels = computed(() => ['none', 'soft', 'hard'].filter((label) => label !== classified.value?.found.verdict))
+const correcting = ref(false)
+const correction = ref('')
+const correctionFailed = ref(false)
+watch(() => event.value?.id, () => {
+  correcting.value = false
+  correction.value = ''
+})
+async function markWrong(label: string): Promise<void> {
+  const target = classified.value
+  if (!target) return
+  try {
+    const saved = await api<{ file: string }>(
+      `/api/threads/${view.id}/calls/${target.call}/classification`, 'POST', { label })
+    correctionFailed.value = false
+    correction.value = `Recorded as "${verdictLabel(label)}" in ${saved.file}. The detector itself is unchanged.`
+  } catch (cause) {
+    correctionFailed.value = true
+    correction.value = (cause as Error).message
+  }
+  correcting.value = false
+}
+
 // --- tool calls: the call and its result are two events --------------------
 function nth(type: string, tool: string, upTo: number): number {
   return view.events.filter((e) => e.type === type && e.data.tool === tool && e.id <= upTo).length
@@ -126,7 +167,9 @@ const approval = computed(() => {
 })
 
 // --- limits ------------------------------------------------------------------
-const form = reactive({ max_steps: 0, max_tool_retries: 0, max_cost_usd: null as number | null, max_replans: 0 })
+const form = reactive({
+  max_steps: 0, max_tool_retries: 0, max_cost_usd: null as number | null, max_replans: 0, max_reroutes: 0,
+})
 const message = ref('')
 const failed = ref(false)
 
@@ -143,7 +186,7 @@ async function lower(): Promise<void> {
   message.value = ''
   const now = detail.value!.limits
   const body: Record<string, number> = {}
-  for (const name of ['max_steps', 'max_tool_retries', 'max_cost_usd', 'max_replans'] as const) {
+  for (const name of ['max_steps', 'max_tool_retries', 'max_cost_usd', 'max_replans', 'max_reroutes'] as const) {
     const value = number(form[name])
     if (value !== null && value !== now[name]) body[name] = value
   }
@@ -192,6 +235,32 @@ async function lower(): Promise<void> {
         <p v-if="event.type === 'model_error'" class="state error" style="padding: 0" data-testid="call-error">
           {{ event.data.error }}
         </p>
+        <div v-if="classified" class="classification" data-testid="classification"
+          :data-verdict="classified.found.verdict">
+          <h3>Refusal classification</h3>
+          <dl>
+            <dt>Verdict</dt>
+            <dd data-testid="classification-verdict">{{ verdictLabel(classified.found.verdict) }}</dd>
+            <dt>Reason</dt><dd data-testid="classification-reason">{{ classified.found.reason }}</dd>
+            <dt>Weakening</dt>
+            <dd data-testid="classification-weakening">{{ weakeningLabel(classified.found.weakening) }}</dd>
+          </dl>
+          <div class="muted">The reply, exactly as the model gave it</div>
+          <pre class="text" data-testid="classification-reply">{{ classified.text || '(no text: the reply was a tool call)' }}</pre>
+          <div class="line" style="margin-top: 0.4rem">
+            <q-btn v-if="!correcting" outline no-caps dense padding="xs md" label="This classification is wrong"
+              data-testid="classification-wrong" @click="correcting = true" />
+            <template v-else>
+              <span class="muted">It should be:</span>
+              <q-btn v-for="label in otherLabels" :key="label" outline no-caps dense padding="xs md"
+                :label="verdictLabel(label)" :data-testid="`classification-label-${label}`"
+                @click="markWrong(label)" />
+              <q-btn flat no-caps dense padding="xs md" label="Cancel" @click="correcting = false" />
+            </template>
+          </div>
+          <p v-if="correction" :class="correctionFailed ? 'state error' : 'muted'" style="padding: 0" role="status"
+            data-testid="classification-saved">{{ correction }}</p>
+        </div>
         <div v-if="payloadState === 'loading'" class="state" data-testid="payload-loading">Loading the call…</div>
         <div v-else-if="payloadState === 'error'" class="state error" data-testid="payload-error">
           <p>The call's details could not be loaded: {{ payloadError }}</p>
@@ -269,6 +338,65 @@ async function lower(): Promise<void> {
         </template>
       </template>
 
+      <!-- A refusal: the classification next to the reply it was made from. -->
+      <template v-else-if="event.type === 'refusal'">
+        <dl>
+          <dt>Role</dt><dd>{{ event.data.role }}</dd>
+          <dt>Model</dt><dd data-testid="refusal-model">{{ event.data.model }}</dd>
+          <dt>Host</dt><dd>{{ event.data.host }}</dd>
+          <dt>Reply</dt>
+          <dd data-testid="refusal-kept">{{ event.data.discarded ? 'set aside; the step is tried again' : 'kept and used' }}</dd>
+          <dt>Cost</dt><dd data-testid="refusal-cost">{{ formatCallCost(event.data) }}</dd>
+          <template v-if="event.data.verdict === 'soft'">
+            <dt>Soft rate</dt>
+            <dd data-testid="refusal-rate">
+              {{ event.data.soft }} of {{ event.data.calls }} calls by this role on this model
+              (tolerance {{ Math.round(event.data.tolerance * 100) }}%)
+            </dd>
+          </template>
+        </dl>
+        <div v-if="classified" class="classification" data-testid="classification"
+          :data-verdict="classified.found.verdict">
+          <h3>Refusal classification</h3>
+          <dl>
+            <dt>Verdict</dt>
+            <dd data-testid="classification-verdict">{{ verdictLabel(classified.found.verdict) }}</dd>
+            <dt>Reason</dt><dd data-testid="classification-reason">{{ classified.found.reason }}</dd>
+            <dt>Weakening</dt>
+            <dd data-testid="classification-weakening">{{ weakeningLabel(classified.found.weakening) }}</dd>
+          </dl>
+          <div class="muted">The reply, exactly as the model gave it</div>
+          <pre class="text" data-testid="classification-reply">{{ classified.text || '(no text: the reply was a tool call)' }}</pre>
+          <div class="line" style="margin-top: 0.4rem">
+            <q-btn v-if="!correcting" outline no-caps dense padding="xs md" label="This classification is wrong"
+              data-testid="classification-wrong" @click="correcting = true" />
+            <template v-else>
+              <span class="muted">It should be:</span>
+              <q-btn v-for="label in otherLabels" :key="label" outline no-caps dense padding="xs md"
+                :label="verdictLabel(label)" :data-testid="`classification-label-${label}`"
+                @click="markWrong(label)" />
+              <q-btn flat no-caps dense padding="xs md" label="Cancel" @click="correcting = false" />
+            </template>
+          </div>
+          <p v-if="correction" :class="correctionFailed ? 'state error' : 'muted'" style="padding: 0" role="status"
+            data-testid="classification-saved">{{ correction }}</p>
+        </div>
+      </template>
+
+      <!-- A reroute: which model the role left, and which it moved to. -->
+      <template v-else-if="event.type === 'reroute'">
+        <dl>
+          <dt>Role</dt><dd>{{ event.data.role }}</dd>
+          <dt>From</dt><dd data-testid="reroute-from">{{ event.data.from_model }} at {{ event.data.from_host }}</dd>
+          <dt>To</dt><dd data-testid="reroute-to">{{ event.data.to_model }} at {{ event.data.to_host }}</dd>
+          <dt>Because</dt>
+          <dd>{{ event.data.trigger === 'soft_rate' ? 'the soft refusal rate passed the tolerance' : 'a hard refusal' }}</dd>
+          <dt>Reroutes</dt>
+          <dd data-testid="reroute-count">{{ event.data.reroutes }} of {{ event.data.max_reroutes }}</dd>
+        </dl>
+        <p class="muted">Tool calls already made are kept: the new model continues the same step.</p>
+      </template>
+
       <!-- A monitor decision: the signals it looked at, and which fired. -->
       <template v-else-if="event.type === 'monitor'">
         <dl>
@@ -295,13 +423,18 @@ async function lower(): Promise<void> {
       <template v-else-if="event.type === 'ask_human' || event.type === 'human_answer'">
         <template v-if="event.type === 'ask_human'">
           <p data-testid="question-detail">{{ event.data.question }}</p>
+          <template v-if="event.data.refusal">
+            <h3>The refused reply, exactly as given</h3>
+            <pre class="text" data-testid="question-refusal">{{ event.data.refusal.text }}</pre>
+          </template>
           <template v-if="event.data.unknowns?.length">
             <h3>Unknowns</h3>
             <ul><li v-for="item in event.data.unknowns" :key="item">{{ item }}</li></ul>
           </template>
         </template>
         <dl v-else>
-          <dt>Decision</dt><dd>{{ event.data.decision === 'stop' ? 'stop the run' : 'answered' }}</dd>
+          <dt>Decision</dt>
+          <dd>{{ ({ stop: 'stop the run', accept: 'use the reply as it is' } as Record<string, string>)[event.data.decision] ?? 'answered' }}</dd>
           <template v-if="event.data.answer"><dt>Answer</dt><dd>{{ event.data.answer }}</dd></template>
         </dl>
       </template>
@@ -326,6 +459,10 @@ async function lower(): Promise<void> {
     <dl v-if="detail">
       <dt>Steps</dt><dd data-testid="steps">{{ detail.steps }} of {{ detail.limits.max_steps }}</dd>
       <dt>Endpoint</dt><dd>{{ detail.host }}</dd>
+      <dt>Planner</dt><dd data-testid="run-planner-model">{{ detail.models.planner.model }}</dd>
+      <dt>Executor</dt><dd data-testid="run-executor-model">{{ detail.models.executor.model }}</dd>
+      <dt>Reroutes</dt><dd data-testid="run-reroutes">{{ detail.reroutes }} of {{ detail.limits.max_reroutes }}</dd>
+      <dt>Weakening detection</dt><dd data-testid="run-weakening">{{ detail.weakening_detection }}</dd>
       <dt>Next</dt><dd>{{ detail.next.join(', ') || 'nothing (ended)' }}</dd>
       <template v-if="detail.metacognition !== 'off'">
         <dt>Metacognition</dt><dd data-testid="run-metacognition">{{ detail.metacognition }}</dd>
@@ -360,6 +497,8 @@ async function lower(): Promise<void> {
         data-testid="limit-cost" />
       <q-input v-if="detail?.metacognition !== 'off'" v-model.number="form.max_replans" type="number" min="0"
         outlined dense label="Maximum replans" data-testid="limit-replans" />
+      <q-input v-model.number="form.max_reroutes" type="number" min="0" outlined dense label="Maximum reroutes"
+        data-testid="limit-reroutes" />
       <q-btn outline no-caps dense label="Apply" data-testid="limits-apply" @click="lower" />
       <div v-if="message" :class="failed ? 'state error' : 'muted'" style="padding: 0" role="status"
         data-testid="limits-message">

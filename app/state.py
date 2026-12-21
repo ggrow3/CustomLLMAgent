@@ -83,6 +83,16 @@ def logical_or(left: bool | None, right: bool | None) -> bool:
     return bool(left) or bool(right)
 
 
+def sum_tallies(left: dict[str, dict[str, int]] | None, right: dict[str, dict[str, int]] | None):
+    """Per-role, per-model refusal counts: {"role|model": {"calls", "soft", "hard"}}."""
+    merged = {key: dict(value) for key, value in (left or {}).items()}
+    for key, value in (right or {}).items():
+        target = merged.setdefault(key, {})
+        for name, count in value.items():
+            target[name] = target.get(name, 0) + count
+    return merged
+
+
 def empty_cost() -> dict[str, Any]:
     return {
         "usd": 0.0,
@@ -154,6 +164,14 @@ class AgentState(TypedDict, total=False):
     # Failing test runs: {signature, tree, changes, replans}.
     verify_log: Annotated[list[dict[str, Any]], operator.add]
 
+    # Refusal handling (`models-and-content.md` M4, M5). Not metacognition:
+    # it works the same with --metacognition off.
+    ladder_position: dict[str, int]  # role -> index into the reroute ladder
+    refusal_counts: Annotated[dict[str, dict[str, int]], sum_tallies]
+    refusal_pending: dict[str, Any] | None  # a reply that was set aside, awaiting a decision
+    accepted_reply: dict[str, Any] | None  # a set-aside reply the user chose to keep
+    resume_role: str | None  # the role the next node runs for, after a reroute or an answer
+
 
 def initial_state(task: str, mode: str = "coding", snapshot_sha: str | None = None) -> AgentState:
     return AgentState(
@@ -186,4 +204,9 @@ def initial_state(task: str, mode: str = "coding", snapshot_sha: str | None = No
         questions_asked=0,
         workspace_changes=0,
         verify_log=[],
+        ladder_position={},
+        refusal_counts={},
+        refusal_pending=None,
+        accepted_reply=None,
+        resume_role=None,
     )

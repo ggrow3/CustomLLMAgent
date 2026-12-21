@@ -35,9 +35,16 @@ function title(event: AgentEvent): string {
     case 'monitor':
       return `Monitor: ${String(d.decision).replace('_', ' ')}`
     case 'ask_human':
-      return 'Question for you'
+      return d.refusal ? 'Refused, and no model is left to try' : 'Question for you'
     case 'human_answer':
+      if (d.decision === 'accept') return 'You accepted the reply as it is'
       return d.decision === 'stop' ? 'You stopped the run' : `Your answer: ${d.answer}`
+    case 'refusal':
+      return `${d.verdict === 'hard' ? 'Hard' : 'Soft'} refusal · ${d.role} · ${d.model}`
+    case 'reroute':
+      return `Rerouted ${d.role}: ${d.from_model} → ${d.to_model}`
+    case 'coverage':
+      return d.action === 'added' ? 'Plan coverage: missing items added as steps' : 'Plan coverage: sent back to the planner'
     case 'taint':
       return `Untrusted content entered: ${d.kind} ${d.ref}`
     case 'snapshot':
@@ -61,6 +68,15 @@ function sub(event: AgentEvent): string {
   if (event.type === 'approval_request') return gateReason(d.reasons, props.view.detail?.taint_sources?.[0])
   if (event.type === 'run_end' && d.error) return d.error
   if (event.type === 'ask_human') return d.question ?? ''
+  if (event.type === 'refusal') {
+    const kept = d.discarded ? 'reply set aside' : 'reply kept'
+    return `${d.reason} · ${kept}`
+  }
+  if (event.type === 'reroute') {
+    const why = d.trigger === 'soft_rate' ? 'soft refusal rate over the tolerance' : 'hard refusal'
+    return `${why} · reroute ${d.reroutes} of ${d.max_reroutes}`
+  }
+  if (event.type === 'coverage') return `left out: ${(d.missing ?? []).join('; ')}`
   if (event.type === 'monitor') {
     const found = (d.findings ?? []).join('; ') || d.reason
     return d.decision === 'continue' ? found : `${found} · replans ${d.replans} of ${d.max_replans}`
@@ -69,7 +85,7 @@ function sub(event: AgentEvent): string {
 }
 function body(event: AgentEvent): string {
   const d = event.data
-  if (event.type === 'model_call') return d.text ?? ''
+  if (event.type === 'model_call' || event.type === 'refusal') return d.text ?? ''
   if (event.type === 'tool_call') return JSON.stringify(d.args, null, 2)
   if (event.type === 'tool_result' && !d.summary) return d.preview ?? ''
   return ''
@@ -79,6 +95,7 @@ const LABELS: Record<string, string> = {
   tool_result: 'result', approval_request: 'approval', approval_decision: 'approval', taint: 'taint',
   snapshot: 'snapshot', control: 'control', rewind: 'rewind', fork: 'fork',
   monitor: 'monitor', ask_human: 'question', human_answer: 'question',
+  refusal: 'refusal', reroute: 'reroute', coverage: 'coverage',
 }
 
 // --- filters, kept in the URL ---------------------------------------------

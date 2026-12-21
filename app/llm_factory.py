@@ -23,14 +23,22 @@ from typing import Any, AsyncIterator, Awaitable, Callable
 
 import httpx2 as httpx
 from pydantic_ai import PartDeltaEvent, PartStartEvent, TextPart, TextPartDelta
-from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelResponse
+from pydantic_ai.direct import model_request
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelMessagesTypeAdapter,
+    ModelRequest,
+    ModelResponse,
+    SystemPromptPart,
+    UserPromptPart,
+)
 from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 from pydantic_ai.settings import ModelSettings
 
-from app.config import Endpoint, Limits
+from app.config import ConfigError, Endpoint, Limits, Settings
 from app.costs import check_cap_before_call, cost_of_call
 from app.redact import scrub, scrub_text
 from app.safety import StepLimitExceeded
@@ -82,12 +90,20 @@ def guarded_http_client(
     )
 
 
-def build_endpoint_model(endpoint: Endpoint, http_client: httpx.AsyncClient | None = None) -> Model:
-    """The OpenAI-compatible model for the configured endpoint.
+def allowed_hosts(settings: Settings) -> set[str]:
+    """The host allowlist: the configured endpoint and the ladder hosts (A10)."""
+    return {settings.endpoint.host, *(endpoint.host for endpoint in settings.ladder)}
 
-    The only host its HTTP client will talk to is the endpoint's own.
+
+def build_endpoint_model(
+    endpoint: Endpoint, http_client: httpx.AsyncClient | None = None, allowed: set[str] | None = None
+) -> Model:
+    """The OpenAI-compatible model for an endpoint.
+
+    Its HTTP client talks only to hosts on the allowlist: by default the
+    endpoint's own host.
     """
-    client = http_client or guarded_http_client({endpoint.host})
+    client = http_client or guarded_http_client(allowed or {endpoint.host})
     provider = OpenAICompatibleProvider(
         "endpoint",
         base_url=endpoint.base_url,
@@ -96,6 +112,33 @@ def build_endpoint_model(endpoint: Endpoint, http_client: httpx.AsyncClient | No
         http_client=client,
     )
     return OpenAIChatModel(endpoint.model, provider=provider)
+
+
+def build_judge_model(endpoint: Endpoint) -> Model:
+    """The judge model. It is local, and its client can reach nothing else."""
+    if not endpoint.is_local:
+        raise ConfigError(f"the judge model must be local, got host {endpoint.host!r}")
+    return build_endpoint_model(endpoint, allowed={endpoint.host})
+
+
+def model_judge(model: Model, record: Callable[[int, int, float, str], Awaitable[None]] | None = None):
+    """A judge for `app.refusal.Detector`: asks the model, returns its raw reply."""
+    from app.refusal import JUDGE_INSTRUCTIONS, judge_prompt
+
+    async def judge(request: str, reply: str) -> str:
+        started = time.monotonic()
+        response = await model_request(
+            model,
+            [ModelRequest(parts=[SystemPromptPart(JUDGE_INSTRUCTIONS), UserPromptPart(judge_prompt(request, reply))])],
+            model_settings={"max_tokens": 120},
+        )
+        text = response_text(response)
+        if record is not None:
+            await record(response.usage.input_tokens or 0, response.usage.output_tokens or 0,
+                         round(time.monotonic() - started, 3), text)
+        return text
+
+    return judge
 
 
 # --- token estimation ------------------------------------------------------
@@ -167,6 +210,13 @@ class Budget:
     current_call: str | None = None
     # Called with the messages before each request; may raise to end the step.
     before_request: Callable[[list[ModelMessage]], None] | None = None
+    # Refusal detection (M4). `classify` gives each reply a verdict, which goes
+    # in the model_call event; `on_verdict` then counts it, and may raise to
+    # set the reply aside. Both see every call this budget covers.
+    classify: Callable[[list[ModelMessage], ModelResponse], Awaitable[dict[str, Any]]] | None = None
+    on_verdict: Callable[[dict[str, Any], ModelResponse, dict[str, Any]], Awaitable[None]] | None = None
+    messages: list[ModelMessage] | None = None
+    refusals: dict[str, dict[str, int]] = field(default_factory=dict)  # "role|model" -> counts
 
     @property
     def limits(self) -> Limits:
@@ -216,6 +266,7 @@ class GuardedModel(WrapperModel):
             max_tokens_out=limits.max_output_tokens,
         )
         b.current_call = uuid.uuid4().hex[:12]
+        b.messages = messages
         b.started = time.monotonic()
         sent = {**(model_settings or {}), "max_tokens": limits.max_output_tokens}
         b.request = scrub(
@@ -250,8 +301,10 @@ class GuardedModel(WrapperModel):
                                            "response": scrub(raw, [b.endpoint.api_key])})
         b.step_delta += 1
         b.cost_delta = sum_cost(b.cost_delta, call.as_delta())
-        if b.emit is not None:
-            await b.emit(
+        # The reply is classified before anything acts on it. A refused call
+        # has been paid for: its cost is counted above, whatever follows.
+        found = await b.classify(b.messages or [], response) if b.classify is not None else None
+        data = (
                 {
                     "call": b.current_call,
                     "role": b.role,
@@ -265,7 +318,13 @@ class GuardedModel(WrapperModel):
                     # The final text. It equals the deltas, concatenated.
                     "text": response_text(response),
                 }
-            )
+        )
+        if found is not None:
+            data["refusal"] = found
+        if b.emit is not None:
+            await b.emit(data)
+        if found is not None and b.on_verdict is not None:
+            await b.on_verdict(found, response, data)
 
     async def _failed(self, exc: Exception) -> None:
         """Record a request that failed: what was sent, and the error, without secrets."""

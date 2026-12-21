@@ -24,7 +24,7 @@ from pydantic_ai.models import Model
 from app.config import ConfigError, NotAvailableYet, Settings, load_settings
 from app.events import EventBus, cli_printer
 from app.graphs.coding import AWAITING_APPROVAL, Runtime, build_coding_graph
-from app.llm_factory import build_endpoint_model
+from app.llm_factory import allowed_hosts, build_endpoint_model, build_judge_model
 from app.sandbox import SandboxError
 from app.server import DEFAULT_PORT, BindRefused, serve
 from app.events import format_cost
@@ -54,9 +54,16 @@ async def open_runtime(
     ):
         if printer is not None:
             bus.subscribe(cli_printer(printer))
+        # One allowlist for model traffic: the endpoint and the ladder hosts.
+        hosts = allowed_hosts(settings)
+        if "ladder_models" not in runtime_kwargs:
+            runtime_kwargs["ladder_models"] = [
+                build_endpoint_model(endpoint, allowed=hosts) for endpoint in settings.ladder]
+        if runtime_kwargs.get("judge_model") is None and settings.judge is not None:
+            runtime_kwargs["judge_model"] = build_judge_model(settings.judge)
         runtime = Runtime(
             settings=settings,
-            model=model or build_endpoint_model(settings.endpoint),
+            model=model or build_endpoint_model(settings.endpoint, allowed=hosts),
             bus=bus,
             saver=saver,
             threads=threads,
@@ -80,13 +87,24 @@ def cli_approver(
                 # The Monitor's question. An empty line leaves the run paused.
                 for item in call["args"].get("unknowns") or []:
                     write(f"  unknown: {item}")
+                refused = call["args"].get("refusal")
+                ask = "  your answer (or 'stop' to end the run): "
+                if refused:
+                    # The reply, exactly as the model gave it.
+                    write(f"  reply from {refused['model']} ({refused['verdict']} refusal: {refused['reason']}):")
+                    for line in str(refused["text"]).splitlines() or [""]:
+                        write("  | " + line)
+                    ask = "  your answer ('accept' to use the reply as it is, 'stop' to end the run): "
                 try:
-                    said = (await asyncio.to_thread(read, "  your answer (or 'stop' to end the run): ")).strip()
+                    said = (await asyncio.to_thread(read, ask)).strip()
                 except EOFError:
                     said = ""
                 if not said:
                     write("  no answer: the run stays paused (continue with --resume)")
                     return None
+                if refused and said.lower() == "accept":
+                    decisions[call["tool_call_id"]] = {"decision": "accept"}
+                    continue
                 decisions[call["tool_call_id"]] = (
                     {"decision": "stop"} if said.lower() == "stop" else {"decision": "answer", "answer": said})
                 continue

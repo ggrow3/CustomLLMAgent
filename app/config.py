@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
-CURRENT_PHASE = 5
+CURRENT_PHASE = 6
 
 
 class ConfigError(Exception):
@@ -36,7 +37,6 @@ _LATER_ENV = (
     "EMBED_BASE_URL",
     "EMBED_MODEL",
     "MAX_ESCALATIONS",
-    "MAX_REROUTES",
     "LOCAL_ONLY",
     "AUTH_MODE",
     "ABLITERATE_CMD",
@@ -84,6 +84,7 @@ class Limits:
     max_output_tokens: int = 4096
     tool_output_limit: int = 8000
     max_replans: int = 2
+    max_reroutes: int = 3
 
 
 @dataclass(frozen=True)
@@ -98,6 +99,17 @@ class Settings:
     shell_timeout: float = 120.0
     test_command: str | None = None
     metacognition: str = "light"
+    # More endpoints a role can be rerouted to after a refusal, in order
+    # (`models-and-content.md` M5). From LADDER_<n>_* in `.env`.
+    ladder: tuple[Endpoint, ...] = ()
+    # Optional local judge model for weakened prose. None: not checked.
+    judge: Endpoint | None = None
+    # A role's soft-refusal rate above this reroutes it. Per-role values win.
+    soft_tolerance: float = 0.5
+    soft_tolerance_by_role: dict[str, float] = field(default_factory=dict)
+
+    def tolerance_for(self, role: str) -> float:
+        return self.soft_tolerance_by_role.get(role, self.soft_tolerance)
 
 
 def _num(env: dict[str, str], name: str, kind: type, default=None):
@@ -117,9 +129,6 @@ def check_env_available(env: dict[str, str]) -> None:
     """Reject env vars that belong to later phases."""
     for name in _LATER_ENV:
         if (env.get(name) or "").strip():
-            raise NotAvailableYet(name)
-    for name in env:
-        if name.startswith("LADDER_") and (env.get(name) or "").strip():
             raise NotAvailableYet(name)
     if (env.get("DB_BACKEND") or "sqlite").strip().lower() != "sqlite":
         raise NotAvailableYet("DB_BACKEND=" + env["DB_BACKEND"].strip())
@@ -151,6 +160,77 @@ def write_overrides(data_dir: Path, values: dict[str, object]) -> None:
     data_dir.mkdir(parents=True, exist_ok=True)
     kept = {k: v for k, v in values.items() if k in OVERRIDE_KEYS}
     (data_dir / OVERRIDE_FILE).write_text(json.dumps(kept, indent=2) + "\n", encoding="utf-8")
+
+
+_LADDER_NAME = re.compile(r"^LADDER_(\d+)_(.+)$")
+_LADDER_FIELDS = ("BASE_URL", "MODEL", "API_KEY_ENV", "CONTEXT_WINDOW", "PRICE_IN", "PRICE_OUT")
+TOLERANCE_ROLES = ("planner", "executor", "writer", "synthesiser", "critic")
+
+
+def load_ladder(env: dict[str, str]) -> tuple[Endpoint, ...]:
+    """The reroute ladder: LADDER_<n>_* entries, in the order of their numbers.
+
+    A key is never written in a ladder entry: LADDER_<n>_API_KEY_ENV names the
+    environment variable that holds it.
+    """
+    numbers: set[int] = set()
+    for name, value in env.items():
+        found = _LADDER_NAME.match(name)
+        if not found or not (value or "").strip():
+            continue
+        if found.group(2) not in _LADDER_FIELDS:
+            raise ConfigError(f"{name}: unknown ladder setting (known: {', '.join(_LADDER_FIELDS)})")
+        numbers.add(int(found.group(1)))
+    ladder = []
+    for n in sorted(numbers):
+        def get(field_name: str) -> str:
+            return (env.get(f"LADDER_{n}_{field_name}") or "").strip()
+
+        if not get("BASE_URL") or not get("MODEL"):
+            raise ConfigError(f"LADDER_{n}_BASE_URL and LADDER_{n}_MODEL are both required")
+        window = _num(env, f"LADDER_{n}_CONTEXT_WINDOW", int)
+        if not window:
+            raise ConfigError(f"LADDER_{n}_CONTEXT_WINDOW is required (the model's context size in tokens)")
+        key = None
+        if get("API_KEY_ENV"):
+            key = (env.get(get("API_KEY_ENV")) or "").strip() or None
+            if key is None:
+                raise ConfigError(f"LADDER_{n}_API_KEY_ENV names {get('API_KEY_ENV')}, which is not set")
+        endpoint = Endpoint(get("BASE_URL"), get("MODEL"), key, window,
+                            _num(env, f"LADDER_{n}_PRICE_IN", float), _num(env, f"LADDER_{n}_PRICE_OUT", float))
+        try:
+            endpoint.host
+        except ConfigError as exc:
+            raise ConfigError(f"LADDER_{n}_BASE_URL has no host: {get('BASE_URL')!r}") from exc
+        ladder.append(endpoint)
+    return tuple(ladder)
+
+
+def load_judge(env: dict[str, str]) -> Endpoint | None:
+    """The optional judge model for weakened prose. It must run on this machine:
+    the refusal detector never calls a remote host (`models-and-content.md` M4)."""
+    base_url = (env.get("JUDGE_BASE_URL") or "").strip()
+    model = (env.get("JUDGE_MODEL") or "").strip()
+    if not base_url and not model:
+        return None
+    if not base_url or not model:
+        raise ConfigError("JUDGE_BASE_URL and JUDGE_MODEL are both required to use a judge model")
+    window = _num(env, "JUDGE_CONTEXT_WINDOW", int)
+    if not window:
+        raise ConfigError("JUDGE_CONTEXT_WINDOW is required (the judge model's context size in tokens)")
+    judge = Endpoint(base_url, model, None, window)
+    if not judge.is_local:
+        raise ConfigError(
+            f"JUDGE_BASE_URL must be a localhost address, got host {judge.host!r}: "
+            "refusal detection never sends a reply to another machine")
+    return judge
+
+
+def _fraction(env: dict[str, str], name: str, default: float | None) -> float | None:
+    value = _num(env, name, float, default)
+    if value is not None and value > 1:
+        raise ConfigError(f"{name} is a rate from 0 to 1, got {value}")
+    return value
 
 
 def load_settings(
@@ -200,7 +280,13 @@ def load_settings(
         max_output_tokens=_num(env, "MAX_OUTPUT_TOKENS", int, defaults.max_output_tokens),
         tool_output_limit=_num(env, "TOOL_OUTPUT_LIMIT", int, defaults.tool_output_limit),
         max_replans=_num(env, "MAX_REPLANS", int, defaults.max_replans),
+        max_reroutes=_num(env, "MAX_REROUTES", int, defaults.max_reroutes),
     )
+    by_role = {}
+    for role in TOLERANCE_ROLES:
+        value = _fraction(env, f"SOFT_REFUSAL_TOLERANCE_{role.upper()}", None)
+        if value is not None:
+            by_role[role] = value
     return Settings(
         data_dir=Path((env.get("DATA_DIR") or "./data").strip()).resolve(),
         endpoint=endpoint,
@@ -212,4 +298,8 @@ def load_settings(
         shell_timeout=_num(env, "SHELL_TIMEOUT", float, 120.0),
         test_command=(env.get("TEST_COMMAND") or "").strip() or None,
         metacognition=metacognition,
+        ladder=load_ladder(env),
+        judge=load_judge(env),
+        soft_tolerance=_fraction(env, "SOFT_REFUSAL_TOLERANCE", 0.5),
+        soft_tolerance_by_role=by_role,
     )

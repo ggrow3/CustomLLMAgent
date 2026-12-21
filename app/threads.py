@@ -179,6 +179,22 @@ class ThreadStore:
             total["tokens_out"] += data.get("tokens_out") or 0
             total[f"{data.get('cost_state')}_calls"] += 1
             total["usd"] += data.get("cost_usd") or 0.0
+        # Replies set aside as refusals were paid for like any other call:
+        # they are in the total above, and shown separately here (A5).
+        cur = await self._db.execute(
+            "SELECT data FROM events WHERE thread_id = ? AND type = 'refusal'", (thread_id,))
+        refused = {"calls": 0, "usd": 0.0, "tokens_in": 0, "tokens_out": 0,
+                   "priced_calls": 0, "local_calls": 0, "unknown_calls": 0}
+        for (raw,) in await cur.fetchall():
+            data = json.loads(raw)
+            if not data.get("discarded"):
+                continue
+            refused["calls"] += 1
+            refused["usd"] += data.get("cost_usd") or 0.0
+            refused["tokens_in"] += data.get("tokens_in") or 0
+            refused["tokens_out"] += data.get("tokens_out") or 0
+            refused[f"{data.get('cost_state')}_calls"] += 1
+        total["refused"] = refused
         return total
 
 

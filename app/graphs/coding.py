@@ -31,19 +31,30 @@ from pydantic_ai import (
 )
 from pydantic_ai.models import Model
 
-from pydantic_ai.messages import ModelRequest, ToolReturnPart
+from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, ToolReturnPart
 
+from app import coverage, refusal
 from app import metacognition as meta
-from app.agents.coding import Assessed, build_executor, build_planner, executor_prompt
-from app.config import Limits, Settings
+from app.agents.coding import (
+    Assessed,
+    build_executor,
+    build_planner,
+    executor_prompt,
+    parse_assessed_plan,
+    parse_plan,
+    parse_report,
+)
+from app.config import Endpoint, Limits, Settings
 from app.costs import CostCapExceeded, CostUnknown
 from app.events import EventBus
-from app.llm_factory import Budget, ContextFull, GuardedModel, stream_handler
+from app.llm_factory import Budget, ContextFull, GuardedModel, model_judge, stream_handler
 from app.safety import StepLimitExceeded, decide
 from app.sandbox import Sandbox
 from app.snapshots import snapshot, tree_of
 from app.state import (
     AgentState,
+    empty_cost,
+    sum_cost,
     check_history_schema,
     history_revision,
     pack_history,
@@ -68,6 +79,8 @@ STOP_STATUSES = {
 
 DECISIONS = ("approve", "reject", "edit")
 QUESTION_DECISIONS = ("answer", "stop")
+# A question about a refused reply can also be closed by taking the reply as it is.
+REFUSAL_DECISIONS = (*QUESTION_DECISIONS, "accept")
 
 
 @dataclass
@@ -90,10 +103,18 @@ class Runtime:
     limit_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
     # Threads bound to an existing directory with --workspace: id -> path.
     bindings: dict[str, Path] = field(default_factory=dict)
+    # The models for settings.ladder, in the same order (`models-and-content.md` M5).
+    ladder_models: Sequence[Model] = ()
+    # The optional local judge for weakened prose. None: weakening is not checked.
+    judge_model: Model | None = None
 
     def __post_init__(self) -> None:
         if self.sandbox is None:
             self.sandbox = Sandbox(self.settings.sandbox_image, self.settings.shell_timeout)
+
+    def ladder(self) -> list[tuple[Endpoint, Model]]:
+        """The models a role can be rerouted through: the endpoint first, then the ladder in order."""
+        return [(self.settings.endpoint, self.model), *zip(self.settings.ladder, self.ladder_models)]
 
     def safety_for(self, thread_id: str) -> str:
         return self.thread_safety.get(thread_id, self.settings.safety)
@@ -151,7 +172,8 @@ def validate_decisions(calls: list[dict[str, Any]], decisions: Any) -> dict[str,
         given = decisions.get(call_id)
         if call.get("kind") == "question":
             # An ask_human question: answered in words, or the run is stopped.
-            if not isinstance(given, dict) or given.get("decision") not in QUESTION_DECISIONS:
+            allowed = REFUSAL_DECISIONS if (call.get("args") or {}).get("refusal") else QUESTION_DECISIONS
+            if not isinstance(given, dict) or given.get("decision") not in allowed:
                 raise ValueError(f"question {call_id} needs an answer, or a decision to stop")
             entry = {"decision": given["decision"]}
             if entry["decision"] == "answer":
@@ -179,7 +201,31 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
     # no self-assessment and no extra check (`metacognition.md` G6).
     assess = runtime.settings.metacognition != "off"
 
-    async def budget_for(state: AgentState, thread_id: str, role: str) -> Budget:
+    def position(state: AgentState, role: str) -> int:
+        """Where the role is on its ladder. It moves on a reroute and stays there."""
+        return min((state.get("ladder_position") or {}).get(role, 0), len(runtime.ladder()) - 1)
+
+    def detector_for(thread_id: str) -> refusal.Detector:
+        if runtime.judge_model is None:
+            return refusal.Detector()  # weakening: not checked
+        judged = runtime.settings.judge
+
+        async def record(tokens_in: int, tokens_out: int, duration: float, text: str) -> None:
+            # The judge is local by construction, so its calls carry no charge; they are still counted.
+            await bus.emit(thread_id, "model_call", {
+                "call": None, "role": "judge", "model": judged.model if judged else "judge",
+                "host": judged.host if judged else "127.0.0.1", "tokens_in": tokens_in, "tokens_out": tokens_out,
+                "cost_state": "local", "cost_usd": None, "duration": duration, "text": text,
+            })
+
+        return refusal.Detector(model_judge(runtime.judge_model, record))
+
+    async def budget_for(
+        state: AgentState, thread_id: str, role: str, pos: int, reroutes_so_far: Any = lambda: 0
+    ) -> Budget:
+        endpoint = runtime.ladder()[pos][0]
+        detector = detector_for(thread_id)
+
         async def emit(data: dict[str, Any]) -> None:
             await bus.emit(thread_id, "model_call", data)
 
@@ -198,21 +244,131 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
         async def store(call: str, fields: dict[str, Any]) -> None:
             await bus.save_payload(thread_id, call, **fields)
 
-        return Budget(
+        async def classify(messages: list[Any], response: Any) -> dict[str, Any]:
+            text, tool_calls = refusal.response_parts(response)
+            return await detector.classify(
+                text, tool_calls=tool_calls, request=refusal.last_request_text(messages))
+
+        budget = Budget(
             emit_error=emit_error,
             store=store,
-            endpoint=runtime.settings.endpoint,
+            endpoint=endpoint,
             limits_fn=lambda: runtime.limits_for(thread_id),
             emit_live=emit_live,
             role=role,
             steps_before=state.get("step_count", 0),
             spent_before=spent,
             emit=emit,
+            classify=classify,
         )
+        key = f"{role}|{endpoint.model}"
+
+        async def on_verdict(found: dict[str, Any], response: Any, call: dict[str, Any]) -> None:
+            """Count the verdict, report a refusal, and set the reply aside when it is to be retried."""
+            mine = budget.refusals.setdefault(key, refusal.empty_tally())
+            mine["calls"] += 1
+            verdict = found["verdict"]
+            if verdict == refusal.NONE:
+                return
+            mine[verdict] += 1
+            before = (state.get("refusal_counts") or {}).get(key) or refusal.empty_tally()
+            soft, calls = before["soft"] + mine["soft"], before["calls"] + mine["calls"]
+            tolerance = runtime.settings.tolerance_for(role)
+            trigger = None
+            if verdict == refusal.HARD:
+                trigger = "hard"
+            elif refusal.soft_rate_exceeded(soft, calls, tolerance):
+                trigger = "soft_rate"
+            limits = runtime.limits_for(thread_id)
+            done = state.get("reroutes", 0) + reroutes_so_far()
+            can_reroute = pos + 1 < len(runtime.ladder()) and done < limits.max_reroutes
+            # A hard refusal is never passed on as a result. A reply with an
+            # unrequested disclaimer still holds the work: it is set aside
+            # only when another model can be tried.
+            discarded = trigger == "hard" or (trigger == "soft_rate" and can_reroute)
+            text, _ = refusal.response_parts(response)
+            info = {
+                "role": role, "call": call.get("call"), "model": endpoint.model, "host": endpoint.host,
+                "verdict": verdict, "rules": found["rules"], "reason": found["reason"],
+                "weakening": found["weakening"], "text": text, "trigger": trigger, "position": pos,
+            }
+            await bus.emit(thread_id, "refusal", {
+                **info, "discarded": discarded, "soft": soft, "calls": calls, "tolerance": tolerance,
+                **{k: call.get(k) for k in ("tokens_in", "tokens_out", "cost_state", "cost_usd")},
+            })
+            if discarded:
+                raw = ModelMessagesTypeAdapter.dump_python([response], mode="json")[0]
+                raise refusal.Refused({**info, "response": raw})
+
+        budget.on_verdict = on_verdict
+        return budget
 
     def next_history(state: AgentState, key: str, messages: list[Any]) -> dict[str, str]:
         revision = history_revision((state.get("histories") or {}).get(key))
         return {key: pack_history(messages, revision + 1)}
+
+    def spend(budgets: list[Budget]) -> dict[str, Any]:
+        """What a node's model calls added up to, across every model it tried."""
+        cost, tallies = empty_cost(), {}
+        for budget in budgets:
+            cost = sum_cost(cost, budget.cost_delta)
+            tallies = refusal.sum_tallies(tallies, budget.refusals)
+        return {"step_count": sum(b.step_delta for b in budgets), "cost": cost, "refusal_counts": tallies}
+
+    # --- refusals: reroute, or ask (`models-and-content.md` M5) -------------
+
+    async def route_refusal(thread_id: str, info: dict[str, Any], reroutes: int, limits: Limits,
+                            announce: bool = True) -> dict[str, Any]:
+        """Decide what follows a reply that was set aside. Never crosses a guard:
+        the retry is one more guarded model call, and the tools it proposes are gated as before."""
+        ladder = runtime.ladder()
+        pos = info["position"]
+        if pos + 1 < len(ladder) and reroutes < limits.max_reroutes:
+            target = ladder[pos + 1][0]
+            event = {
+                "role": info["role"], "call": info["call"], "verdict": info["verdict"], "trigger": info["trigger"],
+                "from_model": info["model"], "from_host": info["host"],
+                "to_model": target.model, "to_host": target.host,
+                "position": pos + 1, "reroutes": reroutes + 1, "max_reroutes": limits.max_reroutes,
+            }
+            if announce:
+                await bus.emit(thread_id, "reroute", event)
+            return {"action": "reroute", "position": pos + 1, "event": event}
+        if pos + 1 >= len(ladder):
+            why = ("no other model is configured to try" if len(ladder) == 1
+                   else f"every model in the ladder ({len(ladder)}) has been tried")
+        else:
+            why = f"the reroute limit ({limits.max_reroutes}) is reached"
+        return {"action": "ask", "question": refusal.refusal_question(info, why), "why": why}
+
+    def ask_update(state: AgentState, question: dict[str, Any], info: dict[str, Any] | None = None) -> dict[str, Any]:
+        question["id"] = f"ask-{state.get('epoch', 0)}-{state.get('questions_asked', 0)}"
+        update: dict[str, Any] = {"question": question, "questions_asked": 1, "pending_call": None,
+                                  "approval_results": None, "status": AWAITING_APPROVAL}
+        if info is not None:
+            update["refusal_pending"] = info
+        return update
+
+    async def handle_refusal(
+        thread_id: str, state: AgentState, info: dict[str, Any], update: dict[str, Any]
+    ) -> int | None:
+        """The ladder position to retry at, or None when the node ends here.
+
+        With the Monitor in the graph the node ends and the Monitor decides.
+        With `--metacognition off` the same decision is made here, inline.
+        """
+        if assess:
+            update["refusal_pending"] = info
+            return None
+        done = state.get("reroutes", 0) + update.get("reroutes", 0)
+        step = await route_refusal(thread_id, info, done, runtime.limits_for(thread_id))
+        if step["action"] == "reroute":
+            positions = update.get("ladder_position") or state.get("ladder_position") or {}
+            update["ladder_position"] = {**positions, info["role"]: step["position"]}
+            update["reroutes"] = update.get("reroutes", 0) + 1
+            return step["position"]
+        update |= ask_update(state, step["question"], info)
+        return None
 
     # --- nodes -------------------------------------------------------------
 
@@ -225,34 +381,88 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
     async def plan(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         thread_id = _thread_id(config)
         await bus.emit(thread_id, "node", {"name": "Plan"})
-        budget = await budget_for(state, thread_id, "planner")
         limits = runtime.limits_for(thread_id)
-        planner = build_planner(
-            GuardedModel(runtime.model, budget), runtime.policy_for(thread_id), limits.max_tool_retries, assess
-        )
         update: dict[str, Any] = {}
+        budgets: list[Budget] = []
+        mine = state.get("resume_role") == "planner"
+        if mine:
+            update["resume_role"] = None
         # A replan: the planner sees its earlier plan and what the monitor found.
         findings = state.get("replan_findings")
         prompt, earlier = state["task"], None
         if findings:
             prompt = meta.replan_prompt(state["task"], state.get("plan") or [], findings)
             earlier = unpack_history((state.get("histories") or {}).get("planner")) or None
-            update["replan_findings"] = None
+        if mine and state.get("context_note"):
+            # The user's answer about a reply that was set aside.
+            prompt = f"{prompt}\n\n{state['context_note']}"
+            update["context_note"] = None
+        accepted = state.get("accepted_reply") if mine else None
+        pos = position(state, "planner")
         try:
-            result = await planner.run(
-                prompt, message_history=earlier, event_stream_handler=stream_handler(budget))
-            update["plan"] = list(result.output.steps)
-            if isinstance(result.output, Assessed):
-                update["plan_assessment"] = result.output.assessment()
-            if findings:
-                # The executor learns of the new plan in a message of its own.
-                update["context_note"] = meta.revised_plan_note(update["plan"], findings)
-            update["histories"] = next_history(state, "planner", result.all_messages())
+            steps: list[str] | None = None
+            unknowns: list[str] = []
+            if accepted:
+                # The user took the reply as it is: it is read as the plan.
+                update["accepted_reply"] = None
+                try:
+                    output: Any = (parse_assessed_plan if assess else parse_plan)(accepted["text"])
+                    steps = list(output.steps)
+                except Exception:  # noqa: BLE001 - a reply with no list in it is one step
+                    output, steps = None, [accepted["text"].strip()]
+            while steps is None:
+                budget = await budget_for(state, thread_id, "planner", pos, lambda: update.get("reroutes", 0))
+                budgets.append(budget)
+                planner = build_planner(
+                    GuardedModel(runtime.ladder()[pos][1], budget), runtime.policy_for(thread_id),
+                    limits.max_tool_retries, assess,
+                )
+                try:
+                    result = await planner.run(
+                        prompt, message_history=earlier, event_stream_handler=stream_handler(budget))
+                    # Coverage (M7): an item the user asked for is never dropped.
+                    attempt = 0
+                    while True:
+                        output = result.output
+                        steps = list(output.steps)
+                        unknowns = list(getattr(output, "unknowns", []) or [])
+                        left_out = coverage.missing(state["task"], steps, unknowns)
+                        if not left_out:
+                            break
+                        if attempt >= coverage.RETRIES:
+                            steps = [*steps, *left_out]
+                            await bus.emit(thread_id, "coverage", {
+                                "missing": left_out, "action": "added", "attempt": attempt})
+                            break
+                        attempt += 1
+                        await bus.emit(thread_id, "coverage", {
+                            "missing": left_out, "action": "sent_back", "attempt": attempt})
+                        steps = None
+                        result = await planner.run(
+                            coverage.retry_prompt(left_out, assess), message_history=result.all_messages(),
+                            event_stream_handler=stream_handler(budget))
+                    update["histories"] = next_history(state, "planner", result.all_messages())
+                except Exception as exc:  # noqa: BLE001 - a refusal is handled; anything else goes up
+                    refused = _find(exc, refusal.Refused)
+                    if refused is None:
+                        raise
+                    steps = None
+                    retry_at = await handle_refusal(thread_id, state, refused.info, update)
+                    if retry_at is None:
+                        break
+                    pos = retry_at
+            if steps is not None:
+                update["plan"] = steps
+                update["replan_findings"] = None
+                if isinstance(output, Assessed):
+                    update["plan_assessment"] = output.assessment()
+                if findings:
+                    # The executor learns of the new plan in a message of its own.
+                    update["context_note"] = meta.revised_plan_note(steps, findings)
         except Exception as exc:  # noqa: BLE001 - mapped to a status or re-raised
             update["status"] = _status_or_raise(exc)
             update["result"] = str(exc)
-        update["step_count"] = budget.step_delta
-        update["cost"] = budget.cost_delta
+        update |= spend(budgets)
         return update
 
     async def execute(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
@@ -260,7 +470,6 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
         await bus.emit(thread_id, "node", {"name": "Execute"})
         check_history_schema(state.get("history_schema"))
         paths = runtime.paths(thread_id)
-        settings = runtime.settings
         limits = runtime.limits_for(thread_id)
         safety = runtime.safety_for(thread_id)
 
@@ -274,24 +483,18 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
             workspace=paths.workspace, logs=paths.logs, limits=limits, emit=emit, sandbox=runtime.sandbox,
             emit_live=live,
         )
-        budget = await budget_for(state, thread_id, "executor")
-        if assess:
-            budget.before_request = meta.check_before_request
-        executor = build_executor(
-            GuardedModel(runtime.model, budget),
-            runtime.policy_for(thread_id),
-            limits.max_tool_retries,
-            [*shell_tools(), *runtime.extra_tools],
-            assess,
-        )
-
         history = unpack_history((state.get("histories") or {}).get("executor"))
         pending = state.get("pending_call")
         decisions = state.get("approval_results")
         feedback = state.get("verify_feedback")
-        note = state.get("context_note")
-        update: dict[str, Any] = {"pending_call": None, "approval_results": None, "verify_feedback": None,
-                                  "context_note": None}
+        mine = state.get("resume_role") != "planner"
+        note = state.get("context_note") if mine else None
+        accepted = state.get("accepted_reply") if mine else None
+        update: dict[str, Any] = {"pending_call": None, "approval_results": None, "verify_feedback": None}
+        if mine:
+            update |= {"context_note": None, "resume_role": None}
+        budgets: list[Budget] = []
+        pos = position(state, "executor")
 
         # What the next agent run starts from: the task, the decided calls,
         # or the failing test output.
@@ -309,41 +512,78 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
         elif not history:
             prompt = executor_prompt(state["task"], state.get("plan") or [])
 
+        def take_output(output: Any) -> None:
+            if isinstance(output, Assessed):
+                update["result"] = output.summary
+                update["result_assessment"] = output.assessment()
+            else:
+                update["result"] = output
+
         messages = history
         try:
-            with capture_run_messages() as captured:
+            if accepted:
+                # The user took the set-aside reply as it is: it becomes the
+                # step's result, and no model is called.
+                update["accepted_reply"] = None
+                reply = ModelMessagesTypeAdapter.validate_python([accepted["response"]])[0]
+                messages = [*history, reply]
+                take_output(parse_report(accepted["text"]) if assess else accepted["text"])
+            while not accepted:  # one pass per model tried
+                budget = await budget_for(state, thread_id, "executor", pos, lambda: update.get("reroutes", 0))
+                budgets.append(budget)
+                if assess:
+                    budget.before_request = meta.check_before_request
+                executor = build_executor(
+                    GuardedModel(runtime.ladder()[pos][1], budget),
+                    runtime.policy_for(thread_id),
+                    limits.max_tool_retries,
+                    [*shell_tools(), *runtime.extra_tools],
+                    assess,
+                )
                 try:
-                    while True:
-                        result = await executor.run(
-                            prompt,
-                            message_history=messages or None,
-                            deferred_tool_results=results,
-                            deps=deps,
-                            event_stream_handler=stream_handler(budget),
-                        )
-                        messages = result.all_messages()
-                        if not isinstance(result.output, DeferredToolRequests):
-                            if isinstance(result.output, Assessed):
-                                update["result"] = result.output.summary
-                                update["result_assessment"] = result.output.assessment()
-                            else:
-                                update["result"] = result.output
-                            break
-                        tainted = bool(state.get("tainted_by_untrusted")) or bool(deps.taint_sources)
-                        calls = _pending_calls(result.output, tainted, safety)
-                        if any(call["needs_approval"] for call in calls):
-                            update["pending_call"] = {"calls": calls}
-                            update["status"] = AWAITING_APPROVAL
-                            break
-                        # No call needs a human: run them and carry on.
-                        prompt = None
-                        results = _to_tool_results(calls, {})
-                except Exception:
-                    # Keep what happened before the stop, including tool calls
-                    # that already ran.
-                    if len(captured) > len(messages):
-                        messages = list(captured)
-                    raise
+                    with capture_run_messages() as captured:
+                        try:
+                            while True:
+                                result = await executor.run(
+                                    prompt,
+                                    message_history=messages or None,
+                                    deferred_tool_results=results,
+                                    deps=deps,
+                                    event_stream_handler=stream_handler(budget),
+                                )
+                                messages = result.all_messages()
+                                if not isinstance(result.output, DeferredToolRequests):
+                                    take_output(result.output)
+                                    break
+                                tainted = bool(state.get("tainted_by_untrusted")) or bool(deps.taint_sources)
+                                calls = _pending_calls(result.output, tainted, safety)
+                                if any(call["needs_approval"] for call in calls):
+                                    update["pending_call"] = {"calls": calls}
+                                    update["status"] = AWAITING_APPROVAL
+                                    break
+                                # No call needs a human: run them and carry on.
+                                prompt = None
+                                results = _to_tool_results(calls, {})
+                        except Exception:
+                            # Keep what happened before the stop, including tool calls
+                            # that already ran.
+                            if len(captured) > len(messages):
+                                messages = list(captured)
+                            raise
+                    break
+                except Exception as exc:  # noqa: BLE001 - a refusal is handled; anything else goes up
+                    refused = _find(exc, refusal.Refused)
+                    if refused is None:
+                        raise
+                    # The reply that was set aside is not part of the
+                    # conversation. Everything before it is, so a tool call
+                    # that already ran is not made again.
+                    messages = _drop_reply(_drop_empty(messages))
+                    prompt, results = None, None
+                    retry_at = await handle_refusal(thread_id, state, refused.info, update)
+                    if retry_at is None:
+                        break
+                    pos = retry_at
         except Exception as exc:  # noqa: BLE001 - mapped to a status or re-raised
             messages = _drop_empty(messages)
             if not _caused_by(exc, meta.Stuck):
@@ -354,8 +594,7 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
         if len(messages) > len(history):
             update["histories"] = next_history(state, "executor", messages)
         update["tool_retries"] = _count_retries(messages[len(history):])
-        update["step_count"] = budget.step_delta
-        update["cost"] = budget.cost_delta
+        update |= spend(budgets)
         if deps.taint_sources:
             update["tainted_by_untrusted"] = True
             update["taint_sources"] = list(deps.taint_sources)
@@ -365,45 +604,83 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
         return update
 
     async def monitor(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
-        """Decide what follows an Execute step. Deterministic; no model call."""
+        """Decide what follows a step. Deterministic; no model call."""
         thread_id = _thread_id(config)
         await bus.emit(thread_id, "node", {"name": "Monitor"})
         limits = runtime.limits_for(thread_id)
         messages = unpack_history((state.get("histories") or {}).get("executor"))
         verdict = meta.decide(dict(state), messages, limits.max_replans)
+        reroutes = state.get("reroutes", 0)
+        verdict |= {"reroutes": reroutes, "max_reroutes": limits.max_reroutes}
+
+        refused = state.get("refusal_pending")
+        if refused:
+            # A reply was set aside as a refusal: retry the step on the next
+            # model, or ask when there is none left.
+            step = await route_refusal(thread_id, refused, reroutes, limits, announce=False)
+            signal = meta.Signal(
+                "refusal", True, refused["verdict"], None,
+                f"the {refused['role']} model {refused['model']} gave a {refused['verdict']} refusal: "
+                f"{refused['reason']}")
+            verdict["signals"] = [signal.as_dict(), *verdict["signals"]]
+            verdict["findings"] = [signal.detail]
+            role = refused["role"]
+            if step["action"] == "reroute":
+                verdict |= {"decision": meta.REROUTE, "reroutes": reroutes + 1,
+                            "reason": "a reply was classified as a refusal and another model is available"}
+                positions = {**(state.get("ladder_position") or {}), role: step["position"]}
+                update: dict[str, Any] = {
+                    "monitor_decision": meta.REROUTE, "reroutes": 1, "ladder_position": positions,
+                    "refusal_pending": None, "resume_role": role, "status": RUNNING,
+                }
+            else:
+                verdict |= {"decision": meta.ASK_HUMAN,
+                            "reason": f"a reply was classified as a refusal and {step['why']}"}
+                update = {"monitor_decision": meta.ASK_HUMAN, "resume_role": role,
+                          **ask_update(state, step["question"])}
+            await bus.emit(thread_id, "monitor", verdict)
+            if step["action"] == "reroute":
+                await bus.emit(thread_id, "reroute", step["event"])  # after the decision that caused it
+            return update
+
         decision = verdict["decision"]
-        update: dict[str, Any] = {"monitor_decision": decision}
+        update = {"monitor_decision": decision}
         if decision == meta.REPLAN:
             verdict["replans"] += 1
             # The step that got stuck is dropped, including a call it proposed.
             update |= {"replans": 1, "replan_findings": verdict["findings"], "pending_call": None,
                        "approval_results": None, "status": RUNNING}
         elif decision == meta.ASK_HUMAN:
-            question = meta.question_for(verdict, dict(state))
-            question["id"] = f"ask-{state.get('epoch', 0)}-{state.get('questions_asked', 0)}"
-            update |= {"question": question, "questions_asked": 1, "pending_call": None,
-                       "approval_results": None, "status": AWAITING_APPROVAL}
+            update |= ask_update(state, meta.question_for(verdict, dict(state)))
         await bus.emit(thread_id, "monitor", verdict)
         return update
 
     async def ask_human(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
-        """Pause with the Monitor's question, on the same path as an approval.
+        """Pause with a question, on the same path as an approval.
 
+        The Monitor asks when a run is stuck. A refusal with no model left to
+        try is put here too, with the reply shown as it was given.
         Everything before `interrupt()` is idempotent (see ApprovalGate).
         """
         thread_id = _thread_id(config)
         question = state.get("question") or {}
+        about_refusal = question.get("kind") == "refusal"
+        args = {k: question[k] for k in ("question", "findings", "unknowns")}
+        why = "monitor"
+        if about_refusal:
+            args["refusal"] = question["refusal"]
+            why = "refusal"
         call = {
             "tool_call_id": question["id"],
             "tool": meta.QUESTION_TOOL,
             "kind": "question",
-            "args": {k: question[k] for k in ("question", "findings", "unknowns")},
+            "args": args,
             "needs_approval": True,
-            "reason": "monitor",
-            "reasons": ["monitor"],
+            "reason": why,
+            "reasons": [why],
         }
         await bus.emit(thread_id, "node", {"name": "AskHuman"}, dedup_key=f"{question['id']}:node")
-        await bus.emit(thread_id, "ask_human", {"id": question["id"], **call["args"]},
+        await bus.emit(thread_id, "ask_human", {"id": question["id"], **args},
                        dedup_key=f"{question['id']}:question")
 
         answer = interrupt({"calls": [call]})
@@ -412,11 +689,23 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
         await bus.emit(thread_id, "human_answer",
                        {"id": question["id"], "decision": chosen["decision"], "answer": chosen.get("answer")},
                        dedup_key=f"{question['id']}:answer")
+        closed = {"question": None, "refusal_pending": None}
         if chosen["decision"] == "stop":
-            return {"question": None, "status": meta.MONITOR_STOP,
+            return {**closed, "status": meta.MONITOR_STOP,
                     "result": "stopped by the user at the monitor's question: " + question["question"]}
-        return {"question": None, "status": RUNNING,
-                "context_note": meta.answer_note(question["question"], chosen["answer"])}
+        if not about_refusal:
+            return {**closed, "status": RUNNING,
+                    "context_note": meta.answer_note(question["question"], chosen["answer"])}
+        refused = state.get("refusal_pending") or {}
+        role = refused.get("role") or question["refusal"]["role"]
+        if chosen["decision"] == "accept":
+            return {**closed, "status": RUNNING, "resume_role": role,
+                    "accepted_reply": {"role": role, "text": refused["text"], "response": refused["response"]}}
+        # An answer: the step is tried again from the top of the ladder, with
+        # the user's words in a message of their own.
+        positions = {**(state.get("ladder_position") or {}), role: 0}
+        return {**closed, "status": RUNNING, "resume_role": role, "ladder_position": positions,
+                "context_note": refusal.answer_note(chosen["answer"])}
 
     async def take_snapshot(thread_id: str, workspace: Path, node: str) -> str:
         """Snapshot the workspace after a node that wrote files or ran a command."""
@@ -588,10 +877,19 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
 
     # --- routing -----------------------------------------------------------
 
+    def role_node(state: AgentState) -> str:
+        return "Plan" if state.get("resume_role") == "planner" else "Execute"
+
     def after_plan(state: AgentState) -> str:
+        if state.get("question"):
+            return "AskHuman"
+        if state.get("refusal_pending"):
+            return "Monitor"  # only reached with the Monitor in the graph
         return "Execute" if state.get("status") == RUNNING else END
 
     def after_execute(state: AgentState) -> str:
+        if state.get("question"):
+            return "AskHuman"
         if state.get("pending_call"):
             return "ApprovalGate"
         if state.get("status") == RUNNING:
@@ -608,10 +906,12 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
             return "Plan"
         if decision == meta.ASK_HUMAN:
             return "AskHuman"
+        if decision == meta.REROUTE:
+            return role_node(state)
         return after_execute(state)
 
     def after_ask(state: AgentState) -> str:
-        return "Execute" if state.get("status") == RUNNING else END
+        return role_node(state) if state.get("status") == RUNNING else END
 
     def after_verify(state: AgentState) -> str:
         if state.get("status") != RUNNING:
@@ -625,18 +925,21 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
     graph.add_node("ApprovalGate", approval_gate)
     graph.add_node("TestAndVerify", test_and_verify)
     graph.add_node("Reflect", reflect)
+    # The pause for a question. The Monitor uses it when a run is stuck; a
+    # refusal with no model left to try uses it in every mode.
+    graph.add_node("AskHuman", ask_human)
     graph.add_edge(START, "RecallMemory")
     graph.add_edge("RecallMemory", "Plan")
-    graph.add_conditional_edges("Plan", after_plan, ["Execute", END])
     if assess:
         graph.add_node("Monitor", monitor)
-        graph.add_node("AskHuman", ask_human)
+        graph.add_conditional_edges("Plan", after_plan, ["Execute", "Monitor", "AskHuman", END])
         graph.add_conditional_edges("Execute", after_execute_monitored, ["Monitor", END])
         graph.add_conditional_edges(
-            "Monitor", after_monitor, ["ApprovalGate", "TestAndVerify", "Plan", "AskHuman", END])
-        graph.add_conditional_edges("AskHuman", after_ask, ["Execute", END])
+            "Monitor", after_monitor, ["ApprovalGate", "TestAndVerify", "Plan", "Execute", "AskHuman", END])
     else:
-        graph.add_conditional_edges("Execute", after_execute, ["ApprovalGate", "TestAndVerify", END])
+        graph.add_conditional_edges("Plan", after_plan, ["Execute", "AskHuman", END])
+        graph.add_conditional_edges("Execute", after_execute, ["ApprovalGate", "TestAndVerify", "AskHuman", END])
+    graph.add_conditional_edges("AskHuman", after_ask, ["Execute", "Plan", END])
     graph.add_edge("ApprovalGate", "Execute")
     graph.add_conditional_edges("TestAndVerify", after_verify, ["Execute", "Reflect", END])
     graph.add_edge("Reflect", END)
@@ -671,6 +974,22 @@ def _caused_by(exc: BaseException | None, kind: type[BaseException]) -> bool:
             return True
         exc = exc.__cause__
     return False
+
+
+def _find(exc: BaseException | None, kind: type[BaseException]) -> Any:
+    """The exception of this kind in the chain of causes, if there is one."""
+    while exc is not None:
+        if isinstance(exc, kind):
+            return exc
+        exc = exc.__cause__
+    return None
+
+
+def _drop_reply(messages: list[Any]) -> list[Any]:
+    """Drop a trailing model reply: the one that was set aside as a refusal."""
+    while messages and messages[-1].kind == "response":
+        messages = messages[:-1]
+    return messages
 
 
 def _close_open_calls(messages: list[Any]) -> list[Any]:

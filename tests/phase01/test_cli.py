@@ -147,7 +147,7 @@ async def test_p01_d17_later_phase_env_vars_are_rejected_as_not_available_yet(tm
 
     base = {"BASE_URL": "http://localhost:1/v1", "MODEL": "m", "CONTEXT_WINDOW": "1000"}
     assert load_settings(base).endpoint.model == "m"
-    for extra in ({"DB_BACKEND": "postgres"}, {"AGENT_MIX": "free_local"}, {"LADDER_1_MODEL": "x"},
+    for extra in ({"DB_BACKEND": "postgres"}, {"AGENT_MIX": "free_local"}, {"EMBED_MODEL": "x"},
                   {"MAX_ESCALATIONS": "2"}, {"LOCAL_ONLY": "1"}):
         with pytest.raises(NotAvailableYet, match="not available yet"):
             load_settings({**base, **extra})
