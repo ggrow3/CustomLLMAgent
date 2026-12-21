@@ -9,6 +9,7 @@ by the model API alongside it.
 from __future__ import annotations
 
 from app.config import NotAvailableYet
+from app.metacognition import ASSESSMENT_INSTRUCTIONS
 
 ROLE_INSTRUCTIONS: dict[str, str] = {
     "planner": (
@@ -31,10 +32,18 @@ ROLE_INSTRUCTIONS: dict[str, str] = {
 POLICIES = ("open", "custom")
 
 
-def system_prompt(role: str, policy: str = "open") -> str:
-    """The static index-0 system prompt for a role."""
+def system_prompt(role: str, policy: str = "open", assess: bool = False) -> str:
+    """The static index-0 system prompt for a role.
+
+    With `assess`, the role is also asked for its self-assessment lines
+    (`metacognition.md` G1). That is an output format, not a content rule.
+    """
     if policy not in POLICIES:
         raise ValueError(f"unknown content policy: {policy!r}")
     if policy == "custom":
         raise NotAvailableYet("--content-policy custom")
-    return ROLE_INSTRUCTIONS[role]
+    text = ROLE_INSTRUCTIONS[role]
+    if assess:
+        text = text.removesuffix(", and nothing else.") + ("." if text.endswith(", and nothing else.") else "")
+        text += ASSESSMENT_INSTRUCTIONS
+    return text

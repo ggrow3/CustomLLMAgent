@@ -32,6 +32,12 @@ function title(event: AgentEvent): string {
       return `Approval needed: ${d.tool}`
     case 'approval_decision':
       return `${d.tool}: ${d.decision}`
+    case 'monitor':
+      return `Monitor: ${String(d.decision).replace('_', ' ')}`
+    case 'ask_human':
+      return 'Question for you'
+    case 'human_answer':
+      return d.decision === 'stop' ? 'You stopped the run' : `Your answer: ${d.answer}`
     case 'taint':
       return `Untrusted content entered: ${d.kind} ${d.ref}`
     case 'snapshot':
@@ -54,6 +60,11 @@ function sub(event: AgentEvent): string {
   if (event.type === 'model_error') return d.error ?? ''
   if (event.type === 'approval_request') return gateReason(d.reasons, props.view.detail?.taint_sources?.[0])
   if (event.type === 'run_end' && d.error) return d.error
+  if (event.type === 'ask_human') return d.question ?? ''
+  if (event.type === 'monitor') {
+    const found = (d.findings ?? []).join('; ') || d.reason
+    return d.decision === 'continue' ? found : `${found} · replans ${d.replans} of ${d.max_replans}`
+  }
   return ''
 }
 function body(event: AgentEvent): string {
@@ -67,6 +78,7 @@ const LABELS: Record<string, string> = {
   run_start: 'run', run_end: 'run', node: 'node', model_call: 'model', model_error: 'model', tool_call: 'tool',
   tool_result: 'result', approval_request: 'approval', approval_decision: 'approval', taint: 'taint',
   snapshot: 'snapshot', control: 'control', rewind: 'rewind', fork: 'fork',
+  monitor: 'monitor', ask_human: 'question', human_answer: 'question',
 }
 
 // --- filters, kept in the URL ---------------------------------------------

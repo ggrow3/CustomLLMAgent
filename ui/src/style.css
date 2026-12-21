@@ -214,3 +214,11 @@ body.body--dark .del { color: #ff7b72; }
 .pane dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.2rem 0.9rem; margin: 0.2rem 0 0.6rem; }
 .pane dt { color: var(--muted); }
 .pane dd { margin: 0; }
+
+/* --- Phase 5: metacognition --- */
+.assessment { border: 1px solid var(--line); border-radius: 4px; padding: 0.4rem 0.6rem; margin: 0.5rem 0; background: var(--ground); }
+.question { margin: 0.4rem 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.approval ul, .inspector ul { margin: 0.2rem 0 0.5rem; padding-left: 1.2rem; }
+.signal { border: 1px solid var(--line); border-radius: 4px; padding: 0.35rem 0.5rem; margin-bottom: 0.4rem; }
+.signal.fired { border-color: #b42318; background: var(--warn-bg); }
+.ev.monitor .body > div:first-child, .ev.ask_human .body > div:first-child { font-weight: 600; }

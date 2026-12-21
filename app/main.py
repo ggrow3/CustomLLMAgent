@@ -76,6 +76,20 @@ def cli_approver(
     async def approve(calls: list[dict[str, Any]]) -> dict[str, dict[str, Any]] | None:
         decisions: dict[str, dict[str, Any]] = {}
         for call in calls:
+            if call.get("kind") == "question":
+                # The Monitor's question. An empty line leaves the run paused.
+                for item in call["args"].get("unknowns") or []:
+                    write(f"  unknown: {item}")
+                try:
+                    said = (await asyncio.to_thread(read, "  your answer (or 'stop' to end the run): ")).strip()
+                except EOFError:
+                    said = ""
+                if not said:
+                    write("  no answer: the run stays paused (continue with --resume)")
+                    return None
+                decisions[call["tool_call_id"]] = (
+                    {"decision": "stop"} if said.lower() == "stop" else {"decision": "answer", "answer": said})
+                continue
             while True:
                 try:
                     answer = (await asyncio.to_thread(read, "  [a]pprove, [r]eject or [e]dit? ")).strip().lower()
@@ -117,7 +131,7 @@ def cli_approver(
 
 # Flags that belong to later phases. They are recognised so that using one
 # gives a clear "not available yet" instead of an argparse error.
-_LATER_VALUE_FLAGS = ("--mix", "--metacognition", "--deploy", "--style", "--from-thread")
+_LATER_VALUE_FLAGS = ("--mix", "--deploy", "--style", "--from-thread")
 _LATER_SWITCHES = ("--require-zdr", "--no-web", "--clear-memory")
 
 
@@ -129,6 +143,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--confirm-autonomous", action="store_true",
                         help="required with --safety autonomous")
     parser.add_argument("--content-policy", default="open")
+    parser.add_argument("--metacognition", default="light",
+                        help="light (default): self-assessment and the Monitor; off: neither")
     parser.add_argument("--thread-id")
     parser.add_argument("--user-id", default="local")
     parser.add_argument("--resume", action="store_true")
@@ -158,6 +174,7 @@ def check_flags_available(args: argparse.Namespace) -> None:
         "mode": (("coding",), ("research", "writing")),
         "safety": (("safe", "sandboxed", "autonomous"), ()),
         "content_policy": (("open",), ("custom",)),
+        "metacognition": (("off", "light"), ("full",)),
     }
     for name, (now, later) in allowed.items():
         value = getattr(args, name)
@@ -221,7 +238,8 @@ async def run_cli(
             from_file = {k: v for k, v in dotenv_values(env_file).items() if v is not None}
             env = {**from_file, **env}
         settings = load_settings(
-            env, safety=args.safety, content_policy=args.content_policy, user_id=args.user_id
+            env, safety=args.safety, content_policy=args.content_policy, user_id=args.user_id,
+            metacognition=args.metacognition,
         )
         thread_id = args.thread_id or uuid.uuid4().hex[:12]
         ThreadPaths(settings.data_dir, settings.user_id, thread_id)  # validates both IDs

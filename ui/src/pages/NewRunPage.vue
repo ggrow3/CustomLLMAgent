@@ -12,6 +12,7 @@ interface Options {
   later: { name: string; phase: number }[]
   safety: Tier[]
   ceiling: string
+  metacognition: string
 }
 interface Row { id: string; name: string; ok: boolean; detail: string; fix: string }
 
@@ -119,6 +120,17 @@ onMounted(load)
                 :disable="!!policy.phase" dense />
               <small v-if="policy.phase">arrives in Phase {{ policy.phase }}</small>
             </div>
+          </div>
+        </div>
+        <div class="field">
+          <span class="label">Metacognition</span>
+          <div>
+            <b data-testid="metacognition-level">{{ options.metacognition }}</b>
+            <small class="muted">
+              · {{ options.metacognition === 'off' ? 'no self-assessment and no monitor'
+                : 'the model reports its confidence, and a monitor replans or asks you when the run is stuck' }}.
+              Set when the server starts: <span class="mono">agent --ui --metacognition off|light</span>
+            </small>
           </div>
         </div>
         <div class="field">

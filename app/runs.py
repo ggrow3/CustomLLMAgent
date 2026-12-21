@@ -31,7 +31,7 @@ Approver = Callable[[list[dict[str, Any]]], Awaitable[dict[str, dict[str, Any]] 
 
 STOPPED = "stopped"
 PAUSED = "paused"
-TIGHTENABLE = ("max_steps", "max_tool_retries", "max_cost_usd")
+TIGHTENABLE = ("max_steps", "max_tool_retries", "max_cost_usd", "max_replans")
 
 
 class UsageError(Exception):

@@ -27,6 +27,13 @@ export interface PendingCall {
   args: Record<string, unknown>
   reason: string | null
   reasons: string[]
+  kind?: string // 'question' for an ask_human question
+}
+
+export interface Assessment {
+  confidence: number | null
+  assumptions: string[]
+  unknowns: string[]
 }
 
 export interface ThreadDetail extends ThreadSummary {
@@ -38,7 +45,12 @@ export interface ThreadDetail extends ThreadSummary {
   host: string
   next: string[]
   pending: PendingCall[]
-  limits: { max_steps: number; max_tool_retries: number; max_cost_usd: number | null }
+  limits: { max_steps: number; max_tool_retries: number; max_cost_usd: number | null; max_replans: number }
+  metacognition: string
+  replans: number
+  plan: string[]
+  plan_assessment: Assessment | null
+  result_assessment: Assessment | null
   parent: string | null
   steps: number
   result: string | null
@@ -126,6 +138,8 @@ export function statusLabel(status: string | null | undefined): string {
       return 'finished'
     case 'failed':
       return 'failed'
+    case 'monitor_stop':
+      return 'stopped at a question'
     default:
       return status ? `ended: ${status.replace(/_/g, ' ')}` : 'unknown'
   }
@@ -144,6 +158,7 @@ const REASONS: Record<string, string> = {
   taint: 'untrusted content has entered this thread',
   network: 'the command asks for network access',
   memory: 'it writes to memory',
+  monitor: 'the monitor found the run stuck and needs your answer',
 }
 
 // Why a call was gated, in words.
@@ -207,4 +222,9 @@ export async function apiText(path: string): Promise<string> {
     throw new ApiError(message, response.status)
   }
   return text
+}
+
+export function confidenceText(assessment: Assessment | null | undefined): string {
+  const value = assessment?.confidence
+  return value === null || value === undefined ? 'not given' : value.toFixed(2)
 }

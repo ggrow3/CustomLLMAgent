@@ -165,6 +165,8 @@ class Budget:
     step_delta: int = 0
     cost_delta: dict[str, Any] = field(default_factory=empty_cost)
     current_call: str | None = None
+    # Called with the messages before each request; may raise to end the step.
+    before_request: Callable[[list[ModelMessage]], None] | None = None
 
     @property
     def limits(self) -> Limits:
@@ -196,6 +198,8 @@ class GuardedModel(WrapperModel):
     ) -> ModelSettings:
         b = self.budget
         limits = b.limits
+        if b.before_request is not None:
+            b.before_request(messages)
         if b.steps >= limits.max_steps:
             raise StepLimitExceeded(limits.max_steps)
 

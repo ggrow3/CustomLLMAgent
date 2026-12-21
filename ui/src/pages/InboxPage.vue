@@ -9,6 +9,7 @@ import { disableNotifications, enableNotifications, refreshThreads, store } from
 const error = ref('')
 const notifyMessage = ref('')
 const sending = reactive<Record<string, boolean>>({})
+const answers = reactive<Record<string, string>>({})
 
 function sameThread(item: InboxItem): InboxItem[] {
   return store.inbox.filter((other) => other.thread_id === item.thread_id)
@@ -57,7 +58,7 @@ async function turnOn(): Promise<void> {
           :data-thread="item.thread_id">
           <q-item-section>
             <q-item-label>
-              <b>{{ item.call.tool }}</b> ·
+              <b>{{ item.kind === 'question' ? 'Question' : item.call.tool }}</b> ·
               <RouterLink :to="`/threads/${item.thread_id}`" data-testid="inbox-thread">
                 {{ item.task || item.thread_id }}
               </RouterLink>
@@ -68,13 +69,27 @@ async function turnOn(): Promise<void> {
             <q-item-label caption data-testid="inbox-reason">
               {{ gateReason(item.call.reasons, item.taint_source) }}
             </q-item-label>
-            <pre class="args">{{ JSON.stringify(item.call.args, null, 2) }}</pre>
+            <template v-if="item.kind === 'question'">
+              <p class="question" data-testid="inbox-question">{{ item.call.args.question }}</p>
+              <q-input v-model="answers[item.call.tool_call_id]" type="textarea" outlined dense rows="2"
+                label="Your answer" data-testid="inbox-answer-text" />
+            </template>
+            <pre v-else class="args">{{ JSON.stringify(item.call.args, null, 2) }}</pre>
             <p v-if="sameThread(item).length > 1" class="muted" style="margin: 0.3rem 0 0">
               This thread has {{ sameThread(item).length }} pending items; it continues when all are decided.
             </p>
           </q-item-section>
           <q-item-section side top>
-            <div class="line">
+            <div v-if="item.kind === 'question'" class="line">
+              <q-btn color="primary" unelevated no-caps dense padding="xs md" label="Send answer"
+                :disable="sending[item.thread_id] || !(answers[item.call.tool_call_id] ?? '').trim()"
+                data-testid="inbox-answer-send"
+                @click="decide(item, { decision: 'answer', answer: answers[item.call.tool_call_id].trim() })" />
+              <q-btn outline color="negative" no-caps dense padding="xs md" label="Stop the run"
+                :disable="sending[item.thread_id]" data-testid="inbox-answer-stop"
+                @click="decide(item, { decision: 'stop' })" />
+            </div>
+            <div v-else class="line">
               <q-btn color="primary" unelevated no-caps dense padding="xs md" label="Approve"
                 :disable="sending[item.thread_id]" data-testid="inbox-approve"
                 @click="decide(item, { decision: 'approve' })" />

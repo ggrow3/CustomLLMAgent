@@ -244,7 +244,7 @@ async def test_p03_d08_pause_lets_the_current_node_finish_then_parks_and_resume_
         assert (view.h.workspace(thread_id) / "p.txt").read_text(encoding="utf-8") == "made\n"
         assert values["result"] == "node finished"
         state = await view.h.state(thread_id)
-        assert state.next == ("TestAndVerify",)
+        assert state.next == ("Monitor",)  # Phase 5: the Monitor follows Execute
         assert (await node_names(view, thread_id))[-1] == "Execute"
         await expect(page.get_by_test_id("run-status")).to_have_text("paused")
         await expect(page.get_by_test_id("stop")).to_have_count(0)

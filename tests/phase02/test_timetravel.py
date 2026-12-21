@@ -301,7 +301,8 @@ async def test_p02_d14_fork_cost_counts_from_the_fork_and_list_threads_shows_rea
         await h.run(approver=approve_all([]))
         spent_before = (await h.runtime.threads.spent("t1"))["usd"]
         await rewind(h.runtime, h.graph, "t1", (await gate_checkpoints(h))[0])
-        h.runtime.model = Script(call("list_files", path="."), repeat_last=True).model
+        h.runtime.model = Script(lambda messages: call("list_files", path=f"dir{len(messages)}"),
+                                 repeat_last=True).model
         values = await h.resume(approver=approve_all([]))
         assert values["status"] == "cost_cap"
         assert spent_before < (await h.runtime.threads.spent("t1"))["usd"] <= 3.0

@@ -103,6 +103,31 @@ A command that asks for network access is always put to you in `safe` and
 The gates restrict actions (files, commands, network, spend). The system adds
 no restrictions of its own on what the model may say.
 
+## When a run gets stuck
+
+By default (`--metacognition light`) the planner and executor report a
+confidence, their assumptions and their unknowns, and a **Monitor** checks
+the run after every Execute step. It is plain code: it makes no model calls.
+
+| The Monitor sees | It does |
+|---|---|
+| the same tool call three times in a row | sends the work back to the planner (a *replan*) |
+| the tests failing the same way twice with no change to the files | replans |
+| either of those after `MAX_REPLANS` replans (default 2) | pauses and asks you |
+
+Its question appears where approvals do: the thread's panel, the Inbox, or the
+terminal prompt. Answer in words, or stop the run. Your answer is given to the
+model as a new message; the system prompt is not changed. The Monitor never
+skips an approval the safety tier asks for.
+
+The model's confidence is shown but not acted on yet: self-reported confidence
+is unreliable until it has been checked against outcomes (a later phase).
+
+`--metacognition off` removes the Monitor from the graph and the
+self-assessment request from the prompts. The level is set when the process
+starts, for every thread it runs; a thread that is waiting at a Monitor
+question cannot be resumed by a process started with `off`.
+
 ## Where things are
 
 Everything a run produces is under `DATA_DIR` (default `./data`):
@@ -129,5 +154,5 @@ deletes files created after it. It does **not** undo:
 ## Checking a phase
 
 ```powershell
-powershell -File scripts/check.ps1 -Phase 4
+powershell -File scripts/check.ps1 -Phase 5
 ```

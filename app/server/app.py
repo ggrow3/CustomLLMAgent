@@ -48,7 +48,6 @@ FORM_OPTIONS = {
         {"value": "custom", "label": "Custom", "phase": 6},
     ],
     "later": [
-        {"name": "Metacognition", "phase": 5},
         {"name": "Style", "phase": 8},
         {"name": "Source thread", "phase": 8},
         {"name": "Mix", "phase": 9},
@@ -187,7 +186,12 @@ def create_app(
             "parent": info.parent,
             "parked_at_gate": bool(values.get("pending_call")) and not manager.active(thread_id),
             "limits": {"max_steps": limits.max_steps, "max_tool_retries": limits.max_tool_retries,
-                       "max_cost_usd": limits.max_cost_usd},
+                       "max_cost_usd": limits.max_cost_usd, "max_replans": limits.max_replans},
+            "metacognition": runtime.settings.metacognition,
+            "replans": values.get("replans", 0),
+            "plan": values.get("plan") or [],
+            "plan_assessment": values.get("plan_assessment"),
+            "result_assessment": values.get("result_assessment"),
             "steps": values.get("step_count", 0),
             "result": values.get("result"),
             "error": manager.errors.get(thread_id),
@@ -360,7 +364,7 @@ def create_app(
                     items.append({
                         "thread_id": info.thread_id,
                         "task": info.task or snapshot.values.get("task"),
-                        "kind": "approval",
+                        "kind": "question" if call.get("kind") == "question" else "approval",
                         "index": index,
                         "call": call,
                         "taint_source": sources[0] if sources else None,
@@ -539,7 +543,9 @@ def create_app(
     @app.get("/api/options")
     async def options():
         tiers = [{"value": t, "label": t, "allowed": TIERS.index(t) <= TIERS.index(ceiling)} for t in TIERS]
-        return {**FORM_OPTIONS, "safety": tiers, "ceiling": ceiling}
+        return {**FORM_OPTIONS, "safety": tiers, "ceiling": ceiling,
+                # Fixed when the server starts: it decides the shape of the graph.
+                "metacognition": runtime.settings.metacognition}
 
     @app.get("/api/health")
     async def health_view():

@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
-CURRENT_PHASE = 4
+CURRENT_PHASE = 5
 
 
 class ConfigError(Exception):
@@ -35,7 +35,6 @@ _LATER_ENV = (
     "WRITER_MODEL",
     "EMBED_BASE_URL",
     "EMBED_MODEL",
-    "MAX_REPLANS",
     "MAX_ESCALATIONS",
     "MAX_REROUTES",
     "LOCAL_ONLY",
@@ -84,6 +83,7 @@ class Limits:
     max_cost_usd: float | None = None
     max_output_tokens: int = 4096
     tool_output_limit: int = 8000
+    max_replans: int = 2
 
 
 @dataclass(frozen=True)
@@ -97,6 +97,7 @@ class Settings:
     sandbox_image: str = "agent-sandbox:latest"
     shell_timeout: float = 120.0
     test_command: str | None = None
+    metacognition: str = "light"
 
 
 def _num(env: dict[str, str], name: str, kind: type, default=None):
@@ -159,6 +160,7 @@ def load_settings(
     content_policy: str = "open",
     user_id: str = "local",
     dotenv: bool = True,
+    metacognition: str = "light",
 ) -> Settings:
     if env is None:
         if dotenv:
@@ -197,6 +199,7 @@ def load_settings(
         max_cost_usd=_num(env, "MAX_COST_USD", float),
         max_output_tokens=_num(env, "MAX_OUTPUT_TOKENS", int, defaults.max_output_tokens),
         tool_output_limit=_num(env, "TOOL_OUTPUT_LIMIT", int, defaults.tool_output_limit),
+        max_replans=_num(env, "MAX_REPLANS", int, defaults.max_replans),
     )
     return Settings(
         data_dir=Path((env.get("DATA_DIR") or "./data").strip()).resolve(),
@@ -208,4 +211,5 @@ def load_settings(
         sandbox_image=(env.get("SANDBOX_IMAGE") or "").strip() or "agent-sandbox:latest",
         shell_timeout=_num(env, "SHELL_TIMEOUT", float, 120.0),
         test_command=(env.get("TEST_COMMAND") or "").strip() or None,
+        metacognition=metacognition,
     )

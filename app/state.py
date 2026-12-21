@@ -141,6 +141,19 @@ class AgentState(TypedDict, total=False):
     # Incremented by rewind, so that a replayed step reports its events again.
     epoch: int
 
+    # Metacognition (`metacognition.md`). All of it stays empty with
+    # --metacognition off.
+    plan_assessment: dict[str, Any] | None  # confidence, assumptions, unknowns
+    result_assessment: dict[str, Any] | None
+    monitor_decision: str | None  # the Monitor's last decision; read by routing
+    replan_findings: list[str] | None  # on its way to the planner
+    context_note: str | None  # on its way to the executor, as a message of its own
+    question: dict[str, Any] | None  # an ask_human question waiting for its answer
+    questions_asked: Annotated[int, operator.add]
+    workspace_changes: Annotated[int, operator.add]
+    # Failing test runs: {signature, tree, changes, replans}.
+    verify_log: Annotated[list[dict[str, Any]], operator.add]
+
 
 def initial_state(task: str, mode: str = "coding", snapshot_sha: str | None = None) -> AgentState:
     return AgentState(
@@ -164,4 +177,13 @@ def initial_state(task: str, mode: str = "coding", snapshot_sha: str | None = No
         verify_feedback=None,
         verify_failures=0,
         epoch=0,
+        plan_assessment=None,
+        result_assessment=None,
+        monitor_decision=None,
+        replan_findings=None,
+        context_note=None,
+        question=None,
+        questions_asked=0,
+        workspace_changes=0,
+        verify_log=[],
     )

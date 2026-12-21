@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { gateReason, type PendingCall } from '../api'
+import { confidenceText, gateReason, type PendingCall } from '../api'
 import { choiceFor, choiceLabel, choose, type Choice } from '../decisions'
 import type { ThreadHandle } from '../thread'
 
@@ -10,6 +10,8 @@ const rejecting = reactive<Record<string, string>>({})
 const error = ref('')
 const sending = ref(false)
 const current = ref(0)
+const answers = reactive<Record<string, string>>({})
+const assessment = computed(() => props.handle.view.detail?.plan_assessment ?? null)
 
 const id = computed(() => props.handle.view.id)
 const calls = computed(() => props.handle.view.detail?.pending ?? [])
@@ -83,6 +85,12 @@ function onKey(event: KeyboardEvent): void {
   if (target && (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable)) return
   const call = calls.value[current.value]
   if (!call || sending.value) return
+  if (call.kind === 'question' && ['a', 'r', 'e'].includes(event.key)) {
+    // A question is answered in words: the key goes to the answer box.
+    document.querySelector<HTMLElement>('[data-testid="answer-text"]')?.focus()
+    event.preventDefault()
+    return
+  }
   switch (event.key) {
     case 'a':
       void decide(call, { decision: 'approve' })
@@ -121,9 +129,44 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
         <kbd>a</kbd> approve · <kbd>r</kbd> reject · <kbd>e</kbd> edit · <kbd>j</kbd>/<kbd>k</kbd> next/previous
       </span>
     </div>
+    <div v-if="assessment" class="assessment" data-testid="plan-assessment">
+      <div>
+        Plan confidence: <b data-testid="plan-confidence">{{ confidenceText(assessment) }}</b>
+        <span class="muted"> (reported by the model; one signal among several)</span>
+      </div>
+      <div v-if="assessment.assumptions.length" data-testid="plan-assumptions">
+        <span class="muted">Assumptions:</span> {{ assessment.assumptions.join('; ') }}
+      </div>
+      <div v-if="assessment.unknowns.length" data-testid="plan-unknowns">
+        <span class="muted">Unknowns:</span> {{ assessment.unknowns.join('; ') }}
+      </div>
+    </div>
     <div v-for="(call, index) in calls" :key="call.tool_call_id" class="call"
       :class="{ current: index === current && calls.length > 1 }" data-testid="pending-call"
-      :data-current="index === current" @click="current = index">
+      :data-current="index === current" :data-kind="call.kind ?? 'call'" @click="current = index">
+      <template v-if="call.kind === 'question'">
+        <div class="line">
+          <b>The monitor has a question</b>
+          <q-badge v-if="choiceFor(id, call.tool_call_id)" outline data-testid="pending-choice">
+            {{ choiceLabel(choiceFor(id, call.tool_call_id)) }}
+          </q-badge>
+        </div>
+        <p class="question" data-testid="question-text">{{ call.args.question }}</p>
+        <div v-if="(call.args.unknowns as string[] | undefined)?.length" data-testid="question-unknowns">
+          <span class="muted">Unknowns the model listed:</span>
+          <ul><li v-for="item in (call.args.unknowns as string[])" :key="item">{{ item }}</li></ul>
+        </div>
+        <q-input v-model="answers[call.tool_call_id]" type="textarea" outlined dense rows="3"
+          label="Your answer" data-testid="answer-text" />
+        <div class="actions">
+          <q-btn color="primary" unelevated no-caps dense padding="xs md" label="Send answer"
+            :disable="sending || !(answers[call.tool_call_id] ?? '').trim()" data-testid="answer-send"
+            @click="decide(call, { decision: 'answer', answer: answers[call.tool_call_id].trim() })" />
+          <q-btn outline color="negative" no-caps dense padding="xs md" label="Stop the run" :disable="sending"
+            data-testid="answer-stop" @click="decide(call, { decision: 'stop' })" />
+        </div>
+      </template>
+      <template v-else>
       <div class="line">
         <b data-testid="pending-tool">{{ call.tool }}</b>
         <span v-if="call.reasons.length" class="why" data-testid="pending-reason">
@@ -164,6 +207,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
         <q-btn outline color="negative" no-caps dense padding="xs md" label="Reject" :disable="sending"
           data-testid="reject" @click="rejecting[call.tool_call_id] = ''" />
       </div>
+      </template>
     </div>
     <p v-if="error" class="state error" style="padding: 0.5rem 0 0" role="alert" data-testid="approval-error">
       {{ error }}

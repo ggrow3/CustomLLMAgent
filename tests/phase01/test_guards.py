@@ -12,6 +12,7 @@ import pytest
 from pydantic_ai import RunContext, Tool
 
 from app.llm_factory import GuardTransport, HostNotAllowed, build_endpoint_model, guarded_http_client
+from app.metacognition import ASSESSMENT_INSTRUCTIONS
 from app.policy import ROLE_INSTRUCTIONS, system_prompt
 from app.state import AgentState, logical_or
 from app.tools.files import ToolDeps, wrap_untrusted
@@ -189,7 +190,13 @@ async def test_p01_d08_untrusted_tool_result_sets_taint_which_stays_set_and_merg
 async def test_p01_d09_open_policy_system_prompt_holds_only_role_and_tool_instructions(settings):
     for role in ("planner", "executor"):
         assert system_prompt(role, "open") == ROLE_INSTRUCTIONS[role]
-        lowered = ROLE_INSTRUCTIONS[role].lower()
+        # Phase 5: with metacognition on (the default), the role is also asked
+        # for its confidence, assumptions and unknowns. Nothing else is added.
+        assessed = system_prompt(role, "open", assess=True)
+        assert assessed.endswith(ASSESSMENT_INSTRUCTIONS)
+        assert assessed[: -len(ASSESSMENT_INSTRUCTIONS)].rstrip(".") == (
+            ROLE_INSTRUCTIONS[role].removesuffix(", and nothing else.").rstrip("."))
+        lowered = (ROLE_INSTRUCTIONS[role] + assessed).lower()
         for phrase in ("refus", "uncensored", "harm", "ethic", "appropriate", "disclaimer",
                        "safe", "polic", "must not", "never", "illegal", "sensitive"):
             assert phrase not in lowered, phrase
@@ -202,7 +209,7 @@ async def test_p01_d09_open_policy_system_prompt_holds_only_role_and_tool_instru
     for (role, messages), info in zip(script.requests, script.infos):
         # Index 0 is the static system prompt, and it is the only one.
         systems = [p for m in messages for p in m.parts if p.part_kind == "system-prompt"]
-        assert [p.content for p in systems] == [ROLE_INSTRUCTIONS[role]]
+        assert [p.content for p in systems] == [system_prompt(role, "open", assess=True)]
         assert messages[0].parts[0] is systems[0]
         assert not info.instructions
     # Nothing but the task and plan is added on the user side.

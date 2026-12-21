@@ -43,8 +43,9 @@ class Script:
     function of the messages so far. `requests` records every request made.
     """
 
-    def __init__(self, *executor: Any, repeat_last: bool = False) -> None:
+    def __init__(self, *executor: Any, repeat_last: bool = False, plans: list[str] | None = None) -> None:
         self.executor = list(executor)
+        self.plans = list(plans or [])  # the planner's replies, in order; then the default
         self.repeat_last = repeat_last
         self.requests: list[tuple[str, list[Any]]] = []
         self.infos: list[AgentInfo] = []
@@ -70,7 +71,7 @@ class Script:
         self.infos.append(info)
         if not info.function_tools:
             self.requests.append(("planner", list(messages)))
-            return text("1. do the work\n2. report")
+            return text(self.plans.pop(0) if self.plans else "1. do the work\n2. report")
         self.requests.append(("executor", list(messages)))
         if self.repeat_last and len(self.executor) == 1:
             entry = self.executor[0]

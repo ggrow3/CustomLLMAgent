@@ -83,7 +83,7 @@ async def test_p03_d03_new_run_form_starts_a_coding_run_and_labels_later_options
         await expect(custom.get_by_role("radio")).to_have_attribute("aria-disabled", "true")
         later = await page.get_by_test_id("later-option").all_inner_texts()
         assert [" ".join(t.split()) for t in later] == [
-            "Metacognition arrives in Phase 5", "Style arrives in Phase 8",
+            "Style arrives in Phase 8",
             "Source thread arrives in Phase 8", "Mix arrives in Phase 9",
         ]
         # The server was started with `sandboxed`: the looser tier cannot be picked.

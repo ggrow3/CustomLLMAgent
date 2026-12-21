@@ -31,6 +31,9 @@ EventType = Literal[
     "run_end",
     "control",
     "model_error",
+    "monitor",
+    "ask_human",
+    "human_answer",
     # Transient (never persisted, id 0): live model output.
     "model_start",
     "model_delta",
@@ -266,6 +269,13 @@ def format_event(event: Event) -> str:
             )
         case "approval_decision":
             return f"[approval] {d.get('tool')} {d.get('decision')}"
+        case "monitor":
+            found = "; ".join(d.get("findings") or [])
+            return f"[monitor] {d.get('decision')}" + (f": {found}" if found else "")
+        case "ask_human":
+            return f"[question] {d.get('question')}"
+        case "human_answer":
+            return f"[question] {d.get('decision')}" + (f": {d.get('answer')}" if d.get("answer") else "")
         case "snapshot":
             return f"[snapshot] {str(d.get('sha'))[:12]} after {d.get('node')}"
         case "rewind":

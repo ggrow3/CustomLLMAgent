@@ -24,6 +24,7 @@ export interface ThreadView {
 
 const REFRESH_ON = new Set([
   'run_start', 'run_end', 'control', 'approval_request', 'approval_decision', 'taint', 'node', 'rewind',
+  'monitor', 'ask_human', 'human_answer',
 ])
 
 export function emptyCost(): Cost {
@@ -122,6 +123,7 @@ export function openThread(id: string) {
     'run_start', 'node', 'model_call', 'tool_call', 'tool_result', 'approval_request',
     'approval_decision', 'taint', 'snapshot', 'rewind', 'fork', 'run_end', 'control',
     'model_start', 'model_delta', 'model_error', 'shell_start', 'shell_output',
+    'monitor', 'ask_human', 'human_answer',
   ]
 
   function connect(): void {

@@ -217,7 +217,8 @@ async def test_p02_d07_test_and_verify_feeds_failures_back_and_stops_at_the_retr
         assert runs == [{"tool": "run_tests", "args": {"command": "python -m pytest -q -p no:cacheprovider"}}] * 2
         assert [e.data["exit_code"] for e in events if e.type == "tool_result" and e.data["tool"] == "run_tests"] == [1, 0]
         nodes = [e.data["name"] for e in events if e.type == "node"]
-        assert nodes == ["RecallMemory", "Plan", "Execute", "TestAndVerify", "Execute", "TestAndVerify", "Reflect"]
+        assert nodes == ["RecallMemory", "Plan", "Execute", "Monitor", "TestAndVerify",
+                         "Execute", "Monitor", "TestAndVerify", "Reflect"]
     # Execute was given the real failure from the container.
     assert len(feedback) == 1
     assert "python -m pytest -q -p no:cacheprovider` failed" in feedback[0] and "exit code: 1" in feedback[0]
@@ -234,7 +235,10 @@ async def test_p02_d07_test_and_verify_feeds_failures_back_and_stops_at_the_retr
         events = await h.events()
         assert sum(e.type == "tool_call" and e.data["tool"] == "run_tests" for e in events) == 3
         assert "still fails after 2 fix attempt(s)" in values["result"]
-        assert script.calls == 1 + 3  # planner, first try, two fix attempts
+        # Planner, first try, two fix attempts; and, since Phase 5, the Monitor's
+        # replan after two identical failures: the planner again and one more try.
+        assert script.calls == 1 + 3 + 2
+        assert [e.data["decision"] for e in events if e.type == "monitor"].count("replan") == 1
 
 
 async def test_p02_d16_workspace_path_with_spaces_mounts_correctly(tmp_path, docker):

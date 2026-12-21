@@ -295,3 +295,8 @@ def last_change(data_dir: Path, old: str | None, new: str, path: str) -> str | N
     span = f"{old}..{new}" if old else new
     out = _git(ensure_shadow(data_dir), "log", "-1", "--format=%H", span, "--", path).decode().strip()
     return out or None
+
+
+def tree_of(data_dir: Path, sha: str) -> str:
+    """The content hash of a snapshot: equal for two snapshots with the same files."""
+    return _git(ensure_shadow(data_dir), "rev-parse", f"{sha}^{{tree}}").decode().strip()

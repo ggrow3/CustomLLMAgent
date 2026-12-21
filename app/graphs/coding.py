@@ -31,14 +31,17 @@ from pydantic_ai import (
 )
 from pydantic_ai.models import Model
 
-from app.agents.coding import build_executor, build_planner, executor_prompt
+from pydantic_ai.messages import ModelRequest, ToolReturnPart
+
+from app import metacognition as meta
+from app.agents.coding import Assessed, build_executor, build_planner, executor_prompt
 from app.config import Limits, Settings
 from app.costs import CostCapExceeded, CostUnknown
 from app.events import EventBus
 from app.llm_factory import Budget, ContextFull, GuardedModel, stream_handler
 from app.safety import StepLimitExceeded, decide
 from app.sandbox import Sandbox
-from app.snapshots import snapshot
+from app.snapshots import snapshot, tree_of
 from app.state import (
     AgentState,
     check_history_schema,
@@ -64,6 +67,7 @@ STOP_STATUSES = {
 }
 
 DECISIONS = ("approve", "reject", "edit")
+QUESTION_DECISIONS = ("answer", "stop")
 
 
 @dataclass
@@ -145,6 +149,17 @@ def validate_decisions(calls: list[dict[str, Any]], decisions: Any) -> dict[str,
     for call in calls:
         call_id = call["tool_call_id"]
         given = decisions.get(call_id)
+        if call.get("kind") == "question":
+            # An ask_human question: answered in words, or the run is stopped.
+            if not isinstance(given, dict) or given.get("decision") not in QUESTION_DECISIONS:
+                raise ValueError(f"question {call_id} needs an answer, or a decision to stop")
+            entry = {"decision": given["decision"]}
+            if entry["decision"] == "answer":
+                entry["answer"] = str(given.get("answer") or "").strip()
+                if not entry["answer"]:
+                    raise ValueError(f"the answer to question {call_id} is empty")
+            clean[call_id] = entry
+            continue
         if not isinstance(given, dict) or given.get("decision") not in DECISIONS:
             raise ValueError(f"no valid decision for pending call {call_id}")
         entry: dict[str, Any] = {"decision": given["decision"]}
@@ -160,6 +175,9 @@ def validate_decisions(calls: list[dict[str, Any]], decisions: Any) -> dict[str,
 
 def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | None = None):
     bus = runtime.bus
+    # Fixed for the life of the graph: with `off` there is no Monitor node,
+    # no self-assessment and no extra check (`metacognition.md` G6).
+    assess = runtime.settings.metacognition != "off"
 
     async def budget_for(state: AgentState, thread_id: str, role: str) -> Budget:
         async def emit(data: dict[str, Any]) -> None:
@@ -210,12 +228,25 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
         budget = await budget_for(state, thread_id, "planner")
         limits = runtime.limits_for(thread_id)
         planner = build_planner(
-            GuardedModel(runtime.model, budget), runtime.policy_for(thread_id), limits.max_tool_retries
+            GuardedModel(runtime.model, budget), runtime.policy_for(thread_id), limits.max_tool_retries, assess
         )
         update: dict[str, Any] = {}
+        # A replan: the planner sees its earlier plan and what the monitor found.
+        findings = state.get("replan_findings")
+        prompt, earlier = state["task"], None
+        if findings:
+            prompt = meta.replan_prompt(state["task"], state.get("plan") or [], findings)
+            earlier = unpack_history((state.get("histories") or {}).get("planner")) or None
+            update["replan_findings"] = None
         try:
-            result = await planner.run(state["task"], event_stream_handler=stream_handler(budget))
+            result = await planner.run(
+                prompt, message_history=earlier, event_stream_handler=stream_handler(budget))
             update["plan"] = list(result.output.steps)
+            if isinstance(result.output, Assessed):
+                update["plan_assessment"] = result.output.assessment()
+            if findings:
+                # The executor learns of the new plan in a message of its own.
+                update["context_note"] = meta.revised_plan_note(update["plan"], findings)
             update["histories"] = next_history(state, "planner", result.all_messages())
         except Exception as exc:  # noqa: BLE001 - mapped to a status or re-raised
             update["status"] = _status_or_raise(exc)
@@ -244,18 +275,23 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
             emit_live=live,
         )
         budget = await budget_for(state, thread_id, "executor")
+        if assess:
+            budget.before_request = meta.check_before_request
         executor = build_executor(
             GuardedModel(runtime.model, budget),
             runtime.policy_for(thread_id),
             limits.max_tool_retries,
             [*shell_tools(), *runtime.extra_tools],
+            assess,
         )
 
         history = unpack_history((state.get("histories") or {}).get("executor"))
         pending = state.get("pending_call")
         decisions = state.get("approval_results")
         feedback = state.get("verify_feedback")
-        update: dict[str, Any] = {"pending_call": None, "approval_results": None, "verify_feedback": None}
+        note = state.get("context_note")
+        update: dict[str, Any] = {"pending_call": None, "approval_results": None, "verify_feedback": None,
+                                  "context_note": None}
 
         # What the next agent run starts from: the task, the decided calls,
         # or the failing test output.
@@ -263,6 +299,11 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
         results: DeferredToolResults | None = None
         if pending and decisions is not None:
             results = _to_tool_results(pending["calls"], decisions)
+        elif note:
+            # A revised plan or the user's answer. Calls the monitor stopped
+            # are closed first, so the conversation stays well-formed.
+            history = _close_open_calls(history)
+            prompt = note
         elif feedback:
             prompt = feedback
         elif not history:
@@ -282,7 +323,11 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
                         )
                         messages = result.all_messages()
                         if not isinstance(result.output, DeferredToolRequests):
-                            update["result"] = result.output
+                            if isinstance(result.output, Assessed):
+                                update["result"] = result.output.summary
+                                update["result_assessment"] = result.output.assessment()
+                            else:
+                                update["result"] = result.output
                             break
                         tainted = bool(state.get("tainted_by_untrusted")) or bool(deps.taint_sources)
                         calls = _pending_calls(result.output, tainted, safety)
@@ -300,9 +345,11 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
                         messages = list(captured)
                     raise
         except Exception as exc:  # noqa: BLE001 - mapped to a status or re-raised
-            update["status"] = _status_or_raise(exc)
-            update["result"] = str(exc)
             messages = _drop_empty(messages)
+            if not _caused_by(exc, meta.Stuck):
+                update["status"] = _status_or_raise(exc)
+                update["result"] = str(exc)
+            # Stuck: the step ends here and the Monitor decides what follows.
 
         if len(messages) > len(history):
             update["histories"] = next_history(state, "executor", messages)
@@ -314,7 +361,62 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
             update["taint_sources"] = list(deps.taint_sources)
         if deps.changed:
             update["snapshot_sha"] = await take_snapshot(thread_id, paths.workspace, "Execute")
+            update["workspace_changes"] = 1
         return update
+
+    async def monitor(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
+        """Decide what follows an Execute step. Deterministic; no model call."""
+        thread_id = _thread_id(config)
+        await bus.emit(thread_id, "node", {"name": "Monitor"})
+        limits = runtime.limits_for(thread_id)
+        messages = unpack_history((state.get("histories") or {}).get("executor"))
+        verdict = meta.decide(dict(state), messages, limits.max_replans)
+        decision = verdict["decision"]
+        update: dict[str, Any] = {"monitor_decision": decision}
+        if decision == meta.REPLAN:
+            verdict["replans"] += 1
+            # The step that got stuck is dropped, including a call it proposed.
+            update |= {"replans": 1, "replan_findings": verdict["findings"], "pending_call": None,
+                       "approval_results": None, "status": RUNNING}
+        elif decision == meta.ASK_HUMAN:
+            question = meta.question_for(verdict, dict(state))
+            question["id"] = f"ask-{state.get('epoch', 0)}-{state.get('questions_asked', 0)}"
+            update |= {"question": question, "questions_asked": 1, "pending_call": None,
+                       "approval_results": None, "status": AWAITING_APPROVAL}
+        await bus.emit(thread_id, "monitor", verdict)
+        return update
+
+    async def ask_human(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
+        """Pause with the Monitor's question, on the same path as an approval.
+
+        Everything before `interrupt()` is idempotent (see ApprovalGate).
+        """
+        thread_id = _thread_id(config)
+        question = state.get("question") or {}
+        call = {
+            "tool_call_id": question["id"],
+            "tool": meta.QUESTION_TOOL,
+            "kind": "question",
+            "args": {k: question[k] for k in ("question", "findings", "unknowns")},
+            "needs_approval": True,
+            "reason": "monitor",
+            "reasons": ["monitor"],
+        }
+        await bus.emit(thread_id, "node", {"name": "AskHuman"}, dedup_key=f"{question['id']}:node")
+        await bus.emit(thread_id, "ask_human", {"id": question["id"], **call["args"]},
+                       dedup_key=f"{question['id']}:question")
+
+        answer = interrupt({"calls": [call]})
+
+        chosen = validate_decisions([call], answer)[question["id"]]
+        await bus.emit(thread_id, "human_answer",
+                       {"id": question["id"], "decision": chosen["decision"], "answer": chosen.get("answer")},
+                       dedup_key=f"{question['id']}:answer")
+        if chosen["decision"] == "stop":
+            return {"question": None, "status": meta.MONITOR_STOP,
+                    "result": "stopped by the user at the monitor's question: " + question["question"]}
+        return {"question": None, "status": RUNNING,
+                "context_note": meta.answer_note(question["question"], chosen["answer"])}
 
     async def take_snapshot(thread_id: str, workspace: Path, node: str) -> str:
         """Snapshot the workspace after a node that wrote files or ran a command."""
@@ -462,6 +564,11 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
         if result.ok:
             return update
         update["verify_failures"] = 1
+        tree = await asyncio.to_thread(tree_of, runtime.settings.data_dir, update["snapshot_sha"])
+        update["verify_log"] = [{
+            "signature": meta.failure_signature(result.output), "tree": tree,
+            "changes": state.get("workspace_changes", 0), "replans": state.get("replans", 0),
+        }]
         if failures + 1 > limits.max_tool_retries:
             update["status"] = "tests_failed"
             update["result"] = (
@@ -491,6 +598,21 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
             return "TestAndVerify"
         return END
 
+    def after_execute_monitored(state: AgentState) -> str:
+        # A run that Execute ended (a limit, a full context) is not the Monitor's to judge.
+        return "Monitor" if state.get("status") in (RUNNING, AWAITING_APPROVAL) else END
+
+    def after_monitor(state: AgentState) -> str:
+        decision = state.get("monitor_decision")
+        if decision == meta.REPLAN:
+            return "Plan"
+        if decision == meta.ASK_HUMAN:
+            return "AskHuman"
+        return after_execute(state)
+
+    def after_ask(state: AgentState) -> str:
+        return "Execute" if state.get("status") == RUNNING else END
+
     def after_verify(state: AgentState) -> str:
         if state.get("status") != RUNNING:
             return END
@@ -506,7 +628,15 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
     graph.add_edge(START, "RecallMemory")
     graph.add_edge("RecallMemory", "Plan")
     graph.add_conditional_edges("Plan", after_plan, ["Execute", END])
-    graph.add_conditional_edges("Execute", after_execute, ["ApprovalGate", "TestAndVerify", END])
+    if assess:
+        graph.add_node("Monitor", monitor)
+        graph.add_node("AskHuman", ask_human)
+        graph.add_conditional_edges("Execute", after_execute_monitored, ["Monitor", END])
+        graph.add_conditional_edges(
+            "Monitor", after_monitor, ["ApprovalGate", "TestAndVerify", "Plan", "AskHuman", END])
+        graph.add_conditional_edges("AskHuman", after_ask, ["Execute", END])
+    else:
+        graph.add_conditional_edges("Execute", after_execute, ["ApprovalGate", "TestAndVerify", END])
     graph.add_edge("ApprovalGate", "Execute")
     graph.add_conditional_edges("TestAndVerify", after_verify, ["Execute", "Reflect", END])
     graph.add_edge("Reflect", END)
@@ -533,6 +663,30 @@ def _status_or_raise(exc: BaseException) -> str:
             return status
         seen = seen.__cause__
     raise exc
+
+
+def _caused_by(exc: BaseException | None, kind: type[BaseException]) -> bool:
+    while exc is not None:
+        if isinstance(exc, kind):
+            return True
+        exc = exc.__cause__
+    return False
+
+
+def _close_open_calls(messages: list[Any]) -> list[Any]:
+    """Answer tool calls that were proposed and then dropped by the Monitor.
+
+    A conversation cannot go on from a tool call that has no result, so each
+    gets one that says it did not run.
+    """
+    if not messages or messages[-1].kind != "response":
+        return messages
+    parts = [
+        ToolReturnPart(tool_name=part.tool_name, tool_call_id=part.tool_call_id,
+                       content="Not run: the monitor stopped this step before the call was made.")
+        for part in messages[-1].parts if part.part_kind == "tool-call"
+    ]
+    return [*messages, ModelRequest(parts=parts)] if parts else messages
 
 
 def _drop_empty(messages: list[Any]) -> list[Any]:

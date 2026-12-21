@@ -7,9 +7,10 @@ import { api, type PendingCall } from './api'
 import { refreshThreads } from './store'
 
 export interface Choice {
-  decision: 'approve' | 'reject' | 'edit'
+  decision: 'approve' | 'reject' | 'edit' | 'answer' | 'stop'
   args?: Record<string, unknown>
   message?: string
+  answer?: string
 }
 
 export const chosen = reactive<Record<string, Record<string, Choice>>>({})
@@ -19,7 +20,7 @@ export function choiceFor(threadId: string, callId: string): Choice | undefined 
 }
 
 export function choiceLabel(choice: Choice | undefined): string {
-  return choice ? { approve: 'approved', reject: 'rejected', edit: 'edited' }[choice.decision] : ''
+  return choice ? { approve: 'approved', reject: 'rejected', edit: 'edited', answer: 'answered', stop: 'stop' }[choice.decision] : ''
 }
 
 /** Record a choice. Returns true when it completed the set and was sent. */

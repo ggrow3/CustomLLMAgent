@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { api, apiText, formatCallCost, gateReason, type AgentEvent } from '../api'
+import { api, apiText, confidenceText, formatCallCost, gateReason, type AgentEvent } from '../api'
 import type { ThreadHandle } from '../thread'
 
 const props = defineProps<{ handle: ThreadHandle }>()
@@ -126,7 +126,7 @@ const approval = computed(() => {
 })
 
 // --- limits ------------------------------------------------------------------
-const form = reactive({ max_steps: 0, max_tool_retries: 0, max_cost_usd: null as number | null })
+const form = reactive({ max_steps: 0, max_tool_retries: 0, max_cost_usd: null as number | null, max_replans: 0 })
 const message = ref('')
 const failed = ref(false)
 
@@ -143,7 +143,7 @@ async function lower(): Promise<void> {
   message.value = ''
   const now = detail.value!.limits
   const body: Record<string, number> = {}
-  for (const name of ['max_steps', 'max_tool_retries', 'max_cost_usd'] as const) {
+  for (const name of ['max_steps', 'max_tool_retries', 'max_cost_usd', 'max_replans'] as const) {
     const value = number(form[name])
     if (value !== null && value !== now[name]) body[name] = value
   }
@@ -269,6 +269,43 @@ async function lower(): Promise<void> {
         </template>
       </template>
 
+      <!-- A monitor decision: the signals it looked at, and which fired. -->
+      <template v-else-if="event.type === 'monitor'">
+        <dl>
+          <dt>Decision</dt><dd data-testid="monitor-decision">{{ String(event.data.decision).replace('_', ' ') }}</dd>
+          <dt>Why</dt><dd>{{ event.data.reason }}</dd>
+          <dt>Replans</dt>
+          <dd data-testid="monitor-replans">{{ event.data.replans }} of {{ event.data.max_replans }}</dd>
+        </dl>
+        <h3>Signals</h3>
+        <div v-for="signal in event.data.signals" :key="signal.name" class="signal" :class="{ fired: signal.fired }"
+          data-testid="signal" :data-name="signal.name" :data-fired="signal.fired">
+          <div class="line">
+            <b class="mono">{{ signal.name }}</b>
+            <q-badge :color="signal.fired ? 'negative' : 'grey-6'">{{ signal.fired ? 'fired' : 'quiet' }}</q-badge>
+            <span data-testid="signal-value">
+              value {{ signal.value ?? '–' }}<template v-if="signal.limit !== null"> · fires at {{ signal.limit }}</template>
+            </span>
+          </div>
+          <div class="muted">{{ signal.detail }}</div>
+        </div>
+      </template>
+
+      <!-- A question from the monitor, and its answer. -->
+      <template v-else-if="event.type === 'ask_human' || event.type === 'human_answer'">
+        <template v-if="event.type === 'ask_human'">
+          <p data-testid="question-detail">{{ event.data.question }}</p>
+          <template v-if="event.data.unknowns?.length">
+            <h3>Unknowns</h3>
+            <ul><li v-for="item in event.data.unknowns" :key="item">{{ item }}</li></ul>
+          </template>
+        </template>
+        <dl v-else>
+          <dt>Decision</dt><dd>{{ event.data.decision === 'stop' ? 'stop the run' : 'answered' }}</dd>
+          <template v-if="event.data.answer"><dt>Answer</dt><dd>{{ event.data.answer }}</dd></template>
+        </dl>
+      </template>
+
       <!-- A snapshot. -->
       <template v-else-if="event.type === 'snapshot'">
         <dl>
@@ -290,7 +327,27 @@ async function lower(): Promise<void> {
       <dt>Steps</dt><dd data-testid="steps">{{ detail.steps }} of {{ detail.limits.max_steps }}</dd>
       <dt>Endpoint</dt><dd>{{ detail.host }}</dd>
       <dt>Next</dt><dd>{{ detail.next.join(', ') || 'nothing (ended)' }}</dd>
+      <template v-if="detail.metacognition !== 'off'">
+        <dt>Metacognition</dt><dd data-testid="run-metacognition">{{ detail.metacognition }}</dd>
+        <dt>Replans</dt><dd data-testid="run-replans">{{ detail.replans }} of {{ detail.limits.max_replans }}</dd>
+      </template>
     </dl>
+    <template v-if="detail && (detail.plan_assessment || detail.result_assessment)">
+      <h2>Self-assessment</h2>
+      <p class="muted" style="margin-top: 0">Reported by the model. One signal among several.</p>
+      <div v-for="[label, found] in ([['Plan', detail.plan_assessment], ['Result', detail.result_assessment]] as const)"
+        :key="label">
+        <dl v-if="found" data-testid="assessment" :data-of="label.toLowerCase()">
+          <dt>{{ label }} confidence</dt><dd data-testid="assessment-confidence">{{ confidenceText(found) }}</dd>
+          <template v-if="found.assumptions.length">
+            <dt>Assumptions</dt><dd data-testid="assessment-assumptions">{{ found.assumptions.join('; ') }}</dd>
+          </template>
+          <template v-if="found.unknowns.length">
+            <dt>Unknowns</dt><dd data-testid="assessment-unknowns">{{ found.unknowns.join('; ') }}</dd>
+          </template>
+        </dl>
+      </div>
+    </template>
     <h2>Limits for this run</h2>
     <p class="muted" style="margin-top: 0">They can be lowered here, not raised.</p>
     <div class="limits">
@@ -301,6 +358,8 @@ async function lower(): Promise<void> {
       <q-input v-model.number="form.max_cost_usd" type="number" min="0" step="0.01" outlined dense
         label="Maximum cost (USD)" :hint="detail?.limits.max_cost_usd === null ? 'no cap set' : undefined"
         data-testid="limit-cost" />
+      <q-input v-if="detail?.metacognition !== 'off'" v-model.number="form.max_replans" type="number" min="0"
+        outlined dense label="Maximum replans" data-testid="limit-replans" />
       <q-btn outline no-caps dense label="Apply" data-testid="limits-apply" @click="lower" />
       <div v-if="message" :class="failed ? 'state error' : 'muted'" style="padding: 0" role="status"
         data-testid="limits-message">
