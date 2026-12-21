@@ -41,6 +41,8 @@ export interface PendingCall {
   // 'question' for an ask_human question (args.refusal is set when it is about a refusal);
   // otherwise what the call does: read, write, shell or memory_write.
   kind?: string
+  // `--metacognition full`: what the critic said about this call before it was put to you.
+  critic?: { verdict: string; reason: string }
 }
 
 export interface Assessment {
@@ -272,6 +274,7 @@ export function statusSeverity(status: string | null | undefined): string {
 }
 
 const REASONS: Record<string, string> = {
+  critic: 'the critic raised a concern about this step',
   tier: 'the safety tier asks before this kind of action',
   taint: 'untrusted content has entered this thread',
   network: 'the command asks for network access',

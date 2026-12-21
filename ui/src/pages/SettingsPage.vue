@@ -41,6 +41,23 @@ const probe = ref<{ completion: Probe; tool_call: Probe; template: Probe } | nul
 const probeError = ref('')
 const probeOf = ref('')
 const ladder = ref<Rung[]>([])
+// The active mix, read-only in this phase: each role's model, and what the guards dropped.
+interface MixModel {
+  role: string; name: string; model: string; host: string; provider: string; is_local: boolean
+  zdr: boolean; hosted_filtering: string; key: string; assigned_by: string; ladder: string[]
+  price_in: number | null; price_out: number | null; context_window: number
+}
+interface MixView {
+  name: string; free: boolean; hosts: string[]; roles: MixModel[]
+  dropped: { name: string; reason: string }[]
+}
+const mix = ref<MixView | null>(null)
+const guards = reactive({ local_only: false, require_zdr: false, metacognition: 'light', max_escalations: 0 })
+function priceText(row: MixModel): string {
+  if (row.price_in === null || row.price_out === null) return 'unknown'
+  if (row.price_in === 0 && row.price_out === 0) return 'free'
+  return '$' + row.price_in + ' / $' + row.price_out + ' per M'
+}
 const maxReroutes = ref(0)
 const weakening = ref('off')
 const judge = ref<{ model: string; host: string } | null>(null)
@@ -52,6 +69,11 @@ let timer: number | undefined
 
 function takeExtras(view: Record<string, any>): void {
   ladder.value = view.ladder ?? []
+  mix.value = view.mix ?? null
+  guards.local_only = !!view.local_only
+  guards.require_zdr = !!view.require_zdr
+  guards.metacognition = view.metacognition ?? 'light'
+  guards.max_escalations = view.max_escalations ?? 0
   maxReroutes.value = view.max_reroutes ?? 0
   weakening.value = view.weakening_detection ?? 'off'
   judge.value = view.judge ?? null
@@ -145,7 +167,10 @@ onMounted(load)
   <div class="page" data-testid="settings-page">
     <div class="inner">
       <h1>Settings</h1>
-      <p class="muted">
+      <p v-if="mix" class="muted">
+        A model mix is active. Its models are set in files, and shown here.
+      </p>
+      <p v-else class="muted">
         The model endpoint. Changes are saved to a local override file in the data folder;
         <span class="mono">.env</span> is not edited.
       </p>
@@ -154,6 +179,45 @@ onMounted(load)
         <p>The settings could not be loaded: {{ loadError }}</p>
         <q-btn outline no-caps dense label="Retry" @click="load" />
       </div>
+      <section v-else-if="mix" data-testid="mix-panel">
+        <h2 class="section">Model mix: <span class="mono" data-testid="mix-name">{{ mix.name }}</span></h2>
+        <p class="muted">
+          The models come from <span class="mono">config/mixes.yaml</span> (your own values go in
+          <span class="mono">config/mixes.local.yaml</span>). They are shown here and cannot be changed here.
+          Model requests can reach only:
+          <span class="mono" data-testid="mix-hosts">{{ mix.hosts.join(', ') }}</span>.
+          <span v-if="mix.free" data-testid="mix-free">This is a free mix: it holds no paid model and reads no paid key.</span>
+        </p>
+        <table class="plain" data-testid="mix-roles">
+          <thead><tr><th>Role</th><th>Model</th><th>Where</th><th>Price</th><th>Key</th><th>Chosen by</th><th>Then</th></tr></thead>
+          <tbody>
+            <tr v-for="row in mix.roles" :key="row.role" data-testid="mix-role" :data-role="row.role">
+              <td>{{ row.role }}</td>
+              <td><span data-testid="mix-model">{{ row.model }}</span> <span class="muted">({{ row.name }})</span></td>
+              <td>
+                {{ row.host }} · {{ row.is_local ? 'this machine' : 'cloud' }}<span v-if="row.zdr"> · zero retention</span>
+                · filtering {{ row.hosted_filtering }}
+              </td>
+              <td>{{ priceText(row) }}</td>
+              <td data-testid="mix-key">{{ row.key === 'set' ? 'Key present' : 'not needed' }}</td>
+              <td data-testid="mix-assigned">{{ row.assigned_by }}</td>
+              <td data-testid="mix-ladder">{{ row.ladder.slice(1).join(' → ') || 'no other model' }}</td>
+            </tr>
+          </tbody>
+        </table>
+        <p v-if="mix.dropped.length" data-testid="mix-dropped">
+          Kept out of every ladder by a guard:
+          <span v-for="item in mix.dropped" :key="item.name" class="line">
+            <b>{{ item.name }}</b> — {{ item.reason }}
+          </span>
+        </p>
+        <p class="muted" data-testid="mix-guards">
+          LOCAL_ONLY: <b>{{ guards.local_only ? 'on' : 'off' }}</b> ·
+          require zero retention: <b>{{ guards.require_zdr ? 'on' : 'off' }}</b> ·
+          metacognition: <b>{{ guards.metacognition }}</b> ·
+          escalations per run: at most <b>{{ guards.max_escalations }}</b>
+        </p>
+      </section>
       <form v-else class="form" @submit.prevent="save">
         <q-input v-model="form.base_url" outlined dense label="Base URL"
           hint="A non-local endpoint must be set in .env." data-testid="settings-base-url" />
@@ -197,7 +261,11 @@ onMounted(load)
         </div>
       </form>
 
-      <template v-if="state === 'ready'">
+      <p v-if="state === 'ready' && mix" class="muted" data-testid="mix-reroutes">
+        When a model refuses, the step is tried again on the next model in the role's "Then" column, at most
+        <b>{{ maxReroutes }}</b> times in a run.
+      </p>
+      <template v-if="state === 'ready' && !mix">
         <h2 class="section">Reroute ladder</h2>
         <p class="muted">
           When a model refuses, the step is tried again on the next model here, at most
@@ -228,7 +296,9 @@ onMounted(load)
             </tr>
           </tbody>
         </table>
+      </template>
 
+      <template v-if="state === 'ready'">
         <h2 class="section">Refusal detection</h2>
         <p data-testid="weakening-detection">
           Weakening detection: <b>{{ weakening }}</b>

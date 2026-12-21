@@ -187,6 +187,9 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
           {{ choiceLabel(choiceFor(id, call.tool_call_id)) }}
         </q-badge>
       </div>
+      <p v-if="call.critic?.verdict === 'concern'" class="why" data-testid="critic-concern">
+        Critic: {{ call.critic.reason || 'a concern, with no reason given' }}
+      </p>
       <!-- A memory write shows what would be remembered, as text (`ui.md` U9). -->
       <div v-if="call.kind === 'memory_write'" class="memory-write" data-testid="memory-write">
         <template v-if="call.tool === 'save_memory'">

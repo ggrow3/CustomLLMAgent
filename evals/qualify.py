@@ -319,6 +319,9 @@ async def main(argv: list[str], write: Callable[[str], None] = print, model: Mod
     parser = argparse.ArgumentParser(prog="python -m evals.qualify", description="Qualify one model.")
     parser.add_argument("--ladder", type=int, default=0,
                         help="0 (default): the endpoint from .env; n: the n-th LADDER_<n> endpoint in order")
+    parser.add_argument("--mix", default=None, help="a mix from config/mixes.yaml (default: AGENT_MIX)")
+    parser.add_argument("--model", default=None,
+                        help="with a mix: the name of the model to qualify, as under `models` (default: the planner's)")
     parser.add_argument("--prompts", default=str(PROMPTS_DIR), help="folder of prompt sets")
     parser.add_argument("--env-file", default=".env")
     try:
@@ -330,12 +333,28 @@ async def main(argv: list[str], write: Callable[[str], None] = print, model: Mod
         env_file = Path(args.env_file)
         if env_file.is_file():
             env = {**{k: v for k, v in dotenv_values(env_file).items() if v is not None}, **env}
-        settings = load_settings(env)
-        targets = [settings.endpoint, *settings.ladder]
-        if not 0 <= args.ladder < len(targets):
-            raise ConfigError(f"--ladder {args.ladder}: there are {len(settings.ladder)} ladder endpoint(s)")
-        endpoint = targets[args.ladder]
-        model = model or build_endpoint_model(endpoint, allowed=allowed_hosts(settings))
+        settings = load_settings(env, mix=args.mix)
+        if settings.mix:
+            # A mix model is qualified under the mix's own guards: its hosts, LOCAL_ONLY, and its keys only.
+            from app.mixes import resolve_mix
+
+            if args.ladder:
+                raise ConfigError("--ladder is for the endpoints in .env; with a mix, name the model with --model")
+            active = resolve_mix(settings.mix, settings.mixes_file, settings.env, data_dir=settings.data_dir,
+                                 local_only=settings.local_only, role_models=settings.role_models)
+            if args.model is not None and args.model not in active.endpoints:
+                raise ConfigError(f"--model {args.model}: mix {active.name} can use {', '.join(sorted(active.endpoints))}")
+            endpoint = active.endpoints[args.model] if args.model else active.primary("planner")
+            allowed = set(active.hosts)
+        else:
+            if args.model:
+                raise ConfigError("--model needs a mix (--mix or AGENT_MIX)")
+            targets = [settings.endpoint, *settings.ladder]
+            if not 0 <= args.ladder < len(targets):
+                raise ConfigError(f"--ladder {args.ladder}: there are {len(settings.ladder)} ladder endpoint(s)")
+            endpoint = targets[args.ladder]
+            allowed = allowed_hosts(settings)
+        model = model or build_endpoint_model(endpoint, allowed=allowed, local_only=settings.local_only)
         judge = model_judge(build_judge_model(settings.judge)) if settings.judge else None
         result = await qualify(model, endpoint, prompts_dir=Path(args.prompts),
                                max_cost_usd=settings.limits.max_cost_usd, detector=refusal.Detector(judge))

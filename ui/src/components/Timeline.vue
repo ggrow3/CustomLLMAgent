@@ -73,6 +73,16 @@ function title(event: AgentEvent): string {
       return `${d.verdict === 'hard' ? 'Hard' : 'Soft'} refusal · ${d.role} · ${d.model}`
     case 'reroute':
       return `Rerouted ${d.role}: ${d.from_model} → ${d.to_model}`
+    case 'backoff':
+      return `${d.model} answered ${d.status}: waiting ${d.wait}s`
+    case 'rotation':
+      return `Rotated ${d.role}: ${d.from_model} → ${d.to_model}`
+    case 'escalation':
+      return `Escalated ${d.role}: ${d.from_model} → ${d.to_model}`
+    case 'blocked':
+      return `Blocked by ${d.guard}: request to ${d.host}`
+    case 'critic':
+      return `Critic: ${d.verdict} · ${(d.calls ?? []).map((c: any) => c.tool).join(', ')}`
     case 'coverage':
       return d.action === 'added' ? 'Plan coverage: missing items added as steps' : 'Plan coverage: sent back to the planner'
     case 'taint':
@@ -86,7 +96,7 @@ function title(event: AgentEvent): string {
     case 'rewind':
       return `Rewound to checkpoint ${String(d.checkpoint_id).slice(0, 13)}`
     case 'fork':
-      return `Forked from thread ${d.parent}`
+      return `Forked from thread ${d.parent}` + (d.mix ? ` onto mix ${d.mix}` : '')
     default:
       return event.type
   }
@@ -106,6 +116,13 @@ function sub(event: AgentEvent): string {
     const why = d.trigger === 'soft_rate' ? 'soft refusal rate over the tolerance' : 'hard refusal'
     return `${why} · reroute ${d.reroutes} of ${d.max_reroutes}`
   }
+  if (event.type === 'backoff') return `${d.role} · retry ${d.attempt} of ${d.retries}`
+  if (event.type === 'rotation') return d.reason ?? ''
+  if (event.type === 'escalation') {
+    return `the step stalled · escalation ${d.escalations} of ${d.max_escalations} · mix ${d.mix}`
+  }
+  if (event.type === 'blocked') return `${d.role} · ${d.model} · the request was not sent`
+  if (event.type === 'critic') return d.reason ?? ''
   if (event.type === 'coverage') return `left out: ${(d.missing ?? []).join('; ')}`
   if (event.type === 'branch_start') return d.question ?? ''
   if (event.type === 'branch_end') {
@@ -164,6 +181,7 @@ const LABELS: Record<string, string> = {
   round: 'round', report: 'report',
   recall: 'memory', handoff: 'handoff', memory: 'memory', lesson: 'lesson', outline: 'outline', draft: 'draft',
   critique: 'critique', saved: 'draft',
+  backoff: 'rate limit', rotation: 'rotation', escalation: 'escalation', blocked: 'blocked', critic: 'critic',
 }
 
 // --- filters, kept in the URL ---------------------------------------------

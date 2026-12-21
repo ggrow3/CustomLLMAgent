@@ -27,6 +27,7 @@ const REFRESH_ON = new Set([
   'monitor', 'ask_human', 'human_answer', 'reroute',
   'branch_start', 'branch_end', 'source', 'verify', 'round', 'report',
   'recall', 'handoff', 'draft', 'critique', 'saved', 'outline',
+  'rotation', 'escalation',
 ])
 
 export function emptyCost(): Cost {
@@ -132,6 +133,7 @@ export function openThread(id: string) {
     'monitor', 'ask_human', 'human_answer', 'refusal', 'reroute', 'coverage',
     'branch_start', 'branch_end', 'search', 'source', 'verify', 'round', 'report',
     'recall', 'handoff', 'memory', 'lesson', 'outline', 'draft', 'critique', 'saved',
+    'backoff', 'rotation', 'escalation', 'blocked', 'critic',
   ]
 
   function connect(): void {
