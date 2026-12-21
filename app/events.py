@@ -54,6 +54,12 @@ EventType = Literal[
     "draft",
     "critique",
     "saved",
+    # Model mixes (`phase-09.md`).
+    "backoff",
+    "rotation",
+    "escalation",
+    "blocked",
+    "critic",
     # Transient (never persisted, id 0): live model output.
     "model_start",
     "model_delta",
@@ -294,7 +300,8 @@ def format_event(event: Event) -> str:
     d = event.data
     match event.type:
         case "run_start":
-            return f"[run] start thread={event.thread_id} mode={d.get('mode')} safety={d.get('safety')}"
+            return (f"[run] start thread={event.thread_id} mode={d.get('mode')} safety={d.get('safety')}"
+                    + (f" mix={d.get('mix')}" if d.get("mix") else ""))
         case "node":
             return f"[node] {d.get('name')}"
         case "model_call":
@@ -333,6 +340,20 @@ def format_event(event: Event) -> str:
         case "reroute":
             return (f"[reroute] {d.get('role')}: {d.get('from_model')} -> {d.get('to_model')} "
                     f"({d.get('reroutes')} of {d.get('max_reroutes')})")
+        case "backoff":
+            return (f"[backoff] {d.get('role')} model={d.get('model')} answered {d.get('status')}: "
+                    f"waiting {d.get('wait')}s (retry {d.get('attempt')} of {d.get('retries')})")
+        case "rotation":
+            return (f"[rotation] {d.get('role')}: {d.get('from_model')} -> {d.get('to_model')} "
+                    f"({d.get('reason')})")
+        case "escalation":
+            return (f"[escalation] {d.get('role')}: {d.get('from_model')} -> {d.get('to_model')} "
+                    f"({d.get('escalations')} of {d.get('max_escalations')})")
+        case "blocked":
+            return f"[blocked] {d.get('role')} model={d.get('model')}: {d.get('reason')}"
+        case "critic":
+            tools = ", ".join(call.get("tool", "") for call in d.get("calls") or [])
+            return f"[critic] {d.get('verdict')} on {tools}" + (f": {d.get('reason')}" if d.get("reason") else "")
         case "coverage":
             did = "sent back to the planner" if d.get("action") == "sent_back" else "added as steps"
             return f"[coverage] the plan left out: {'; '.join(d.get('missing') or [])} ({did})"
@@ -398,7 +419,8 @@ def format_event(event: Event) -> str:
         case "rewind":
             return f"[rewind] to checkpoint {d.get('checkpoint_id')} (files at {str(d.get('sha'))[:12]})"
         case "fork":
-            return f"[fork] from thread {d.get('parent')} checkpoint {d.get('checkpoint_id')}"
+            return (f"[fork] from thread {d.get('parent')} checkpoint {d.get('checkpoint_id')}"
+                    + (f" onto mix {d.get('mix')}" if d.get("mix") else ""))
         case "model_error":
             return f"[model] {d.get('role')} model={d.get('model')} failed: {d.get('error')}"
         case "control":

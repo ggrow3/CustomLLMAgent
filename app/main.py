@@ -33,6 +33,7 @@ from app.tools.cache import CACHE_FILE, Cache
 from app.tools.web import Web
 from app.llm_factory import allowed_hosts, build_endpoint_model, build_judge_model
 from app.sandbox import SandboxError
+from app.calibration import Calibration
 from app.server import DEFAULT_PORT, BindRefused, serve
 from app.events import format_cost
 from app.runs import PAUSED, STOPPED, Approver, UsageError, run_thread  # noqa: F401 - re-exported
@@ -63,28 +64,41 @@ async def open_runtime(
         if printer is not None:
             bus.subscribe(cli_printer(printer))
         # One allowlist for model traffic: the endpoint and the ladder hosts.
+        # With a mix, the mix's own allowlist applies instead (A10).
         hosts = allowed_hosts(settings)
+        inner = runtime_kwargs.get("transport")
         if "ladder_models" not in runtime_kwargs:
             runtime_kwargs["ladder_models"] = [
-                build_endpoint_model(endpoint, allowed=hosts) for endpoint in settings.ladder]
+                build_endpoint_model(endpoint, allowed=hosts, local_only=settings.local_only, inner=inner)
+                for endpoint in settings.ladder]
         if runtime_kwargs.get("judge_model") is None and settings.judge is not None:
             runtime_kwargs["judge_model"] = build_judge_model(settings.judge)
         # A test may hand in its own embedding model.
         embedder = runtime_kwargs.pop("embedder", None)
         given_embedder = embedder is not None
+        given = model is not None
+        if model is None and settings.mix is None:
+            model = build_endpoint_model(settings.endpoint, allowed=hosts, local_only=settings.local_only,
+                                         inner=inner)
         runtime = Runtime(
             settings=settings,
-            model=model or build_endpoint_model(settings.endpoint, allowed=hosts),
+            model=model,
+            given_model=given,
             bus=bus,
             saver=saver,
             threads=threads,
             **runtime_kwargs,
         )
         policy.configure(settings.policy_file)
+        runtime.mix()  # the active mix is resolved now: a broken guard stops the start
+        own_calibration = runtime.calibration is None
+        if own_calibration:
+            runtime.calibration = await Calibration(db_path).__aenter__()
         own_memory = runtime.memory is None
         if own_memory:
             if embedder is None and settings.embed is not None:
-                embedder = HttpEmbedder(settings.embed.base_url, settings.embed.model, settings.embed.api_key)
+                embedder = HttpEmbedder(settings.embed.base_url, settings.embed.model, settings.embed.api_key,
+                                        local_only=settings.local_only)
             runtime.memory = await MemoryStore(db_path, embedder).__aenter__()
         own_web = runtime.web is None
         if own_web:
@@ -102,6 +116,10 @@ async def open_runtime(
                 await runtime.web.close()
             if own_memory:
                 await runtime.memory.__aexit__(None, None, None)
+            if own_calibration:
+                await runtime.calibration.__aexit__(None, None, None)
+            for client in runtime._clients.values():
+                await client.aclose()
             if embedder is not None and not given_embedder:
                 await embedder.close()
 
@@ -183,8 +201,8 @@ def cli_approver(
 
 # Flags that belong to later phases. They are recognised so that using one
 # gives a clear "not available yet" instead of an argparse error.
-_LATER_VALUE_FLAGS = ("--mix", "--deploy")
-_LATER_SWITCHES = ("--require-zdr",)
+_LATER_VALUE_FLAGS = ("--deploy",)
+_LATER_SWITCHES: tuple[str, ...] = ()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -203,7 +221,12 @@ def build_parser() -> argparse.ArgumentParser:
                         help="required with --safety autonomous")
     parser.add_argument("--content-policy", default="open")
     parser.add_argument("--metacognition", default="light",
-                        help="light (default): self-assessment and the Monitor; off: neither")
+                        help="light (default): self-assessment and the Monitor; off: neither; "
+                             "full: also a critic call before each risky step")
+    parser.add_argument("--mix", help="the model mix from config/mixes.yaml (also AGENT_MIX); "
+                                      "with --fork: the mix the new thread runs on")
+    parser.add_argument("--require-zdr", action="store_true",
+                        help="use only endpoints marked `zdr: true`")
     parser.add_argument("--thread-id")
     parser.add_argument("--user-id", default="local")
     parser.add_argument("--resume", action="store_true")
@@ -233,7 +256,7 @@ def check_flags_available(args: argparse.Namespace) -> None:
         "mode": (("coding", "research", "writing"), ()),
         "safety": (("safe", "sandboxed", "autonomous"), ()),
         "content_policy": (("open", "custom"), ()),
-        "metacognition": (("off", "light"), ("full",)),
+        "metacognition": (("off", "light", "full"), ()),
     }
     for name, (now, later) in allowed.items():
         value = getattr(args, name)
@@ -299,6 +322,8 @@ async def run_cli(
         settings = load_settings(
             env, safety=args.safety, content_policy=args.content_policy, user_id=args.user_id,
             metacognition=args.metacognition, no_web=args.no_web,
+            # With --fork, --mix names the new thread's mix, not this process's.
+            mix=None if args.fork else args.mix, require_zdr=args.require_zdr,
         )
         thread_id = args.thread_id or uuid.uuid4().hex[:12]
         ThreadPaths(settings.data_dir, settings.user_id, thread_id)  # validates both IDs
@@ -329,8 +354,9 @@ async def run_cli(
                     await rewind(runtime, graph, thread_id, args.rewind)
                     write(f"rewound: continue with  agent --thread-id {thread_id} --resume")
                 else:
-                    made = await fork(runtime, graph, thread_id, args.fork)
-                    write(f"forked: new thread {made['thread_id']} in {made['workspace']}")
+                    made = await fork(runtime, graph, thread_id, args.fork, mix=args.mix)
+                    onto = f" on mix {args.mix}" if args.mix else ""
+                    write(f"forked: new thread {made['thread_id']}{onto} in {made['workspace']}")
                     write(f"continue with  agent --thread-id {made['thread_id']} --resume")
                 return 0
             approver_inner = cli_approver(read, write)

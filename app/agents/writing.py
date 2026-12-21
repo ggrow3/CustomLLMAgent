@@ -24,9 +24,12 @@ def _piece(text: str) -> str:
     return text.strip() + "\n"
 
 
-def build_writer(model: Model, policy: str, retries: int) -> Agent[WritingDeps, str]:
+def build_writer(model: Model, policy: str, retries: int, with_tools: bool = True) -> Agent[WritingDeps, str]:
+    # A reply that starts from a prefill cannot be a tool call, so on a model
+    # with a writer prefill (M8) the writer works without its read-only tools.
     return Agent(model, deps_type=WritingDeps, output_type=TextOutput(_piece),
-                 system_prompt=system_prompt("writer", policy), tools=writing_tools(), retries=retries)
+                 system_prompt=system_prompt("writer", policy), tools=writing_tools() if with_tools else [],
+                 retries=retries)
 
 
 def build_critic(model: Model, policy: str, retries: int) -> Agent[None, str]:

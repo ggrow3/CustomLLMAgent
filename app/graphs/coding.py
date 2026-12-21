@@ -44,13 +44,14 @@ from app.agents.coding import (
     parse_plan,
     parse_report,
 )
+from app.agents.reflection import build_risk_critic
 from app.config import Endpoint, Limits, Settings
 from app.costs import CostCapExceeded, CostUnknown
 from app.events import EventBus
-from app.graphs.common import HandoffError, model_calls
+from app.graphs.common import HandoffError, RateLimited, model_calls
 from app.policy import system_prompt
 from app.tools.memory import memory_tools
-from app.llm_factory import Budget, ContextFull, GuardedModel, model_judge, stream_handler
+from app.llm_factory import Budget, ContextFull, GuardedModel, model_judge, stream_handler, tool_output_limit
 from app.safety import StepLimitExceeded, decide
 from app.sandbox import Sandbox
 from app.snapshots import snapshot, tree_of
@@ -91,7 +92,7 @@ class Runtime:
     """Everything the graph's nodes need that is not graph state."""
 
     settings: Settings
-    model: Model
+    model: Model | None  # the endpoint from .env; None when a mix supplies the models
     bus: EventBus
     # Extra executor tools. Used by tests (for example a tool that returns
     # untrusted content); later phases add their tools through the registry.
@@ -103,6 +104,7 @@ class Runtime:
     # Per-thread choices, loaded from the thread registry when a run starts.
     thread_safety: dict[str, str] = field(default_factory=dict)
     thread_policy: dict[str, str] = field(default_factory=dict)
+    thread_mix: dict[str, str | None] = field(default_factory=dict)
     limit_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
     # Threads bound to an existing directory with --workspace: id -> path.
     bindings: dict[str, Path] = field(default_factory=dict)
@@ -118,14 +120,79 @@ class Runtime:
     thread_modes: dict[str, str] = field(default_factory=dict)
     # Long-term memory and lessons (app.memory.MemoryStore). None: nothing is recalled or saved.
     memory: Any = None
+    # --- model mixes (Phase 9) ---
+    # Models handed in by name (tests): they are used instead of building one from mixes.yaml.
+    models: dict[str, Model] = field(default_factory=dict)
+    given_model: bool = False
+    # The transport under the guard, for every model built here (tests: a fake endpoint).
+    transport: Any = None
+    # Confidence and outcome per model (app.calibration.Calibration). None: not stored.
+    calibration: Any = None
+    # Waits out a rate limit. Tests replace it.
+    sleep: Any = None
+    _mixes: dict[str, Any] = field(default_factory=dict, repr=False)
+    _built: dict[tuple[str, str], Model] = field(default_factory=dict, repr=False)
+    _clients: dict[str, Any] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
         if self.sandbox is None:
             self.sandbox = Sandbox(self.settings.sandbox_image, self.settings.shell_timeout)
 
-    def ladder(self) -> list[tuple[Endpoint, Model]]:
-        """The models a role can be rerouted through: the endpoint first, then the ladder in order."""
-        return [(self.settings.endpoint, self.model), *zip(self.settings.ladder, self.ladder_models)]
+    def mix(self, name: str | None = None) -> Any:
+        """The resolved mix (app.mixes.ActiveMix), or None when the endpoint from .env is used.
+
+        A mix is resolved when it is first needed, and only then are its keys read.
+        """
+        name = name or self.settings.mix
+        if name is None:
+            return None
+        if name not in self._mixes:
+            from app.mixes import resolve_mix
+
+            s = self.settings
+            self._mixes[name] = resolve_mix(
+                name, s.mixes_file, s.env, data_dir=s.data_dir, local_only=s.local_only,
+                require_zdr=s.require_zdr, role_models=s.role_models if name == s.mix else None)
+        return self._mixes[name]
+
+    def forget_mixes(self) -> None:
+        """Read mixes.yaml and the qualification results again at the next use."""
+        self._mixes.clear()
+
+    def client_for(self, mix: Any) -> Any:
+        """One guarded HTTP client per mix: it reaches the mix's hosts and nothing else."""
+        from app.llm_factory import guarded_http_client
+
+        if mix.name not in self._clients:
+            self._clients[mix.name] = guarded_http_client(mix.hosts, self.transport, self.settings.local_only)
+        return self._clients[mix.name]
+
+    def _model_of(self, mix: Any, name: str) -> Model:
+        if name in self.models:
+            return self.models[name]
+        if self.model is not None and self.given_model:
+            return self.model  # one model handed in for every role (tests)
+        key = (mix.name, name)
+        if key not in self._built:
+            from app.llm_factory import build_endpoint_model
+
+            self._built[key] = build_endpoint_model(mix.endpoints[name], http_client=self.client_for(mix))
+        return self._built[key]
+
+    def ladder(self, role: str | None = None, mix: str | None = None) -> list[tuple[Endpoint, Model]]:
+        """The models a role can be moved through, its own model first.
+
+        With a mix: the role's ladder from the mix, in the order qualification
+        gives (M5). Every model in it has passed the mix's guards. Without a
+        mix: the endpoint from .env, then the LADDER_<n> entries, for every role.
+        """
+        active = self.mix(mix)
+        if active is None:
+            return [(self.settings.endpoint, self.model), *zip(self.settings.ladder, self.ladder_models)]
+        return [(endpoint, self._model_of(active, endpoint.name)) for endpoint in active.ladder(role)]
+
+    def mix_of(self, thread_id: str) -> str | None:
+        return self.thread_mix.get(thread_id) or self.settings.mix
 
     def safety_for(self, thread_id: str) -> str:
         return self.thread_safety.get(thread_id, self.settings.safety)
@@ -144,6 +211,7 @@ class Runtime:
         self.thread_safety[info.thread_id] = info.safety
         self.thread_modes[info.thread_id] = info.mode
         self.thread_policy[info.thread_id] = info.content_policy
+        self.thread_mix[info.thread_id] = info.mix
         self.limit_overrides[info.thread_id] = dict(info.limits or {})
         if info.workspace is not None:
             self.bindings[info.thread_id] = info.workspace
@@ -212,6 +280,8 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
     # Fixed for the life of the graph: with `off` there is no Monitor node,
     # no self-assessment and no extra check (`metacognition.md` G6).
     assess = runtime.settings.metacognition != "off"
+    # `full`: a critic looks at each risky step before it runs. One more model call per step.
+    full = runtime.settings.metacognition == "full"
 
     shared = model_calls(runtime)
     position, detector_for, budget_for = shared.position, shared.detector_for, shared.budget_for
@@ -219,11 +289,12 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
 
     # --- refusals: reroute, or ask (`models-and-content.md` M5) -------------
 
-    async def route_refusal(thread_id: str, info: dict[str, Any], reroutes: int, limits: Limits,
-                            announce: bool = True) -> dict[str, Any]:
+    async def route_refusal(thread_id: str, state: AgentState, info: dict[str, Any], reroutes: int,
+                            limits: Limits, announce: bool = True) -> dict[str, Any]:
         """Decide what follows a reply that was set aside. Never crosses a guard:
-        the retry is one more guarded model call, and the tools it proposes are gated as before."""
-        ladder = runtime.ladder()
+        the retry is one more guarded model call, on a model of the thread's
+        mix that passed its guards, and the tools it proposes are gated as before."""
+        ladder = shared.ladder(state, info["role"])
         pos = info["position"]
         if pos + 1 < len(ladder) and reroutes < limits.max_reroutes:
             target = ladder[pos + 1][0]
@@ -252,18 +323,30 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
         return update
 
     async def handle_refusal(
-        thread_id: str, state: AgentState, info: dict[str, Any], update: dict[str, Any]
+        thread_id: str, state: AgentState, info: dict[str, Any], update: dict[str, Any],
+        refused: Any = None,
     ) -> int | None:
         """The ladder position to retry at, or None when the node ends here.
 
         With the Monitor in the graph the node ends and the Monitor decides.
         With `--metacognition off` the same decision is made here, inline.
+        A rate limit is not a refusal: the step moves to the next model at
+        once, in every mode, and when there is none the error ends the step.
         """
+        if isinstance(refused, RateLimited):
+            ladder = shared.ladder(state, info["role"])
+            target = info["position"] + 1
+            if target >= len(ladder):
+                raise refused.error
+            await shared.rotate(thread_id, info["role"], info, ladder[target][0], target)
+            positions = update.get("ladder_position") or state.get("ladder_position") or {}
+            update["ladder_position"] = {**positions, info["role"]: target}
+            return target
         if assess:
             update["refusal_pending"] = info
             return None
         done = state.get("reroutes", 0) + update.get("reroutes", 0)
-        step = await route_refusal(thread_id, info, done, runtime.limits_for(thread_id))
+        step = await route_refusal(thread_id, state, info, done, runtime.limits_for(thread_id))
         if step["action"] == "reroute":
             positions = update.get("ladder_position") or state.get("ladder_position") or {}
             update["ladder_position"] = {**positions, info["role"]: step["position"]}
@@ -323,7 +406,7 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
                 budget = await budget_for(state, thread_id, "planner", pos, lambda: update.get("reroutes", 0))
                 budgets.append(budget)
                 planner = build_planner(
-                    GuardedModel(runtime.ladder()[pos][1], budget), runtime.policy_for(thread_id),
+                    GuardedModel(shared.ladder(state, "planner")[pos][1], budget), runtime.policy_for(thread_id),
                     limits.max_tool_retries, assess,
                 )
                 try:
@@ -356,7 +439,7 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
                     if refused is None:
                         raise
                     steps = None
-                    retry_at = await handle_refusal(thread_id, state, refused.info, update)
+                    retry_at = await handle_refusal(thread_id, state, refused.info, update, refused)
                     if retry_at is None:
                         break
                     pos = retry_at
@@ -388,8 +471,11 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
         async def live(type_: str, data: dict[str, Any]) -> None:
             await bus.publish(thread_id, type_, data)  # type: ignore[arg-type]
 
+        pos = position(state, "executor")
+        # A tool output is cut to fit the model that will read it (A11).
+        fitted = replace(limits, tool_output_limit=tool_output_limit(shared.ladder(state, "executor")[pos][0], limits))
         deps = ToolDeps(
-            workspace=paths.workspace, logs=paths.logs, limits=limits, emit=emit, sandbox=runtime.sandbox,
+            workspace=paths.workspace, logs=paths.logs, limits=fitted, emit=emit, sandbox=runtime.sandbox,
             emit_live=live, memory=runtime.memory, user_id=runtime.settings.user_id, thread_id=thread_id,
             tainted=bool(state.get("tainted_by_untrusted")),
             first_taint=(state.get("taint_sources") or [None])[0],
@@ -405,7 +491,37 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
         if mine:
             update |= {"context_note": None, "resume_role": None}
         budgets: list[Budget] = []
-        pos = position(state, "executor")
+        # In `full` the executor and the critic are counted together against the limits.
+        together: list[Budget] | None = [] if full else None
+
+        async def review(calls: list[dict[str, Any]]) -> None:
+            """`full`: one critic call before risky calls run or are put to the human (G6).
+
+            A concern never lets anything through: it makes the call wait for
+            the human, in every tier, with the concern shown.
+            """
+            risky = [call for call in calls if call["kind"] in meta.RISKY_KINDS]
+            if not risky:
+                return
+            box: dict[str, Any] = {}
+            output, declined = await shared.run_role(
+                state, thread_id, "risk_critic",
+                lambda model: build_risk_critic(model, runtime.policy_for(thread_id), limits.max_tool_retries),
+                meta.critic_prompt(state["task"], state.get("plan") or [], risky),
+                budgets=budgets, box=box, peers=together)
+            found = meta.parse_critic(str(output)) if declined is None else {
+                "verdict": "unavailable", "reason": f"the model {declined['model']} declined to review"}
+            await bus.emit(thread_id, "critic", {
+                "calls": [{"tool_call_id": c["tool_call_id"], "tool": c["tool"]} for c in risky],
+                "verdict": found["verdict"], "reason": found["reason"],
+                "model": budgets[-1].endpoint.model})
+            for call in risky:
+                call["critic"] = found
+                if found["verdict"] == "concern":
+                    call["needs_approval"] = True
+                    call["reasons"] = [*call["reasons"], "critic"]
+                    if call["reason"] in (None, "", "none"):
+                        call["reason"] = "critic"
 
         # What the next agent run starts from: the task, the decided calls,
         # or the failing test output.
@@ -443,12 +559,13 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
                 messages = [*history, reply]
                 take_output(parse_report(accepted["text"]) if assess else accepted["text"])
             while not accepted:  # one pass per model tried
-                budget = await budget_for(state, thread_id, "executor", pos, lambda: update.get("reroutes", 0))
+                budget = await budget_for(state, thread_id, "executor", pos, lambda: update.get("reroutes", 0),
+                                          peers=together)
                 budgets.append(budget)
                 if assess:
                     budget.before_request = meta.check_before_request
                 executor = build_executor(
-                    GuardedModel(runtime.ladder()[pos][1], budget),
+                    GuardedModel(shared.ladder(state, "executor")[pos][1], budget),
                     runtime.policy_for(thread_id),
                     limits.max_tool_retries,
                     [*shell_tools(), *memory_tools(), *runtime.extra_tools],
@@ -471,6 +588,8 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
                                     break
                                 tainted = bool(state.get("tainted_by_untrusted")) or bool(deps.taint_sources)
                                 calls = _pending_calls(result.output, tainted, safety)
+                                if full:
+                                    await review(calls)
                                 if any(call["needs_approval"] for call in calls):
                                     update["pending_call"] = {"calls": calls}
                                     update["status"] = AWAITING_APPROVAL
@@ -492,9 +611,13 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
                     # The reply that was set aside is not part of the
                     # conversation. Everything before it is, so a tool call
                     # that already ran is not made again.
-                    messages = _drop_reply(_drop_empty(messages))
-                    prompt, results = None, None
-                    retry_at = await handle_refusal(thread_id, state, refused.info, update)
+                    messages = _drop_empty(messages)
+                    if not isinstance(refused, RateLimited):
+                        messages = _drop_reply(messages)
+                        prompt, results = None, None
+                    elif len(messages) > len(history):
+                        prompt, results = None, None  # the prompt is already in the conversation
+                    retry_at = await handle_refusal(thread_id, state, refused.info, update, refused)
                     if retry_at is None:
                         break
                     pos = retry_at
@@ -523,7 +646,18 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
         await bus.emit(thread_id, "node", {"name": "Monitor"})
         limits = runtime.limits_for(thread_id)
         messages = unpack_history((state.get("histories") or {}).get("executor"))
-        verdict = meta.decide(dict(state), messages, limits.max_replans)
+        # A stalled executor can be moved to a stronger model, inside the mix and its guards only.
+        active = runtime.mix(state.get("mix"))
+        escalations = state.get("escalations", 0)
+        exec_pos = position(state, "executor")
+        escalation = {
+            "target": active.escalation_target("executor", exec_pos) if active is not None else None,
+            "count": escalations, "max": limits.max_escalations,
+            "none_why": (f"mix {active.name} has no stronger model for the executor" if active is not None
+                         else "no mix is active, so there is no stronger model to move to"),
+        }
+        verdict = meta.decide(dict(state), messages, limits.max_replans, escalation)
+        verdict |= {"escalations": escalations, "max_escalations": limits.max_escalations}
         reroutes = state.get("reroutes", 0)
         verdict |= {"reroutes": reroutes, "max_reroutes": limits.max_reroutes}
 
@@ -531,7 +665,7 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
         if refused:
             # A reply was set aside as a refusal: retry the step on the next
             # model, or ask when there is none left.
-            step = await route_refusal(thread_id, refused, reroutes, limits, announce=False)
+            step = await route_refusal(thread_id, state, refused, reroutes, limits, announce=False)
             signal = meta.Signal(
                 "refusal", True, refused["verdict"], None,
                 f"the {refused['role']} model {refused['model']} gave a {refused['verdict']} refusal: "
@@ -564,9 +698,25 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
             # The step that got stuck is dropped, including a call it proposed.
             update |= {"replans": 1, "replan_findings": verdict["findings"], "pending_call": None,
                        "approval_results": None, "status": RUNNING}
+        elif decision == meta.ESCALATE:
+            rungs = shared.ladder(state, "executor")
+            before, after = rungs[exec_pos][0], rungs[escalation["target"]][0]
+            verdict["escalations"] += 1
+            update |= {
+                "escalations": 1, "pending_call": None, "approval_results": None, "status": RUNNING,
+                "ladder_position": {**(state.get("ladder_position") or {}), "executor": escalation["target"]},
+                "context_note": meta.escalation_note(verdict["findings"], state.get("plan") or []),
+                "resume_role": None,
+            }
         elif decision == meta.ASK_HUMAN:
             update |= ask_update(state, meta.question_for(verdict, dict(state)))
         await bus.emit(thread_id, "monitor", verdict)
+        if decision == meta.ESCALATE:
+            await bus.emit(thread_id, "escalation", {
+                "role": "executor", "from_model": before.model, "from_host": before.host,
+                "to_model": after.model, "to_host": after.host, "position": escalation["target"],
+                "mix": active.name, "escalations": verdict["escalations"],
+                "max_escalations": limits.max_escalations, "findings": verdict["findings"]})
         return update
 
     async def ask_human(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
@@ -675,6 +825,7 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
                     "args": call["args"],
                     "reason": call["reason"],
                     "reasons": call["reasons"],
+                    **({"critic": call["critic"]} if call.get("critic") else {}),
                 },
                 dedup_key=f"{epoch}:request:{call['tool_call_id']}",
             )
@@ -764,6 +915,15 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
             "status": RUNNING,
             "snapshot_sha": await take_snapshot(thread_id, paths.workspace, "TestAndVerify"),
         }
+        if runtime.calibration is not None:
+            # Each confidence is kept with what the tests then said, per model (G5).
+            for role, key in (("planner", "plan_assessment"), ("executor", "result_assessment")):
+                confidence = (state.get(key) or {}).get("confidence")
+                if confidence is not None:
+                    endpoint = shared.ladder(state, role)[position(state, role)][0]
+                    await runtime.calibration.record(
+                        runtime.settings.user_id, thread_id, model=endpoint.model, host=endpoint.host,
+                        role=role, confidence=confidence, outcome=result.ok, kind="tests")
         if result.ok:
             return update
         update["verify_failures"] = 1
@@ -833,6 +993,8 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
             return "AskHuman"
         if decision == meta.REROUTE:
             return role_node(state)
+        if decision == meta.ESCALATE:
+            return "Execute"
         return after_execute(state)
 
     def after_ask(state: AgentState) -> str:

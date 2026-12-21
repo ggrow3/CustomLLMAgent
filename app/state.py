@@ -179,7 +179,9 @@ class AgentState(TypedDict, total=False):
 
     # Refusal handling (`models-and-content.md` M4, M5). Not metacognition:
     # it works the same with --metacognition off.
-    ladder_position: dict[str, int]  # role -> index into the reroute ladder
+    ladder_position: dict[str, int]  # role -> index into the role's ladder
+    # The model mix this thread runs on (config/mixes.yaml). None: the endpoint from .env.
+    mix: str | None
     refusal_counts: Annotated[dict[str, dict[str, int]], sum_tallies]
     refusal_pending: dict[str, Any] | None  # a reply that was set aside, awaiting a decision
     accepted_reply: dict[str, Any] | None  # a set-aside reply the user chose to keep
@@ -210,8 +212,9 @@ class AgentState(TypedDict, total=False):
 
 
 def initial_state(task: str, mode: str = "coding", snapshot_sha: str | None = None, *,
-                  style: str | None = None, from_thread: str | None = None) -> AgentState:
+                  style: str | None = None, from_thread: str | None = None, mix: str | None = None) -> AgentState:
     return AgentState(
+        mix=mix,
         task=task,
         mode=mode,
         history_schema=HISTORY_SCHEMA,

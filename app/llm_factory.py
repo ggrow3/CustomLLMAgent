@@ -1,7 +1,9 @@
 """Model construction and the per-call guard.
 
-Phase 1 (minimal): one OpenAI-compatible endpoint from `.env` serves every
-role. Two things sit between the agents and that endpoint:
+A model is built from its entry in `config/mixes.yaml` (or, with no mix, from
+the one endpoint in `.env`): an OpenAI-compatible endpoint, or any other
+PydanticAI provider named in `provider` (`models-and-content.md` M2). Two
+things sit between the agents and every model:
 
 - `GuardTransport`: the single HTTP transport for model traffic. It raises
   before any network call to a host that is not on the allowlist
@@ -13,17 +15,21 @@ role. Two things sit between the agents and that endpoint:
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import json
 import math
 import time
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from dataclasses import replace as dataclass_replace
 from typing import Any, AsyncIterator, Awaitable, Callable
 
 import httpx2 as httpx
 from pydantic_ai import PartDeltaEvent, PartStartEvent, TextPart, TextPartDelta
 from pydantic_ai.direct import model_request
+from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.messages import (
     ModelMessage,
     ModelMessagesTypeAdapter,
@@ -32,13 +38,13 @@ from pydantic_ai.messages import (
     SystemPromptPart,
     UserPromptPart,
 )
-from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
+from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse, infer_model
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 from pydantic_ai.settings import ModelSettings
 
-from app.config import ConfigError, Endpoint, Limits, Settings
+from app.config import ConfigError, Endpoint, Limits, Settings, is_local_host
 from app.costs import check_cap_before_call, cost_of_call
 from app.redact import scrub, scrub_text
 from app.safety import StepLimitExceeded
@@ -48,11 +54,12 @@ from app.state import empty_cost, sum_cost
 class HostNotAllowed(Exception):
     """A model request was aimed at a host outside the allowlist."""
 
-    def __init__(self, host: str, allowed: frozenset[str]) -> None:
+    def __init__(self, host: str, allowed: frozenset[str], reason: str | None = None) -> None:
         super().__init__(
-            f"request to host {host!r} blocked: not in the allowlist {sorted(allowed)}"
+            f"request to host {host!r} blocked: " + (reason or f"not in the allowlist {sorted(allowed)}")
         )
         self.host = host
+        self.guard = "LOCAL_ONLY" if reason else "host allowlist"
 
 
 class ContextFull(Exception):
@@ -68,12 +75,17 @@ class ContextFull(Exception):
 class GuardTransport(httpx.AsyncBaseTransport):
     """Rejects requests to hosts outside the allowlist before they are sent."""
 
-    def __init__(self, allowed_hosts: set[str] | frozenset[str], inner: httpx.AsyncBaseTransport | None = None) -> None:
+    def __init__(self, allowed_hosts: set[str] | frozenset[str], inner: httpx.AsyncBaseTransport | None = None,
+                 local_only: bool = False) -> None:
         self.allowed = frozenset(h.lower() for h in allowed_hosts)
+        self.local_only = local_only
         self._inner = inner or httpx.AsyncHTTPTransport()
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         host = (request.url.host or "").lower()
+        if self.local_only and not is_local_host(host):
+            # LOCAL_ONLY: nothing leaves this machine, whatever the allowlist says.
+            raise HostNotAllowed(host, self.allowed, "LOCAL_ONLY is set and it is not this machine")
         if host not in self.allowed:
             raise HostNotAllowed(host, self.allowed)
         return await self._inner.handle_async_request(request)
@@ -83,10 +95,11 @@ class GuardTransport(httpx.AsyncBaseTransport):
 
 
 def guarded_http_client(
-    allowed_hosts: set[str], inner: httpx.AsyncBaseTransport | None = None
+    allowed_hosts: set[str] | frozenset[str], inner: httpx.AsyncBaseTransport | None = None,
+    local_only: bool = False,
 ) -> httpx.AsyncClient:
     return httpx.AsyncClient(
-        transport=GuardTransport(allowed_hosts, inner), timeout=httpx.Timeout(600.0, connect=10.0)
+        transport=GuardTransport(allowed_hosts, inner, local_only), timeout=httpx.Timeout(600.0, connect=10.0)
     )
 
 
@@ -96,22 +109,54 @@ def allowed_hosts(settings: Settings) -> set[str]:
 
 
 def build_endpoint_model(
-    endpoint: Endpoint, http_client: httpx.AsyncClient | None = None, allowed: set[str] | None = None
+    endpoint: Endpoint, http_client: httpx.AsyncClient | None = None,
+    allowed: set[str] | frozenset[str] | None = None, *, local_only: bool = False,
+    inner: httpx.AsyncBaseTransport | None = None,
 ) -> Model:
-    """The OpenAI-compatible model for an endpoint.
+    """The model for an endpoint, whatever its provider (M2).
 
     Its HTTP client talks only to hosts on the allowlist: by default the
-    endpoint's own host.
+    endpoint's own host. A provider that cannot be given that client is
+    refused: no model traffic goes around the guard.
     """
-    client = http_client or guarded_http_client(allowed or {endpoint.host})
-    provider = OpenAICompatibleProvider(
-        "endpoint",
-        base_url=endpoint.base_url,
-        # Local servers usually need no key, but the client requires a value.
-        api_key=endpoint.api_key or "not-needed",
-        http_client=client,
-    )
-    return OpenAIChatModel(endpoint.model, provider=provider)
+    client = http_client or guarded_http_client(allowed or {endpoint.host}, inner, local_only)
+    if endpoint.provider == "openai_compatible":
+        provider = OpenAICompatibleProvider(
+            "endpoint",
+            base_url=endpoint.base_url,
+            # Local servers usually need no key, but the client requires a value.
+            api_key=endpoint.api_key or "not-needed",
+            http_client=client,
+        )
+        return OpenAIChatModel(endpoint.model, provider=provider)
+    label = endpoint.name or endpoint.model
+    if endpoint.provider == "test":
+        # PydanticAI's built-in test model: it runs in this process and calls nothing.
+        return infer_model("test")
+    from pydantic_ai.exceptions import UserError
+    from pydantic_ai.providers import infer_provider_class
+
+    def provider_for(name: str) -> Any:
+        kind = infer_provider_class(name)
+        accepted = inspect.signature(kind.__init__).parameters
+        if "http_client" not in accepted:
+            raise ConfigError(
+                f"model {label!r}: provider {name!r} cannot be given the guarded HTTP client, "
+                "so its requests could not be held to the host allowlist")
+        given: dict[str, Any] = {"http_client": client}
+        if endpoint.api_key and "api_key" in accepted:
+            given["api_key"] = endpoint.api_key
+        if endpoint.base_url and "base_url" in accepted:
+            given["base_url"] = endpoint.base_url
+        return kind(**given)
+
+    try:
+        return infer_model(f"{endpoint.provider}:{endpoint.model}", provider_factory=provider_for)
+    except ConfigError:
+        raise
+    except (ImportError, ValueError, UserError) as exc:
+        # An unknown provider, or one whose package is not installed.
+        raise ConfigError(f"model {label!r}: provider {endpoint.provider!r} cannot be used: {exc}") from exc
 
 
 def build_judge_model(endpoint: Endpoint) -> Model:
@@ -178,6 +223,120 @@ def context_limit(endpoint: Endpoint, limits: Limits) -> int:
     return endpoint.context_window - reserved
 
 
+def tool_output_limit(endpoint: Endpoint, limits: Limits) -> int:
+    """Characters of one tool output kept in the conversation.
+
+    The configured limit, and never more than a quarter of the model's own
+    context window, so one output cannot fill a small model (A11).
+    """
+    return max(200, min(limits.tool_output_limit, endpoint.context_window // 4 * _CHARS_PER_TOKEN))
+
+
+# --- model profiles (M8) ------------------------------------------------------
+
+# Sampling settings the client knows by name. Anything else goes to the server as it is.
+_KNOWN_SAMPLING = ("temperature", "top_p", "top_k", "seed", "presence_penalty", "frequency_penalty")
+
+
+def profile_of(endpoint: Endpoint) -> Any:
+    """The endpoint's profile, only when the model is self-hosted.
+
+    A profile on any other endpoint is refused when the config is read. This
+    is the second check, at the point of use.
+    """
+    return endpoint.profile if endpoint.profile is not None and endpoint.is_local else None
+
+
+def with_variant(messages: list[ModelMessage], variant: str | None) -> list[ModelMessage]:
+    """The messages with the profile's neutral phrasing in front of the system prompt.
+
+    It is static per model, so index 0 is byte-identical in every run on it.
+    """
+    if not variant or not messages or not isinstance(messages[0], ModelRequest):
+        return messages
+    first = messages[0]
+    for index, part in enumerate(first.parts):
+        if isinstance(part, SystemPromptPart):
+            parts = list(first.parts)
+            parts[index] = SystemPromptPart(content=f"{variant}\n\n{part.content}")
+            return [ModelRequest(parts=parts), *messages[1:]]
+    return messages
+
+
+def prefill_for(endpoint: Endpoint, role: str, params: ModelRequestParameters) -> str | None:
+    """The start of the reply, for a prose role on a self-hosted model that supports it.
+
+    Never for a call that offers tools or expects structured output: a
+    prefill there would corrupt the tool call.
+    """
+    if params.function_tools or params.output_tools or params.output_object is not None:
+        return None
+    if getattr(params, "output_mode", "text") not in ("text", None):
+        return None
+    return role_prefill(endpoint, role)
+
+
+def role_prefill(endpoint: Endpoint, role: str) -> str | None:
+    """The prefill configured for a role on this model, if the model is self-hosted and supports one."""
+    profile = profile_of(endpoint)
+    if profile is None or not endpoint.supports_prefill:
+        return None
+    return profile.prefill_for(role)
+
+
+def _prefixed(response: ModelResponse, prefix: str) -> ModelResponse:
+    """The reply with the prefill in front: the model continued from it."""
+    parts = list(response.parts)
+    for index, part in enumerate(parts):
+        if isinstance(part, TextPart):
+            parts[index] = TextPart(content=prefix + part.content)
+            break
+    else:
+        parts.insert(0, TextPart(content=prefix))
+    return dataclass_replace(response, parts=parts)
+
+
+class _PrefilledStream:
+    """A streamed reply whose final text starts with the prefill."""
+
+    def __init__(self, inner: StreamedResponse, prefix: str) -> None:
+        self._inner, self._prefix = inner, prefix
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def __aiter__(self) -> Any:
+        return self._inner.__aiter__()
+
+    def get(self) -> ModelResponse:
+        return _prefixed(self._inner.get(), self._prefix)
+
+
+RETRY_STATUSES = (429, 502, 503, 504)
+MAX_BACKOFF = 60.0
+
+
+def http_status(exc: BaseException | None) -> int | None:
+    """The HTTP status somewhere in an error's chain of causes."""
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, ModelHTTPError):
+            return exc.status_code
+        exc = exc.__cause__ or exc.__context__
+    return None
+
+
+def blocked_host(exc: BaseException | None) -> HostNotAllowed | None:
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, HostNotAllowed):
+            return exc
+        exc = exc.__cause__ or exc.__context__
+    return None
+
+
 # --- the per-call guard ----------------------------------------------------
 
 Emit = Callable[[dict[str, Any]], Awaitable[None]]
@@ -223,6 +382,16 @@ class Budget:
     # A request has passed the checks and has not been counted yet. Parallel
     # branches count each other's, so together they cannot pass the step limit.
     in_flight: bool = False
+    # Other persisted events about this call: (type, data). `backoff`, `blocked`.
+    notify: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None
+    # A 429 (or 502-504) is retried this many times, waiting longer each time.
+    retries: int = 0
+    backoff: float = 1.0
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
+    # Called when a 429 outlasted the retries; raises to move the step to another model.
+    rate_limited: Callable[[Exception], Awaitable[None]] | None = None
+    # What the profile added to the request, for the stored record.
+    prefill: str | None = None
 
     @property
     def limits(self) -> Limits:
@@ -251,11 +420,27 @@ class GuardedModel(WrapperModel):
     async def _before(
         self, messages: list[ModelMessage], model_settings: ModelSettings | None,
         params: ModelRequestParameters,
-    ) -> ModelSettings:
+    ) -> tuple[list[ModelMessage], ModelSettings]:
         b = self.budget
         limits = b.limits
         if b.before_request is not None:
             b.before_request(messages)
+        original = messages
+        # The model's profile (M8): a neutral phrasing before the system
+        # prompt, its sampling settings, and a prefill for prose roles.
+        profile = profile_of(b.endpoint)
+        b.prefill = prefill_for(b.endpoint, b.role, params)
+        if profile is not None:
+            messages = with_variant(messages, profile.system_variant)
+            extra = {k: v for k, v in profile.sampling if k not in _KNOWN_SAMPLING}
+            model_settings = {**(model_settings or {}),
+                              **{k: v for k, v in profile.sampling if k in _KNOWN_SAMPLING}}
+            if b.prefill:
+                # The reply is continued from the prefill (vLLM and compatible servers).
+                messages = [*messages, ModelResponse(parts=[TextPart(content=b.prefill)])]
+                extra |= {"continue_final_message": True, "add_generation_prompt": False}
+            if extra:
+                model_settings["extra_body"] = {**(model_settings.get("extra_body") or {}), **extra}
         under_way = sum(peer.in_flight for peer in (b.peers or []) if peer is not b)
         if b.steps + under_way >= limits.max_steps:
             raise StepLimitExceeded(limits.max_steps)
@@ -274,9 +459,10 @@ class GuardedModel(WrapperModel):
         )
         b.in_flight = True  # no await since the checks: a peer cannot slip in between
         b.current_call = uuid.uuid4().hex[:12]
-        b.messages = messages
+        b.messages = original
         b.started = time.monotonic()
-        sent = {**(model_settings or {}), "max_tokens": limits.max_output_tokens}
+        # Retries are made here, where they are counted and shown, not inside the client.
+        sent = {**(model_settings or {}), "max_tokens": limits.max_output_tokens, "max_retries": 0}
         b.request = scrub(
             {
                 "model": b.endpoint.model,
@@ -289,14 +475,39 @@ class GuardedModel(WrapperModel):
                     {"name": tool.name, "description": tool.description, "parameters": tool.parameters_json_schema}
                     for tool in params.function_tools
                 ],
-                "settings": {k: v for k, v in sent.items() if isinstance(v, (str, int, float, bool, type(None)))},
+                "settings": {k: v for k, v in sent.items()
+                             if isinstance(v, (str, int, float, bool, type(None), dict)) and k != "max_retries"},
             },
             [b.endpoint.api_key],
         )
         if b.emit_live is not None:
             await b.emit_live("model_start", {"call": b.current_call, "role": b.role})
+            if b.prefill:
+                await b.emit_live("model_delta", {"call": b.current_call, "text": b.prefill})
         # The same bound the cap was checked against is sent to the model.
-        return {**(model_settings or {}), "max_tokens": limits.max_output_tokens}
+        return messages, sent  # type: ignore[return-value]
+
+    async def _retry_or_raise(self, exc: Exception, attempt: int) -> None:
+        """After a failed request: wait and return to try again, or raise.
+
+        A 429 (and 502-504) is retried with a growing wait. A 429 that
+        outlasts the retries moves the step to the next model.
+        """
+        b = self.budget
+        status = http_status(exc)
+        if status in RETRY_STATUSES and attempt < b.retries:
+            asked = getattr(exc, "retry_after", None)
+            wait = min(MAX_BACKOFF, max(b.backoff * (2 ** attempt), float(asked or 0)))
+            if b.notify is not None:
+                await b.notify("backoff", {
+                    "call": b.current_call, "role": b.role, "model": b.endpoint.model, "host": b.endpoint.host,
+                    "status": status, "attempt": attempt + 1, "retries": b.retries, "wait": round(wait, 3)})
+            await b.sleep(wait)
+            return
+        await self._failed(exc)
+        if status == 429 and b.rate_limited is not None:
+            await b.rate_limited(exc)
+        raise exc
 
     async def _after(self, response: ModelResponse) -> None:
         b = self.budget
@@ -342,6 +553,11 @@ class GuardedModel(WrapperModel):
             return
         error = scrub_text(f"{type(exc).__name__}: {exc}", [b.endpoint.api_key])
         duration = round(time.monotonic() - b.started, 3)
+        blocked = blocked_host(exc)
+        if blocked is not None and b.notify is not None:
+            # A guard stopped the request before it left this machine.
+            await b.notify("blocked", {"call": b.current_call, "role": b.role, "model": b.endpoint.model,
+                                       "host": blocked.host, "guard": blocked.guard, "reason": str(blocked)})
         if b.store is not None:
             await b.store(b.current_call, {"request": b.request, "duration": duration, "error": error})
         if b.emit_error is not None:
@@ -355,13 +571,18 @@ class GuardedModel(WrapperModel):
         model_settings: ModelSettings | None,
         model_request_parameters: ModelRequestParameters,
     ) -> ModelResponse:
-        settings = await self._before(messages, model_settings, model_request_parameters)
+        sent, settings = await self._before(messages, model_settings, model_request_parameters)
         try:
-            try:
-                response = await super().request(messages, settings, model_request_parameters)
-            except Exception as exc:
-                await self._failed(exc)
-                raise
+            attempt = 0
+            while True:
+                try:
+                    response = await super().request(sent, settings, model_request_parameters)
+                    break
+                except Exception as exc:
+                    await self._retry_or_raise(exc, attempt)
+                    attempt += 1
+            if self.budget.prefill:
+                response = _prefixed(response, self.budget.prefill)
             await self._after(response)
             return response
         finally:
@@ -375,17 +596,33 @@ class GuardedModel(WrapperModel):
         model_request_parameters: ModelRequestParameters,
         run_context: Any = None,
     ) -> AsyncIterator[StreamedResponse]:
-        settings = await self._before(messages, model_settings, model_request_parameters)
+        sent, settings = await self._before(messages, model_settings, model_request_parameters)
         try:
+            attempt = 0
+            while True:
+                # A rate limit is answered when the stream is opened, before any
+                # of the reply exists, so opening it again repeats nothing.
+                opened = super().request_stream(sent, settings, model_request_parameters, run_context)
+                try:
+                    stream = await opened.__aenter__()
+                    break
+                except Exception as exc:
+                    await self._retry_or_raise(exc, attempt)
+                    attempt += 1
+            if self.budget.prefill:
+                stream = _PrefilledStream(stream, self.budget.prefill)  # type: ignore[assignment]
             try:
-                async with super().request_stream(messages, settings, model_request_parameters, run_context) as stream:
-                    yield stream
-            except Exception as exc:
-                await self._failed(exc)
-                raise
-            # Reached only when the stream ran to its end. A call that is
-            # cancelled part-way is not counted: its usage is not known.
-            await self._after(stream.get())
+                yield stream
+            except BaseException as exc:
+                if isinstance(exc, Exception):
+                    await self._failed(exc)
+                if not await opened.__aexit__(type(exc), exc, exc.__traceback__):
+                    raise
+            else:
+                await opened.__aexit__(None, None, None)
+                # Reached only when the stream ran to its end. A call that is
+                # cancelled part-way is not counted: its usage is not known.
+                await self._after(stream.get())
         finally:
             self.budget.in_flight = False
 

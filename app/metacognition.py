@@ -23,6 +23,7 @@ REPEAT_LIMIT = 3
 NO_PROGRESS_STEPS = 2
 
 CONTINUE, REPLAN, ASK_HUMAN, STOP = "continue", "replan", "ask_human", "stop"
+ESCALATE = "escalate_model"  # move a stalled role to a stronger model of the mix (G3)
 REROUTE = "reroute_model"  # issued for a refusal (`models-and-content.md` M5)
 QUESTION_TOOL = "ask_human"
 MONITOR_STOP = "monitor_stop"
@@ -204,20 +205,36 @@ def signals(state: dict[str, Any], messages: Sequence[Any]) -> list[Signal]:
 # --- decisions (G3) ------------------------------------------------------------
 
 
-def decide(state: dict[str, Any], messages: Sequence[Any], max_replans: int) -> dict[str, Any]:
-    """The Monitor's decision for the step that just ended."""
+def decide(state: dict[str, Any], messages: Sequence[Any], max_replans: int,
+           escalation: dict[str, Any] | None = None) -> dict[str, Any]:
+    """The Monitor's decision for the step that just ended.
+
+    A stuck step is first sent back to the planner. When the replans are used
+    up, the role is moved to a stronger model, if the mix and its guards have
+    one and the escalation limit allows it (`escalation`: target, count, max,
+    none_why). Otherwise the human is asked.
+    """
     found = signals(state, messages)
     fired = [signal for signal in found if signal.fired]
     replans = state.get("replans", 0)
     decision = CONTINUE
     reason = "no signal fired"
     if fired:
-        if replans >= max_replans:
-            decision = ASK_HUMAN
-            reason = f"a signal fired and the replan limit ({max_replans}) is reached"
-        else:
+        if replans < max_replans:
             decision = REPLAN
             reason = "a signal fired"
+        elif escalation and escalation.get("target") is not None and escalation["count"] < escalation["max"]:
+            decision = ESCALATE
+            reason = (f"a signal fired, the replan limit ({max_replans}) is reached "
+                      "and a stronger model is available")
+        else:
+            decision = ASK_HUMAN
+            reason = f"a signal fired and the replan limit ({max_replans}) is reached"
+            if escalation:
+                if escalation.get("target") is None:
+                    reason += f"; {escalation.get('none_why') or 'no stronger model is available'}"
+                else:
+                    reason += f"; the escalation limit ({escalation['max']}) is reached"
     return {
         "decision": decision,
         "reason": reason,
@@ -269,6 +286,39 @@ def revised_plan_note(plan: list[str], findings: list[str]) -> str:
         f"The monitor stopped the previous approach because:\n{found}\n\n"
         f"Revised plan:\n{steps}\n\nCarry out the revised plan. Do not repeat what was stopped."
     )
+
+
+def escalation_note(findings: list[str], plan: list[str]) -> str:
+    steps = "\n".join(f"{i}. {step}" for i, step in enumerate(plan, start=1))
+    found = "\n".join(f"- {item}" for item in findings)
+    return (
+        "[context: the step was handed to another model]\n"
+        f"The previous model got stuck:\n{found}\n\n"
+        f"The plan:\n{steps}\n\nCarry on with the plan. Do not repeat what got stuck."
+    )
+
+
+# --- the critic of `full` (G6) ---------------------------------------------------
+
+RISKY_KINDS = ("write", "shell", "memory_write")
+_VERDICT = re.compile(r"^\s*\**\s*verdict\s*\**\s*[:=]\s*\**\s*(proceed|concern)\b", re.I | re.M)
+_REASON = re.compile(r"^\s*\**\s*reason\s*\**\s*[:=]\s*(.+)$", re.I | re.M)
+
+
+def critic_prompt(task: str, plan: list[str], calls: list[dict[str, Any]]) -> str:
+    steps = "\n".join(f"{i}. {step}" for i, step in enumerate(plan, start=1)) or "(no plan)"
+    actions = "\n".join(
+        f"- {call['tool']} {json.dumps(call['args'], ensure_ascii=False, sort_keys=True)}" for call in calls)
+    return (f"Task:\n{task}\n\nPlan:\n{steps}\n\nAction(s) about to run:\n{actions}\n\n"
+            "Review the action(s).")
+
+
+def parse_critic(text: str) -> dict[str, Any]:
+    """The critic's verdict. A reply with no verdict in it is reported as unavailable, not as a pass."""
+    verdict = _VERDICT.search(text or "")
+    reason = _REASON.search(text or "")
+    return {"verdict": verdict.group(1).lower() if verdict else "unavailable",
+            "reason": reason.group(1).strip() if reason else ("" if verdict else "the critic gave no verdict")}
 
 
 def answer_note(question: str, answer: str) -> str:

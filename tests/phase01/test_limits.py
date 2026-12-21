@@ -128,18 +128,26 @@ async def test_p01_d13_oversized_tool_output_is_truncated_and_read_log_returns_t
 
 
 async def test_p01_d15_request_over_the_context_window_is_not_sent(tmp_path):
-    script = Script(call("read_file", path="big.txt"), text("never sent"))
+    # Since Phase 9 one tool output is cut to a quarter of the model's own window,
+    # so a single file cannot fill it. Several outputs still can.
+    names = [f"big{n}.txt" for n in range(6)]
+    script = Script(*[call("read_file", path=name) for name in names], text("never sent"))
     endpoint = Endpoint(base_url="http://127.0.0.1:9/v1", model="m", api_key=None, context_window=3000)
     settings = make_settings(tmp_path, endpoint, max_output_tokens=500, tool_output_limit=100_000)
     async with harness(settings, script) as h:
-        h.workspace().joinpath("big.txt").write_text("x" * 9000, encoding="utf-8")
+        for name in names:
+            h.workspace().joinpath(name).write_text("x" * 9000, encoding="utf-8")
         values = await h.run()
         assert values["status"] == "context_full"
-        # Planner and the first executor call went out; the one that would have
-        # carried the 9000-character file did not.
-        assert script.calls == 2 and values["step_count"] == 2
+        # The planner and the first executor calls went out; the request that
+        # would have gone over the window did not, and nothing after it.
+        assert 2 <= script.calls == values["step_count"] < 2 + len(names)
+        from app.state import unpack_history
+
+        shown = tool_returns(unpack_history(values["histories"]["executor"]), "read_file")
+        assert shown and all("output truncated: showing 2250 of 9000 characters" in out for out in shown)
         assert "exceed the context limit of 2500" in values["result"]
-        assert len(script.executor) == 1
+        assert 1 <= len(script.executor) < len(names)  # the rest of the script was never asked for
         assert any("status=context_full" in line for line in h.lines)
 
 

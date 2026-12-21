@@ -14,6 +14,14 @@ from app.config import ConfigError
 from app.metacognition import ASSESSMENT_INSTRUCTIONS
 
 ROLE_INSTRUCTIONS: dict[str, str] = {
+    # The critic of `--metacognition full`. It looks at an action, never at the subject of the task.
+    "risk_critic": (
+        "You review one step of a coding agent before it runs. You are given the task, the plan "
+        "and the action: a file write, a shell command or a memory write. Check two things: does "
+        "the action serve the task and the plan, and could it damage files or systems beyond what "
+        "the task needs. Judge the action only, not the subject of the task. Reply with "
+        "`VERDICT: proceed` or `VERDICT: concern`, then one line `REASON: <why>`."
+    ),
     "planner": (
         "You are the planner for a coding agent. Read the task and break it into "
         "a short, ordered list of concrete steps. Another agent carries the steps "

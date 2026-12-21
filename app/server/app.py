@@ -184,19 +184,22 @@ def create_app(
         runtime.load_thread(info) if thread_id not in runtime.thread_safety else None
         limits = runtime.limits_for(thread_id)
         calls = pending_calls(snapshot)
-        ladder = runtime.ladder()
+        mix_name = values.get("mix") or info.mix or runtime.settings.mix
 
         def model_of(role: str) -> dict[str, Any]:
-            # Where the role is on the reroute ladder now.
+            # Where the role is on its ladder now, in the thread's mix.
+            ladder = runtime.ladder(role, mix_name)
             rung = min((values.get("ladder_position") or {}).get(role, 0), len(ladder) - 1)
             return {"model": ladder[rung][0].model, "host": ladder[rung][0].host, "rung": rung}
 
         research = info.mode == "research"
         roles = {"research": ("planner", "researcher", "synthesiser"),
                  "writing": ("outliner", "writer", "critic")}.get(info.mode, ("planner", "executor"))
-        endpoint = ladder[model_of(roles[1])["rung"]][0]
+        endpoint = runtime.ladder(roles[1], mix_name)[model_of(roles[1])["rung"]][0]
         return {
             **row,
+            "mix": mix_name,
+            "escalations": {"count": values.get("escalations", 0), "max": limits.max_escalations},
             "research": await research_view(thread_id, values) if research else None,
             "writing": writing_view(thread_id, values, snapshot, limits) if info.mode == "writing" else None,
             "style": info.style,
@@ -215,7 +218,7 @@ def create_app(
                        "max_cost_usd": limits.max_cost_usd, "max_replans": limits.max_replans,
                        "max_reroutes": limits.max_reroutes, "max_revisions": limits.max_revisions},
             "models": {role: model_of(role) for role in roles},
-            "ladder_size": len(ladder),
+            "ladder_size": len(runtime.ladder(roles[1], mix_name)),
             "reroutes": values.get("reroutes", 0),
             "weakening_detection": "on" if runtime.judge_model is not None else "off",
             "metacognition": runtime.settings.metacognition,
@@ -928,9 +931,18 @@ def create_app(
         } for rung, endpoint in enumerate(runtime.settings.ladder, start=1)]
 
     def endpoint_view() -> dict[str, Any]:
+        from app.mixes import describe
+
         endpoint = runtime.settings.endpoint
         judge = runtime.settings.judge
+        active = runtime.mix()
         return {
+            # The active mix and each role's model. Read-only here: no key value is in it.
+            "mix": describe(active) if active is not None else None,
+            "local_only": runtime.settings.local_only,
+            "require_zdr": runtime.settings.require_zdr,
+            "metacognition": runtime.settings.metacognition,
+            "max_escalations": runtime.settings.limits.max_escalations,
             "ladder": ladder_view(),
             "max_reroutes": runtime.settings.limits.max_reroutes,
             "weakening_detection": "on" if runtime.judge_model is not None else "off",
@@ -954,6 +966,9 @@ def create_app(
     async def settings_update(request: Request):
         body = await request.json()
         current = runtime.settings.endpoint
+        if runtime.settings.mix is not None:
+            raise fail(409, f"the models come from the mix {runtime.settings.mix!r}: "
+                            "change them in config/mixes.local.yaml", guard="mix")
         try:
             base_url = str(body.get("base_url", current.base_url)).strip()
             model = str(body.get("model", current.model)).strip()
@@ -971,6 +986,8 @@ def create_app(
             host = candidate.host
         except Exception as exc:  # noqa: BLE001
             raise fail(400, str(exc)) from exc
+        if runtime.settings.local_only and not is_local_host(host):
+            raise fail(403, "LOCAL_ONLY is set: the endpoint must be on this machine", guard="LOCAL_ONLY")
         if host != current.host and not is_local_host(host):
             # Pointing the agent at a new remote host can send data and spend
             # money. That needs .env, not a click.
@@ -980,7 +997,8 @@ def create_app(
         write_overrides(runtime.settings.data_dir, values)
         runtime.settings = replace(runtime.settings, endpoint=candidate)
         if rebuild_model:
-            runtime.model = build_endpoint_model(candidate, allowed=allowed_hosts(runtime.settings))
+            runtime.model = build_endpoint_model(candidate, allowed=allowed_hosts(runtime.settings),
+                                                 local_only=runtime.settings.local_only)
         return endpoint_view()
 
     @app.post("/api/settings/test")

@@ -109,15 +109,22 @@ async def rewind(runtime: Runtime, graph: Any, thread_id: str, checkpoint_id: st
 
 
 async def fork(
-    runtime: Runtime, graph: Any, parent_id: str, checkpoint_id: str, new_id: str | None = None
+    runtime: Runtime, graph: Any, parent_id: str, checkpoint_id: str, new_id: str | None = None,
+    *, mix: str | None = None,
 ) -> dict[str, Any]:
     """Start a new thread from a checkpoint of an existing one.
 
     The new thread gets its own workspace directory under DATA_DIR, filled
     from the checkpoint's snapshot, and its cost starts at zero. The parent
     thread and its files are not touched.
+
+    With `mix`, the new thread runs on that mix instead of its parent's: the
+    same step can be replayed on other models. The mix is resolved first, so
+    every guard is applied before anything is created.
     """
     source = await _find(runtime, parent_id, checkpoint_id)
+    if mix is not None:
+        runtime.mix(mix)  # ConfigError when the mix is unknown or breaks a guard
     new_id = validate_id(new_id or uuid.uuid4().hex[:12], "thread id")
     if (await graph.aget_state(_config(new_id))).values:
         raise TimeTravelError(f"thread {new_id!r} already exists")
@@ -127,7 +134,12 @@ async def fork(
         # A fork keeps its parent's guards and limits; it never starts looser.
         inherited = {"safety": parent.safety, "content_policy": parent.content_policy,
                      "task": parent.task, "limits": parent.limits, "mode": parent.mode,
-                     "style": parent.style, "from_thread": parent.from_thread}
+                     "style": parent.style, "from_thread": parent.from_thread, "mix": parent.mix}
+    changes: dict[str, Any] = {"cost": empty_cost(), "epoch": 0}
+    if mix is not None:
+        inherited["mix"] = mix
+        # Positions are indexes into the old mix's ladders: every role starts at its own model.
+        changes |= {"mix": mix, "ladder_position": {}}
     await runtime.threads.register(
         new_id, runtime.settings.user_id, parent=parent_id, parent_checkpoint=checkpoint_id, **inherited
     )
@@ -136,8 +148,9 @@ async def fork(
     if sha:
         await asyncio.to_thread(restore, runtime.settings.data_dir, sha, workspace)
         await asyncio.to_thread(set_ref, runtime.settings.data_dir, new_id, sha)
-    placed = await _place(runtime, source, new_id, {"cost": empty_cost(), "epoch": 0})
+    placed = await _place(runtime, source, new_id, changes)
     await runtime.bus.emit(
-        new_id, "fork", {"parent": parent_id, "checkpoint_id": checkpoint_id, "sha": sha}
+        new_id, "fork", {"parent": parent_id, "checkpoint_id": checkpoint_id, "sha": sha,
+                         **({"mix": mix} if mix is not None else {})}
     )
     return {"thread_id": new_id, "checkpoint_id": placed, "snapshot_sha": sha, "workspace": str(workspace)}

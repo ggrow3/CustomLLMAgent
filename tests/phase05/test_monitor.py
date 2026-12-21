@@ -344,9 +344,7 @@ async def test_p05_d06_with_metacognition_off_there_is_no_monitor_and_no_self_as
                          write=out.append, model=cli_script.model) == 0
     assert not any("Monitor" in line for line in out) and any("[node] Execute" in line for line in out)
     out.clear()
-    assert await run_cli(["--metacognition", "full", "x"], write=out.append) != 0
-    assert out == ["error: --metacognition full: not available yet"]
-    out.clear()
+    # (`full` arrived in Phase 9 and is tested in tests/phase09.)
     assert await run_cli(["--metacognition", "loud", "x"], write=out.append) != 0
     assert out == ["error: --metacognition: unknown value 'loud'"]
 

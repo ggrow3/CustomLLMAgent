@@ -43,9 +43,10 @@ _ADDED = {
     "limits": "TEXT",  # JSON: limits lowered for this thread
     "style": "TEXT",  # Writing: the style from config/styles.yaml
     "from_thread": "TEXT",  # the thread whose brief this one was given
+    "mix": "TEXT",  # the model mix the thread runs on; NULL: the endpoint from .env
 }
 _COLUMNS = ("thread_id, user_id, workspace, parent, parent_checkpoint, created, "
-            "mode, safety, content_policy, task, control, limits, style, from_thread")
+            "mode, safety, content_policy, task, control, limits, style, from_thread, mix")
 
 
 class WorkspaceLocked(Exception):
@@ -72,6 +73,7 @@ class ThreadInfo:
     limits: dict[str, Any] | None = None
     style: str | None = None
     from_thread: str | None = None
+    mix: str | None = None
 
 
 def workspace_key(path: Path) -> str:
@@ -127,6 +129,7 @@ class ThreadStore:
         mode: str = "coding",
         style: str | None = None,
         from_thread: str | None = None,
+        mix: str | None = None,
     ) -> ThreadInfo:
         """Record a new thread. Binding a directory takes its exclusive lock."""
         assert self._db is not None
@@ -142,15 +145,15 @@ class ThreadStore:
                 raise WorkspaceLocked(workspace, row[0])
         info = ThreadInfo(thread_id, user_id, workspace, parent, parent_checkpoint, time.time(),
                           safety=safety, content_policy=content_policy, task=task, limits=limits, mode=mode,
-                          style=style, from_thread=from_thread)
+                          style=style, from_thread=from_thread, mix=mix)
         try:
             await self._db.execute(
                 "INSERT INTO threads (thread_id, user_id, workspace, workspace_key, parent, "
-                "parent_checkpoint, created, safety, content_policy, task, limits, mode, style, from_thread) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "parent_checkpoint, created, safety, content_policy, task, limits, mode, style, from_thread, mix) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (thread_id, user_id, str(workspace) if workspace else None, key, parent,
                  parent_checkpoint, info.created, safety, content_policy, task,
-                 json.dumps(limits) if limits else None, mode, style, from_thread),
+                 json.dumps(limits) if limits else None, mode, style, from_thread, mix),
             )
             await self._db.commit()
         except aiosqlite.IntegrityError as exc:
@@ -211,4 +214,5 @@ def _info(row: Any) -> ThreadInfo:
         row[0], row[1], Path(row[2]) if row[2] else None, row[3], row[4], row[5],
         mode=row[6], safety=row[7], content_policy=row[8], task=row[9], control=row[10],
         limits=json.loads(row[11]) if row[11] else None, style=row[12], from_thread=row[13],
+        mix=row[14],
     )

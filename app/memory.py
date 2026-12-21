@@ -61,14 +61,15 @@ class HttpEmbedder:
     """An OpenAI-compatible `/embeddings` endpoint. Its client reaches that host only (A10)."""
 
     def __init__(self, base_url: str, model: str, api_key: str | None = None,
-                 transport: httpx.AsyncBaseTransport | None = None) -> None:
+                 transport: httpx.AsyncBaseTransport | None = None, local_only: bool = False) -> None:
         from urllib.parse import urlparse
 
         from app.llm_factory import guarded_http_client
 
         self.base_url, self.model, self._key = base_url.rstrip("/"), model, api_key
         self.host = urlparse(base_url).hostname or ""
-        self._client = guarded_http_client({self.host}, transport)
+        # With LOCAL_ONLY an embedding request to another machine raises before it is sent (A10).
+        self._client = guarded_http_client({self.host}, transport, local_only)
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
         headers = {"Authorization": f"Bearer {self._key}"} if self._key else {}
@@ -80,7 +81,11 @@ class HttpEmbedder:
             rows = sorted(response.json()["data"], key=lambda row: row.get("index", 0))
             vectors = [[float(x) for x in row["embedding"]] for row in rows]
         except Exception as exc:  # noqa: BLE001 - reported as one kind of failure
-            raise EmbeddingError(f"the embedding endpoint at {self.host} failed: {type(exc).__name__}") from exc
+            from app.llm_factory import HostNotAllowed
+
+            # A guard's refusal says which guard; any other error is named only (it may echo a key).
+            detail = str(exc) if isinstance(exc, HostNotAllowed) else type(exc).__name__
+            raise EmbeddingError(f"the embedding endpoint at {self.host} failed: {detail}") from exc
         if len(vectors) != len(texts):
             raise EmbeddingError(f"the embedding endpoint returned {len(vectors)} vectors for {len(texts)} texts")
         return vectors

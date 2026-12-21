@@ -19,6 +19,9 @@ async def check_endpoint(settings: Settings, rung: int = 0) -> dict[str, Any]:
     """Is the endpoint answering? `rung` 0 is the endpoint from .env; n is the n-th ladder endpoint."""
     endpoint = settings.endpoint if rung == 0 else settings.ladder[rung - 1]
     id_, name = ("endpoint", "Model endpoint") if rung == 0 else (f"ladder_{rung}", f"Ladder endpoint {rung}")
+    if not endpoint.base_url or endpoint.provider != "openai_compatible":
+        # Another provider's API has no common "are you there" request; the first call will tell.
+        return _row(id_, name, True, f"{endpoint.host}, model {endpoint.model} (provider {endpoint.provider}: not probed)")
     url = endpoint.base_url.rstrip("/") + "/models"
     headers = {"Authorization": f"Bearer {endpoint.api_key}"} if endpoint.api_key else {}
     fix = (f"Start the model server at {endpoint.base_url}, or correct the address in Settings." if rung == 0

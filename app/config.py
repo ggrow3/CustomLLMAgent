@@ -7,11 +7,12 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
-CURRENT_PHASE = 8
+CURRENT_PHASE = 9
 
 
 class ConfigError(Exception):
@@ -30,12 +31,6 @@ class NotAvailableYet(ConfigError):
 # setting can never be silently ignored.
 _LATER_ENV = (
     "POSTGRES_URI",
-    "AGENT_MIX",
-    "PLANNER_MODEL",
-    "EXECUTOR_MODEL",
-    "WRITER_MODEL",
-    "MAX_ESCALATIONS",
-    "LOCAL_ONLY",
     "AUTH_MODE",
     "ABLITERATE_CMD",
 )
@@ -47,9 +42,26 @@ def is_local_host(host: str | None) -> bool:
     return (host or "").lower() in _LOCAL_HOSTS
 
 
+# The roles a prefill may be applied to: prose only (`models-and-content.md` M8).
+PREFILL_ROLES = ("writer", "synthesiser")
+
+
+@dataclass(frozen=True)
+class Profile:
+    """A self-hosted model's profile (M8). Static per model, so the system
+    prompt at index 0 is the same in every run."""
+
+    system_variant: str | None = None  # a neutral role phrasing, put before the role instructions
+    sampling: tuple[tuple[str, Any], ...] = ()  # temperature, top_p and whatever else the server takes
+    prefill: tuple[tuple[str, str], ...] = ()  # role -> the start of the reply
+
+    def prefill_for(self, role: str) -> str | None:
+        return dict(self.prefill).get(role)
+
+
 @dataclass(frozen=True)
 class Endpoint:
-    """One model endpoint (`models-and-content.md` M2, single-endpoint part)."""
+    """One model (`models-and-content.md` M2)."""
 
     base_url: str
     model: str
@@ -57,10 +69,20 @@ class Endpoint:
     context_window: int
     price_in: float | None = None  # USD per million input tokens
     price_out: float | None = None  # USD per million output tokens
+    # From Phase 9 a model is an entry in config/mixes.yaml; these are its other fields.
+    name: str = ""  # the entry's name in mixes.yaml; empty for the endpoint from .env
+    provider: str = "openai_compatible"
+    supports_tools: bool = True
+    supports_prefill: bool = False
+    zdr: bool = False
+    hosted_filtering: str = "unknown"  # none | unknown | yes; set by qualification
+    profile: Profile | None = None
+    # Where a provider without a base_url of its own sends its requests.
+    host_name: str | None = None
 
     @property
     def host(self) -> str:
-        host = urlparse(self.base_url).hostname
+        host = self.host_name or urlparse(self.base_url).hostname
         if not host:
             raise ConfigError(f"BASE_URL has no host: {self.base_url!r}")
         return host
@@ -83,6 +105,8 @@ class Limits:
     tool_output_limit: int = 8000
     max_replans: int = 2
     max_reroutes: int = 3
+    # How many times the Monitor may move a stalled role to a stronger model (G3).
+    max_escalations: int = 2
     # Writing: how many times the critic may send a draft back (`phase-08.md`).
     max_revisions: int = 2
 
@@ -146,6 +170,22 @@ class Settings:
     styles_file: Path = field(default_factory=lambda: Path("config/styles.yaml").resolve())
     # The rules --content-policy custom adds to the system prompt.
     policy_file: Path = field(default_factory=lambda: Path("policy.yaml").resolve())
+    # --- model mixes (Phase 9) ---
+    # The active mix from config/mixes.yaml. None: the one endpoint from .env serves every role.
+    mix: str | None = None
+    mixes_file: Path = field(default_factory=lambda: Path("config/mixes.yaml").resolve())
+    # LOCAL_ONLY: no model or embedding request leaves this machine (A10).
+    local_only: bool = False
+    # --require-zdr: only endpoints marked `zdr: true` are used.
+    require_zdr: bool = False
+    # PLANNER_MODEL / EXECUTOR_MODEL / WRITER_MODEL: a model name from mixes.yaml per role.
+    role_models: dict[str, str] = field(default_factory=dict)
+    # A 429 is retried this many times, waiting longer each time, before the next model is tried.
+    rate_limit_retries: int = 2
+    rate_limit_backoff: float = 1.0
+    # The environment a mix reads its keys from, by the names in `api_key_env`.
+    # A key is read only for a model of the mix that is being used.
+    env: dict[str, str] = field(default_factory=dict, repr=False, compare=False)
 
     def tolerance_for(self, role: str) -> float:
         return self.soft_tolerance_by_role.get(role, self.soft_tolerance)
@@ -305,6 +345,24 @@ def load_embed(env: dict[str, str], endpoint: Endpoint) -> EmbedSettings | None:
     return EmbedSettings(base_url, model, endpoint.api_key if embed.host == endpoint.host else None)
 
 
+# The three roles a mix assigns, and the env var that overrides each.
+ROLE_ENV = {"planner": "PLANNER_MODEL", "executor": "EXECUTOR_MODEL", "writer": "WRITER_MODEL"}
+
+
+def _flag(env: dict[str, str], name: str) -> bool:
+    raw = (env.get(name) or "").strip().lower()
+    if raw in ("", "0", "false", "no", "off"):
+        return False
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    raise ConfigError(f"{name} is true or false, got {raw!r}")
+
+
+def _local_ladder(ladder: tuple[Endpoint, ...], local_only: bool) -> tuple[Endpoint, ...]:
+    """With LOCAL_ONLY a ladder entry on another machine is never a reroute target."""
+    return tuple(e for e in ladder if e.is_local) if local_only else ladder
+
+
 def _fraction(env: dict[str, str], name: str, default: float | None) -> float | None:
     value = _num(env, name, float, default)
     if value is not None and value > 1:
@@ -321,6 +379,8 @@ def load_settings(
     dotenv: bool = True,
     metacognition: str = "light",
     no_web: bool = False,
+    mix: str | None = None,
+    require_zdr: bool = False,
 ) -> Settings:
     if env is None:
         if dotenv:
@@ -332,26 +392,51 @@ def load_settings(
     for key, value in read_overrides(data_dir).items():
         env[OVERRIDE_KEYS[key]] = "" if value is None else str(value)
 
-    base_url = (env.get("BASE_URL") or "").strip()
-    model = (env.get("MODEL") or "").strip()
-    if not base_url:
-        raise ConfigError("BASE_URL is required")
-    if not model:
-        raise ConfigError("MODEL is required")
-    context_window = _num(env, "CONTEXT_WINDOW", int)
-    if not context_window:
-        # A missing context window is a config error, never a default.
-        raise ConfigError("CONTEXT_WINDOW is required (the model's context size in tokens)")
+    mix = (mix or env.get("AGENT_MIX") or "").strip() or None
+    local_only = _flag(env, "LOCAL_ONLY")
+    role_models = {role: env[name].strip() for role, name in ROLE_ENV.items() if (env.get(name) or "").strip()}
+    mixes_file = Path((env.get("MIXES_FILE") or "config/mixes.yaml").strip()).resolve()
+    if mix is None:
+        if role_models:
+            raise ConfigError(
+                f"{ROLE_ENV[next(iter(role_models))]} names a model from mixes.yaml and needs a mix: "
+                "set AGENT_MIX or pass --mix")
+        if require_zdr:
+            raise ConfigError(
+                "--require-zdr: the endpoint from .env carries no zero-data-retention mark; "
+                "use a mix (--mix) whose models are marked `zdr: true` in config/mixes.yaml")
+        base_url = (env.get("BASE_URL") or "").strip()
+        model = (env.get("MODEL") or "").strip()
+        if not base_url:
+            raise ConfigError("BASE_URL is required")
+        if not model:
+            raise ConfigError("MODEL is required")
+        context_window = _num(env, "CONTEXT_WINDOW", int)
+        if not context_window:
+            # A missing context window is a config error, never a default.
+            raise ConfigError("CONTEXT_WINDOW is required (the model's context size in tokens)")
 
-    endpoint = Endpoint(
-        base_url=base_url,
-        model=model,
-        api_key=(env.get("API_KEY") or "").strip() or None,
-        context_window=context_window,
-        price_in=_num(env, "PRICE_IN", float),
-        price_out=_num(env, "PRICE_OUT", float),
-    )
-    endpoint.host  # validate early
+        endpoint = Endpoint(
+            base_url=base_url,
+            model=model,
+            api_key=(env.get("API_KEY") or "").strip() or None,
+            context_window=context_window,
+            price_in=_num(env, "PRICE_IN", float),
+            price_out=_num(env, "PRICE_OUT", float),
+        )
+        endpoint.host  # validate early
+        if local_only and not endpoint.is_local:
+            raise ConfigError(
+                f"LOCAL_ONLY is set and BASE_URL is at {endpoint.host!r}, which is not this machine")
+    else:
+        # The mix decides the models. API_KEY from .env is not read: every
+        # model names its own key variable, and only the active mix's are read.
+        from app.mixes import resolve_mix
+
+        active = resolve_mix(
+            mix, mixes_file, env, data_dir=data_dir, local_only=local_only, require_zdr=require_zdr,
+            role_models=role_models)
+        endpoint = active.primary("planner")
     defaults = Limits()
     limits = Limits(
         max_steps=_num(env, "MAX_STEPS", int, defaults.max_steps),
@@ -362,6 +447,7 @@ def load_settings(
         max_replans=_num(env, "MAX_REPLANS", int, defaults.max_replans),
         max_reroutes=_num(env, "MAX_REROUTES", int, defaults.max_reroutes),
         max_revisions=_num(env, "MAX_REVISIONS", int, defaults.max_revisions),
+        max_escalations=_num(env, "MAX_ESCALATIONS", int, defaults.max_escalations),
     )
     by_role = {}
     for role in TOLERANCE_ROLES:
@@ -379,8 +465,16 @@ def load_settings(
         shell_timeout=_num(env, "SHELL_TIMEOUT", float, 120.0),
         test_command=(env.get("TEST_COMMAND") or "").strip() or None,
         metacognition=metacognition,
-        ladder=load_ladder(env),
+        ladder=() if mix else _local_ladder(load_ladder(env), local_only),
         judge=load_judge(env),
+        mix=mix,
+        mixes_file=mixes_file,
+        local_only=local_only,
+        require_zdr=require_zdr,
+        role_models=role_models,
+        rate_limit_retries=_num(env, "RATE_LIMIT_RETRIES", int, 2),
+        rate_limit_backoff=_num(env, "RATE_LIMIT_BACKOFF", float, 1.0),
+        env=dict(env),
         soft_tolerance=_fraction(env, "SOFT_REFUSAL_TOLERANCE", 0.5),
         soft_tolerance_by_role=by_role,
         web=load_web(env),

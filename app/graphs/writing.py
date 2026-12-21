@@ -36,7 +36,7 @@ from app.config import ConfigError
 from app.drafts import Drafts, word_count
 from app.graphs.coding import DONE, RUNNING, Runtime, _thread_id
 from app.graphs.common import HandoffError, brief_text, limit_status, model_calls, read_brief
-from app.llm_factory import Budget
+from app.llm_factory import Budget, role_prefill
 from app.policy import system_prompt
 from app.state import AgentState, check_history_schema
 from app.styles import check_style, pick_style
@@ -68,7 +68,9 @@ def build_writing_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | No
         deps = WritingDeps(drafts=drafts_for(thread_id), references=runtime.settings.references_dir,
                            limit=limits.tool_output_limit, emit=emit)
         return await calls.run_role(
-            state, thread_id, "writer", lambda model: build_writer(model, policy, limits.max_tool_retries),
+            state, thread_id, "writer",
+            lambda model: build_writer(model, policy, limits.max_tool_retries,
+                                       with_tools=role_prefill(model.budget.endpoint, "writer") is None),
             prompt, budgets=budgets, box=box, deps=deps, history=calls.head(state, system_prompt("writer", policy)))
 
     async def save_version(state: AgentState, thread_id: str, text: str, record: dict[str, Any]) -> list[dict[str, Any]]:

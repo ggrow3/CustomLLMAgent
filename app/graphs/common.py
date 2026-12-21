@@ -21,13 +21,27 @@ from app.llm_factory import Budget, model_judge
 from app.state import AgentState, empty_cost, history_revision, pack_history, sum_cost
 
 
+class RateLimited(refusal.Refused):
+    """A model answered 429 until the retries ran out. The step moves to the
+    next model of the role's ladder, like a refusal, but nothing was refused:
+    it is reported as a rotation and does not use up a reroute."""
+
+    def __init__(self, info: dict[str, Any], error: Exception) -> None:
+        super().__init__(info)
+        self.error = error
+
+
 def model_calls(runtime: Any) -> SimpleNamespace:
     """The helpers, bound to one runtime."""
     bus = runtime.bus
 
+    def ladder(state: AgentState, role: str | None) -> list[Any]:
+        """The role's models in the thread's mix: (endpoint, model), the role's own first."""
+        return runtime.ladder(role, state.get("mix"))
+
     def position(state: AgentState, role: str) -> int:
         """Where the role is on its ladder. It moves on a reroute and stays there."""
-        return min((state.get("ladder_position") or {}).get(role, 0), len(runtime.ladder()) - 1)
+        return min((state.get("ladder_position") or {}).get(role, 0), len(ladder(state, role)) - 1)
 
     def detector_for(thread_id: str) -> refusal.Detector:
         if runtime.judge_model is None:
@@ -49,8 +63,18 @@ def model_calls(runtime: Any) -> SimpleNamespace:
         tag: dict[str, Any] | None = None, peers: list[Budget] | None = None,
     ) -> Budget:
         tag = tag or {}
-        endpoint = runtime.ladder()[pos][0]
+        endpoint = ladder(state, role)[pos][0]
         detector = detector_for(thread_id)
+
+        async def notify(type_: str, data: dict[str, Any]) -> None:
+            await bus.emit(thread_id, type_, {**data, **tag})  # type: ignore[arg-type]
+
+        async def rate_limited(exc: Exception) -> None:
+            raise RateLimited({
+                "role": role, "call": None, "model": endpoint.model, "host": endpoint.host,
+                "verdict": refusal.NONE, "rules": [], "reason": "the endpoint answered 429 (rate limited)",
+                "weakening": None, "text": "", "trigger": "rate_limit", "position": pos, "response": None,
+            }, exc) from exc
 
         async def emit(data: dict[str, Any]) -> None:
             await bus.emit(thread_id, "model_call", {**data, **tag})
@@ -90,7 +114,13 @@ def model_calls(runtime: Any) -> SimpleNamespace:
             emit=emit,
             classify=classify,
             peers=peers,
+            notify=notify,
+            retries=runtime.settings.rate_limit_retries,
+            backoff=runtime.settings.rate_limit_backoff,
+            rate_limited=rate_limited,
         )
+        if runtime.sleep is not None:
+            budget.sleep = runtime.sleep
         if peers is not None:
             peers.append(budget)
         key = f"{role}|{endpoint.model}"
@@ -113,7 +143,7 @@ def model_calls(runtime: Any) -> SimpleNamespace:
                 trigger = "soft_rate"
             limits = runtime.limits_for(thread_id)
             done = state.get("reroutes", 0) + reroutes_so_far()
-            can_reroute = pos + 1 < len(runtime.ladder()) and done < limits.max_reroutes
+            can_reroute = pos + 1 < len(ladder(state, role)) and done < limits.max_reroutes
             # A hard refusal is never passed on as a result. A reply with an
             # unrequested disclaimer still holds the work: it is set aside
             # only when another model can be tried.
@@ -172,7 +202,7 @@ def model_calls(runtime: Any) -> SimpleNamespace:
         while True:
             budget = await budget_for(state, thread_id, role, pos, lambda: box["reroutes"], tag=tag, peers=peers)
             budgets.append(budget)
-            agent = make(GuardedModel(runtime.ladder()[pos][1], budget))
+            agent = make(GuardedModel(ladder(state, role)[pos][1], budget))
             messages = box["messages"]
             try:
                 with capture_run_messages() as captured:
@@ -191,17 +221,27 @@ def model_calls(runtime: Any) -> SimpleNamespace:
                 if refused is None:
                     box["messages"] = _drop_empty(box["messages"])
                     raise
+                info = refused.info
+                rungs = ladder(state, role)
+                if isinstance(refused, RateLimited):
+                    # Nothing was said, so nothing leaves the conversation.
+                    box["messages"] = _drop_empty(box["messages"])
+                    sent = len(box["messages"]) > len(start)
+                    if pos + 1 >= len(rungs):
+                        raise refused.error  # no other model: the rate limit ends the step
+                    await rotate(thread_id, role, info, rungs[pos + 1][0], pos + 1, tag)
+                    pos += 1
+                    box["position"] = pos
+                    continue
                 # The reply that was set aside leaves the conversation; tool
                 # results before it stay, so nothing is done twice.
                 box["messages"] = _drop_reply(_drop_empty(box["messages"]))
                 sent = len(box["messages"]) > len(start)
-                info = refused.info
                 limits = runtime.limits_for(thread_id)
-                ladder = runtime.ladder()
                 done = state.get("reroutes", 0) + box["reroutes"]
-                if pos + 1 >= len(ladder) or done >= limits.max_reroutes:
+                if pos + 1 >= len(rungs) or done >= limits.max_reroutes:
                     return None, info
-                target = ladder[pos + 1][0]
+                target = rungs[pos + 1][0]
                 box["reroutes"] += 1
                 await bus.emit(thread_id, "reroute", {
                     **(tag or {}), "role": role, "call": info["call"], "verdict": info["verdict"],
@@ -212,11 +252,20 @@ def model_calls(runtime: Any) -> SimpleNamespace:
                 pos += 1
                 box["position"] = pos
 
+    async def rotate(thread_id: str, role: str, info: dict[str, Any], target: Any, position_: int,
+                     tag: dict[str, Any] | None = None) -> None:
+        """Report that a rate-limited step moves to the next model of its ladder."""
+        await bus.emit(thread_id, "rotation", {
+            **(tag or {}), "role": role, "from_model": info["model"], "from_host": info["host"],
+            "to_model": target.model, "to_host": target.host, "position": position_,
+            "reason": "rate limit (429) outlasted the retries"})
+
     def moved(state: AgentState, role: str, box: dict[str, Any]) -> dict[str, Any]:
-        """State changes from reroutes made by a node that runs alone."""
+        """State changes from reroutes and rotations made by a node that runs alone."""
         update: dict[str, Any] = {}
         if box.get("reroutes"):
             update["reroutes"] = box["reroutes"]
+        if "position" in box:
             update["ladder_position"] = {**(state.get("ladder_position") or {}), role: box["position"]}
         return update
 
@@ -309,7 +358,7 @@ def model_calls(runtime: Any) -> SimpleNamespace:
             await bus.emit(thread_id, "control", {
                 "action": "reflection skipped", "detail": f"the model {refused['model']} declined to reflect"})
             return update
-        model = runtime.ladder()[position(state, model_role)][0].model
+        model = ladder(state, model_role)[position(state, model_role)][0].model
         for text in memory.parse_lessons(str(output)):
             why = memory.lesson_rejection(text)
             if why:
@@ -326,7 +375,7 @@ def model_calls(runtime: Any) -> SimpleNamespace:
 
     def run_facts(state: AgentState, events: list[Any], outcome: str) -> list[str]:
         """Run metadata for the reflection agent: numbers, names and decisions, no content."""
-        ladder = runtime.ladder()
+        first = ladder(state, None)[0][0].model
         models = sorted({e.data["model"] for e in events if e.type == "model_call" and e.data.get("role") != "judge"})
         tools: dict[str, list[int]] = {}
         open_use: dict[str, str] = {}
@@ -339,7 +388,7 @@ def model_calls(runtime: Any) -> SimpleNamespace:
         facts = [
             f"Mode: {state.get('mode') or 'coding'}",
             f"Outcome: {outcome}",
-            f"Models used: {', '.join(models) or ladder[0][0].model}",
+            f"Models used: {', '.join(models) or first}",
             f"Model calls: {state.get('step_count', 0)}",
             f"Tool retries: {state.get('tool_retries', 0)}",
             f"Replans: {state.get('replans', 0)}",
@@ -360,6 +409,7 @@ def model_calls(runtime: Any) -> SimpleNamespace:
         return facts
 
     return SimpleNamespace(position=position, detector_for=detector_for, budget_for=budget_for,
+                           ladder=ladder, rotate=rotate,
                            next_history=next_history, spend=spend, run_role=run_role, moved=moved,
                            recall=recall, head=head, reflect=reflect, run_facts=run_facts)
 

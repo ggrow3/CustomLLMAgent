@@ -183,6 +183,7 @@ async def run_thread(
     mode: str = "coding",
     style: str | None = None,
     from_thread: str | None = None,
+    mix: str | None = None,
 ) -> dict[str, Any]:
     """Start or resume a thread and drive it until it ends or parks.
 
@@ -206,6 +207,7 @@ async def run_thread(
         graph_input: Any = None
         info = await runtime.threads.get(thread_id)
         runtime.load_thread(info)
+        runtime.mix(runtime.mix_of(thread_id))  # the thread's mix must still pass every guard
         if info is not None and info.control:
             await _control(runtime, thread_id, None, "resumed")
     else:
@@ -216,6 +218,8 @@ async def run_thread(
         check_start(runtime, mode, content_policy or runtime.settings.content_policy, style, from_thread)
         if mode == "writing":
             style = pick_style(runtime.settings.styles_file, style).name
+        mix = mix or runtime.settings.mix
+        runtime.mix(mix)  # ConfigError before anything is recorded
         info = await runtime.threads.register(
             thread_id,
             runtime.settings.user_id,
@@ -226,6 +230,7 @@ async def run_thread(
             mode=mode,
             style=style,
             from_thread=from_thread,
+            mix=mix,
         )
         runtime.load_thread(info)
         # The starting point for rewind: the files as they are before the run.
@@ -233,7 +238,8 @@ async def run_thread(
             take_snapshot, runtime.settings.data_dir, thread_id,
             runtime.paths(thread_id).workspace, message="start",
         )
-        graph_input = initial_state(task, mode=mode, snapshot_sha=baseline, style=style, from_thread=from_thread)
+        graph_input = initial_state(task, mode=mode, snapshot_sha=baseline, style=style, from_thread=from_thread,
+                                    mix=mix)
 
     runtime.paths(thread_id)
     await runtime.bus.emit(
@@ -242,6 +248,7 @@ async def run_thread(
         {"mode": runtime.thread_modes.get(thread_id, "coding"), "safety": runtime.safety_for(thread_id),
          "resumed": resume,
          **({"style": info.style} if info is not None and info.style else {}),
+         **({"mix": runtime.mix_of(thread_id)} if runtime.mix_of(thread_id) else {}),
          **({"from_thread": info.from_thread} if info is not None and info.from_thread else {}),
          **({"content_policy": runtime.policy_for(thread_id)} if runtime.policy_for(thread_id) != "open" else {}),
          **({"web": "off"} if runtime.web is not None and runtime.web.no_web else {})},
@@ -356,7 +363,8 @@ class RunManager:
             except Exception as exc:  # noqa: BLE001 - reported to the UI, never lost
                 # A provider's error can echo the request back, key included.
                 self.errors[thread_id] = scrub_text(
-                    f"{type(exc).__name__}: {exc}", [endpoint.api_key for endpoint, _ in self.runtime.ladder()])
+                    f"{type(exc).__name__}: {exc}", [endpoint.api_key for endpoint, _ in
+                                                    self.runtime.ladder(None, self.runtime.mix_of(thread_id))])
                 await self.runtime.bus.emit(
                     thread_id, "run_end",
                     {"status": "failed", "error": self.errors[thread_id], "steps": 0,

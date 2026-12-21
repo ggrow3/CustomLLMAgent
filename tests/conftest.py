@@ -36,6 +36,7 @@ def text(content: str) -> ModelResponse:
 
 
 REFLECTOR_START = "You review how a run of an agent system went."
+CRITIC_START = "You review one step of a coding agent before it runs."
 
 
 def system_text(messages: list[Any]) -> str:
@@ -62,6 +63,7 @@ class Script:
         self.executor = list(executor)
         self.plans = list(plans or [])  # the planner's replies, in order; then the default
         self.lessons: list[str] = []  # the reflector's replies, in order; then "LESSON: none"
+        self.critics: list[str] = []  # the `full` critic's replies, in order; then "proceed"
         self.repeat_last = repeat_last
         self.requests: list[tuple[str, list[Any]]] = []
         self.infos: list[AgentInfo] = []
@@ -89,6 +91,10 @@ class Script:
             # The reflection agent (Phase 8). It is asked only after an eventful run.
             self.requests.append(("reflector", list(messages)))
             return text(self.lessons.pop(0) if self.lessons else "LESSON: none")
+        if system_text(messages).startswith(CRITIC_START):
+            # The critic of --metacognition full (Phase 9).
+            self.requests.append(("risk_critic", list(messages)))
+            return text(self.critics.pop(0) if self.critics else "VERDICT: proceed\nREASON: it serves the task")
         if not info.function_tools:
             self.requests.append(("planner", list(messages)))
             return text(self.plans.pop(0) if self.plans else "1. do the work\n2. report")
