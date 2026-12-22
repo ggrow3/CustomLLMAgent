@@ -134,7 +134,8 @@ async def fork(
         # A fork keeps its parent's guards and limits; it never starts looser.
         inherited = {"safety": parent.safety, "content_policy": parent.content_policy,
                      "task": parent.task, "limits": parent.limits, "mode": parent.mode,
-                     "style": parent.style, "from_thread": parent.from_thread, "mix": parent.mix}
+                     "style": parent.style, "from_thread": parent.from_thread, "mix": parent.mix,
+                     "metacognition": parent.metacognition}
     changes: dict[str, Any] = {"cost": empty_cost(), "epoch": 0}
     if mix is not None:
         inherited["mix"] = mix
@@ -146,6 +147,8 @@ async def fork(
     await runtime.threads.register(
         new_id, owner, parent=parent_id, parent_checkpoint=checkpoint_id, **inherited
     )
+    if inherited.get("metacognition") is not None:
+        runtime.thread_meta[new_id] = dict(inherited["metacognition"])
     sha = source.checkpoint["channel_values"].get("snapshot_sha")
     workspace = runtime.paths(new_id).workspace
     if sha:

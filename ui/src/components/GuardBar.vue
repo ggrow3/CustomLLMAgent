@@ -43,7 +43,7 @@ const tokens = computed(() => `${props.view.cost.tokens_in} in / ${props.view.co
     </q-chip>
     <q-chip dense outline class="chip" data-testid="guard-policy"><span class="k">policy</span><b>{{ detail.content_policy }}</b></q-chip>
     <q-chip dense outline class="chip" data-testid="guard-model"><span class="k">model</span><b>{{ detail.model }}</b></q-chip>
-    <q-chip v-if="detail.metacognition !== 'off'" dense outline class="chip" data-testid="guard-replans"
+    <q-chip v-if="detail.metacognition_features.monitor" dense outline class="chip" data-testid="guard-replans"
       title="How many times the monitor has sent the work back to the planner, against the limit">
       <span class="k">replans</span><b>{{ detail.replans }} of {{ detail.limits.max_replans }}</b>
     </q-chip>

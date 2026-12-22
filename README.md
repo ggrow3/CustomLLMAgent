@@ -280,8 +280,37 @@ now being stored (see "Model mixes").
 
 `--metacognition off` removes the Monitor from the graph and the
 self-assessment request from the prompts. The level is set when the process
-starts, for every thread it runs; a thread that is waiting at a Monitor
-question cannot be resumed by a process started with `off`.
+starts; a thread that is waiting at a Monitor question cannot be resumed by a
+process started with `off`.
+
+### Switching the parts for one run
+
+The level is four features, and each run can switch them for itself. The
+level gives the starting position:
+
+| Feature | What it does | `off` | `light` | `full` |
+|---|---|---|---|---|
+| `assess` | the planner and executor report confidence, assumptions and unknowns | off | on | on |
+| `monitor` | the Monitor above: replan, escalate, or ask you when the run is stuck | off | on | on |
+| `critic` | a second look at each risky step before it runs; one extra model call per risky step | off | off | on |
+| `lessons` | after an eventful run, a reflection writes a lesson to memory | off | on | on |
+
+In the UI they are four switches on the New run form, and the Inspector shows
+what a run used. Through the API, send only the ones to change:
+
+```powershell
+Invoke-RestMethod -Uri http://127.0.0.1:8787/api/v1/metacognition -Headers $h
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8787/api/v1/threads -Headers $h `
+  -ContentType application/json -Body '{"task": "add a test", "metacognition": {"critic": true, "lessons": false}}'
+```
+
+(`$h` holds an API key, as in the "API" section.) `GET /metacognition` lists
+the features with the server's defaults and whether each is available. A run
+keeps its choice for its whole life, a fork inherits its parent's, and a run
+that sends nothing behaves exactly as the level says. One limit: a server
+started with `--metacognition off` has no Monitor in its graph, so `monitor`
+cannot be switched on there (the request is refused with a 400); the other
+three can. A run from the command line uses the level as it is.
 
 ## When a model refuses
 

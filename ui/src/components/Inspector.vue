@@ -567,6 +567,13 @@ async function lower(): Promise<void> {
       <dt>Next</dt><dd>{{ detail.next.join(', ') || 'nothing (ended)' }}</dd>
       <template v-if="detail.metacognition !== 'off'">
         <dt>Metacognition</dt><dd data-testid="run-metacognition">{{ detail.metacognition }}</dd>
+        <dt>Features</dt>
+        <dd data-testid="run-meta-features">
+          <span v-for="(on, name) in detail.metacognition_features" :key="name" class="meta-state"
+            :data-testid="`run-meta-${name}`">{{ name }} {{ on ? 'on' : 'off' }}</span>
+        </dd>
+      </template>
+      <template v-if="detail.metacognition_features.monitor">
         <dt>Replans</dt><dd data-testid="run-replans">{{ detail.replans }} of {{ detail.limits.max_replans }}</dd>
       </template>
     </dl>
@@ -596,7 +603,7 @@ async function lower(): Promise<void> {
       <q-input v-model.number="form.max_cost_usd" type="number" min="0" step="0.01" outlined dense
         label="Maximum cost (USD)" :hint="detail?.limits.max_cost_usd === null ? 'no cap set' : undefined"
         data-testid="limit-cost" />
-      <q-input v-if="detail?.metacognition !== 'off'" v-model.number="form.max_replans" type="number" min="0"
+      <q-input v-if="detail?.metacognition_features.monitor" v-model.number="form.max_replans" type="number" min="0"
         outlined dense label="Maximum replans" data-testid="limit-replans" />
       <q-input v-model.number="form.max_reroutes" type="number" min="0" outlined dense label="Maximum reroutes"
         data-testid="limit-reroutes" />

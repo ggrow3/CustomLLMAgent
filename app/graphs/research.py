@@ -75,7 +75,8 @@ def _limit_status(exc: BaseException | None) -> str | None:
 def build_research_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | None = None):
     bus = runtime.bus
     calls = model_calls(runtime)
-    assess = runtime.settings.metacognition != "off"
+    # With `off` the graph has no Monitor node; a run can also switch it off for itself.
+    monitored = runtime.settings.metacognition != "off"
     web_settings = runtime.settings.web
 
     def peers_for(thread_id: str, state: AgentState) -> list[Budget]:
@@ -382,8 +383,8 @@ def build_research_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | N
 
     # --- routing -----------------------------------------------------------
 
-    def after_branches(state: AgentState) -> str:
-        return "VerifyCitations"
+    def after_branches(state: Any, config: RunnableConfig) -> str:
+        return "Monitor" if runtime.meta_for(_thread_id(config))["monitor"] else "VerifyCitations"
 
     def after_monitor(state: AgentState) -> str:
         return "VerifyCitations" if state.get("status") == RUNNING else END
@@ -400,9 +401,9 @@ def build_research_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | N
     graph.add_edge(START, "RecallMemory")
     graph.add_edge("RecallMemory", "PlanQueries")
     graph.add_conditional_edges("PlanQueries", fan_out, ["ParallelResearch", END])
-    if assess:
+    if monitored:
         graph.add_node("Monitor", traced("Monitor", monitor))
-        graph.add_edge("ParallelResearch", "Monitor")
+        graph.add_conditional_edges("ParallelResearch", after_branches, ["Monitor", "VerifyCitations"])
         graph.add_conditional_edges("Monitor", after_monitor, ["VerifyCitations", END])
     else:
         graph.add_edge("ParallelResearch", "VerifyCitations")

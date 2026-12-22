@@ -113,6 +113,8 @@ class Runtime:
     owners: dict[str, str] = field(default_factory=dict)
     thread_policy: dict[str, str] = field(default_factory=dict)
     thread_mix: dict[str, str | None] = field(default_factory=dict)
+    # The metacognition features a thread chose; absent: the level's defaults.
+    thread_meta: dict[str, dict[str, bool]] = field(default_factory=dict)
     limit_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
     # Threads bound to an existing directory with --workspace: id -> path.
     bindings: dict[str, Path] = field(default_factory=dict)
@@ -217,6 +219,16 @@ class Runtime:
     def policy_for(self, thread_id: str) -> str:
         return self.thread_policy.get(thread_id, self.settings.content_policy)
 
+    def meta_for(self, thread_id: str) -> dict[str, bool]:
+        """The metacognition features this thread runs with (`metacognition.md` G6).
+
+        The level gives the defaults and a run can change them. The Monitor is
+        never on where the graph has none.
+        """
+        chosen = {**meta.defaults(self.settings.metacognition), **self.thread_meta.get(thread_id, {})}
+        chosen["monitor"] = chosen["monitor"] and self.settings.metacognition != "off"
+        return chosen
+
     def limits_for(self, thread_id: str) -> Limits:
         """The process limits, with whatever was lowered for this thread."""
         return replace(self.settings.limits, **self.limit_overrides.get(thread_id, {}))
@@ -230,6 +242,8 @@ class Runtime:
         self.thread_modes[info.thread_id] = info.mode
         self.thread_policy[info.thread_id] = info.content_policy
         self.thread_mix[info.thread_id] = info.mix
+        if info.metacognition is not None:
+            self.thread_meta[info.thread_id] = dict(info.metacognition)
         self.limit_overrides[info.thread_id] = dict(info.limits or {})
         if info.workspace is not None:
             self.bindings[info.thread_id] = info.workspace
@@ -299,11 +313,10 @@ def validate_decisions(calls: list[dict[str, Any]], decisions: Any) -> dict[str,
 
 def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | None = None):
     bus = runtime.bus
-    # Fixed for the life of the graph: with `off` there is no Monitor node,
-    # no self-assessment and no extra check (`metacognition.md` G6).
-    assess = runtime.settings.metacognition != "off"
-    # `full`: a critic looks at each risky step before it runs. One more model call per step.
-    full = runtime.settings.metacognition == "full"
+    # Fixed for the life of the graph: with `off` there is no Monitor node
+    # (`metacognition.md` G6). Everything else is read per thread from
+    # `runtime.meta_for`: the level gives the defaults and a run can change them.
+    monitored = runtime.settings.metacognition != "off"
 
     shared = model_calls(runtime)
     position, detector_for, budget_for = shared.position, shared.detector_for, shared.budget_for
@@ -364,7 +377,7 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
             positions = update.get("ladder_position") or state.get("ladder_position") or {}
             update["ladder_position"] = {**positions, info["role"]: target}
             return target
-        if assess:
+        if runtime.meta_for(thread_id)["monitor"]:
             update["refusal_pending"] = info
             return None
         done = state.get("reroutes", 0) + update.get("reroutes", 0)
@@ -391,6 +404,7 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
 
     async def plan(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         thread_id = _thread_id(config)
+        assess = runtime.meta_for(thread_id)["assess"]
         await bus.emit(thread_id, "node", {"name": "Plan"})
         limits = runtime.limits_for(thread_id)
         update: dict[str, Any] = {}
@@ -485,6 +499,10 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
 
     async def execute(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         thread_id = _thread_id(config)
+        features = runtime.meta_for(thread_id)
+        assess = features["assess"]
+        # The critic looks at each risky step before it runs. One more model call per step.
+        full = features["critic"]
         await bus.emit(thread_id, "node", {"name": "Execute"})
         check_history_schema(state.get("history_schema"))
         paths = runtime.paths(thread_id)
@@ -591,7 +609,7 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
                                           peers=together)
                 budgets.append(budget)
                 compact.use(budget, "executor", pos)
-                if assess:
+                if features["monitor"]:  # a loop ends the step, and the Monitor decides what follows
                     budget.before_request = meta.check_before_request
                 executor = build_executor(
                     GuardedModel(shared.ladder(state, "executor")[pos][1], budget),
@@ -1011,7 +1029,7 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
         if state.get("question"):
             return "AskHuman"
         if state.get("refusal_pending"):
-            return "Monitor"  # only reached with the Monitor in the graph
+            return "Monitor"  # only set for a thread that runs with the Monitor
         return "Execute" if state.get("status") == RUNNING else END
 
     def after_execute(state: AgentState) -> str:
@@ -1023,7 +1041,9 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
             return "TestAndVerify"
         return END
 
-    def after_execute_monitored(state: AgentState) -> str:
+    def after_execute_monitored(state: AgentState, config: RunnableConfig) -> str:
+        if not runtime.meta_for(_thread_id(config))["monitor"]:
+            return after_execute(state)  # this run switched the Monitor off
         # A run that Execute ended (a limit, a full context) is not the Monitor's to judge.
         return "Monitor" if state.get("status") in (RUNNING, AWAITING_APPROVAL) else END
 
@@ -1064,10 +1084,12 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
     graph.add_node("AskHuman", traced("AskHuman", ask_human))
     graph.add_edge(START, "RecallMemory")
     graph.add_conditional_edges("RecallMemory", after_recall, ["Plan", END])
-    if assess:
+    if monitored:
         graph.add_node("Monitor", traced("Monitor", monitor))
         graph.add_conditional_edges("Plan", after_plan, ["Execute", "Monitor", "AskHuman", END])
-        graph.add_conditional_edges("Execute", after_execute_monitored, ["Monitor", END])
+        # The other three targets are for a run that switched the Monitor off.
+        graph.add_conditional_edges(
+            "Execute", after_execute_monitored, ["Monitor", "ApprovalGate", "TestAndVerify", "AskHuman", END])
         graph.add_conditional_edges(
             "Monitor", after_monitor, ["ApprovalGate", "TestAndVerify", "Plan", "Execute", "AskHuman", END])
     else:

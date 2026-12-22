@@ -150,6 +150,11 @@ pre { font-family: var(--mono); font-size: 12.5px; white-space: pre-wrap; overfl
 .field > label, .field > .label { font-weight: 600; }
 .field .hint { color: var(--muted); font-size: 12.5px; }
 .choices { display: flex; gap: 0.5rem; flex-wrap: wrap; }
+.meta-features { display: grid; gap: 0.5rem; }
+.meta-feature { display: grid; grid-template-columns: 11rem 1fr; gap: 0.75rem; align-items: start; }
+.meta-feature.off { opacity: 0.7; }
+.meta-state { display: inline-block; margin-right: 0.75rem; white-space: nowrap; }
+@media (max-width: 640px) { .meta-feature { grid-template-columns: 1fr; gap: 0.15rem; } }
 .choice { border: 1px solid var(--line); border-radius: 6px; padding: 0.4rem 0.7rem; display: flex; gap: 0.5rem;
   align-items: center; background: var(--panel); }
 .choices .q-chip { margin: 0; }

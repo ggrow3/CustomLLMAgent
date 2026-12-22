@@ -49,7 +49,8 @@ REFUSED = "refused"
 def build_writing_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | None = None):
     bus = runtime.bus
     calls = model_calls(runtime)
-    assess = runtime.settings.metacognition != "off"
+    # With `off` the graph has no Monitor node; a run can also switch it off for itself.
+    monitored = runtime.settings.metacognition != "off"
 
     def drafts_for(thread_id: str) -> Drafts:
         return Drafts(runtime.paths(thread_id).drafts)
@@ -377,6 +378,11 @@ def build_writing_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | No
             return END
         return "CritiqueAndEdit" if state.get("needs_critique") else "SaveDraft"
 
+    def after_critique(state: AgentState, config: RunnableConfig) -> str:
+        if state.get("status") != RUNNING:
+            return END
+        return "Monitor" if runtime.meta_for(_thread_id(config))["monitor"] else after_revision(state)
+
     graph = StateGraph(AgentState)
     graph.add_node("RecallMemory", traced("RecallMemory", recall_memory))
     graph.add_node("Outline", traced("Outline", outline))
@@ -388,9 +394,10 @@ def build_writing_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | No
     graph.add_conditional_edges("RecallMemory", running("Outline"), ["Outline", END])
     graph.add_conditional_edges("Outline", running("Draft"), ["Draft", END])
     graph.add_conditional_edges("Draft", running("CritiqueAndEdit"), ["CritiqueAndEdit", END])
-    if assess:
+    if monitored:
         graph.add_node("Monitor", traced("Monitor", monitor))
-        graph.add_conditional_edges("CritiqueAndEdit", running("Monitor"), ["Monitor", END])
+        graph.add_conditional_edges(
+            "CritiqueAndEdit", after_critique, ["Monitor", "CritiqueAndEdit", "SaveDraft", END])
         graph.add_conditional_edges("Monitor", after_revision, ["CritiqueAndEdit", "SaveDraft", END])
     else:
         graph.add_conditional_edges("CritiqueAndEdit", after_revision, ["CritiqueAndEdit", "SaveDraft", END])

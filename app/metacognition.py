@@ -16,6 +16,72 @@ from typing import Any, Sequence
 
 MODES = ("off", "light", "full")
 
+# What a level is made of. Each can be switched per run; the level gives the defaults (G6).
+FEATURES = ("assess", "monitor", "critic", "lessons")
+FEATURE_TEXT = {
+    "assess": ("Self-assessment",
+               "The planner and executor report confidence, assumptions and unknowns."),
+    "monitor": ("Monitor",
+                "After each step, code checks for loops and no progress, then replans, escalates or asks you."),
+    "critic": ("Critic",
+               "A second look at each risky step (a write, a shell command) before it runs. "
+               "One extra model call before each risky step."),
+    "lessons": ("Lessons",
+                "After an eventful run, a reflection writes what failed and what fixed it to memory."),
+}
+# The one feature that costs model calls of its own.
+EXTRA_CALLS = ("critic",)
+
+
+def defaults(level: str) -> dict[str, bool]:
+    """The features a level switches on."""
+    on = level != "off"
+    return {"assess": on, "monitor": on, "critic": level == "full", "lessons": on}
+
+
+def available(level: str) -> dict[str, bool]:
+    """Which features a run can switch on. With `off` the graph has no Monitor node (G6)."""
+    return {name: name != "monitor" or level != "off" for name in FEATURES}
+
+
+def resolve(level: str, asked: Any = None) -> dict[str, bool]:
+    """The features of one run: the level's defaults, changed by what the run asked for.
+
+    Raises ValueError, with a message for the person who asked.
+    """
+    chosen = defaults(level)
+    if asked is None:
+        return chosen
+    if not isinstance(asked, dict):
+        raise ValueError("metacognition: expected an object such as {\"critic\": true}")
+    for name, value in asked.items():
+        if name not in FEATURES:
+            raise ValueError(f"metacognition: unknown feature {name!r}; choose from {', '.join(FEATURES)}")
+        if not isinstance(value, bool):
+            raise ValueError(f"metacognition: {name} must be true or false")
+        chosen[name] = value
+    if chosen["monitor"] and not available(level)["monitor"]:
+        raise ValueError(
+            "metacognition: the monitor is not in the graph of a server started with "
+            "--metacognition off; start it with --metacognition light")
+    return chosen
+
+
+def level_of(features: dict[str, bool]) -> str:
+    """The level these features amount to, or `custom`."""
+    for level in MODES:
+        if defaults(level) == {name: bool(features.get(name)) for name in FEATURES}:
+            return level
+    return "custom"
+
+
+def feature_list(level: str) -> list[dict[str, Any]]:
+    """The features with their texts, for the API and the New run form."""
+    base, can = defaults(level), available(level)
+    return [{"id": name, "label": FEATURE_TEXT[name][0], "description": FEATURE_TEXT[name][1],
+             "default": base[name], "available": can[name], "extra_calls": name in EXTRA_CALLS}
+            for name in FEATURES]
+
 # The same tool call this many times in a row means the model is looping.
 REPEAT_LIMIT = 3
 # The same test failures this many times in a row, with no change to the

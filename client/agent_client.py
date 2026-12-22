@@ -88,15 +88,24 @@ class AgentClient:
     # --- runs ---------------------------------------------------------------------
 
     async def start_run(self, task: str, *, mode: str = "coding", safety: str = "safe",
-                        mix: str | None = None, **options: Any) -> str:
+                        mix: str | None = None, metacognition: dict[str, bool] | None = None,
+                        **options: Any) -> str:
         """Start a run and return its thread id. Needs `run`.
 
+        `metacognition`: the features to switch for this run, over the server's
+        defaults, for example `{"critic": True}`. See `metacognition()`.
         `options`: content_policy, style, from_thread, as the new-run form has them.
         """
         body = {"task": task, "mode": mode, "safety": safety, **options}
         if mix is not None:
             body["mix"] = mix
+        if metacognition is not None:
+            body["metacognition"] = metacognition
         return (await self._call("POST", "/threads", json=body))["thread_id"]
+
+    async def metacognition(self) -> dict[str, Any]:
+        """The server's level and the features a run can switch: id, default, available."""
+        return await self._call("GET", "/metacognition")
 
     async def threads(self) -> list[dict[str, Any]]:
         return (await self._call("GET", "/threads"))["threads"]

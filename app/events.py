@@ -303,7 +303,9 @@ def format_event(event: Event) -> str:
     match event.type:
         case "run_start":
             return (f"[run] start thread={event.thread_id} mode={d.get('mode')} safety={d.get('safety')}"
-                    + (f" mix={d.get('mix')}" if d.get("mix") else ""))
+                    + (f" mix={d.get('mix')}" if d.get("mix") else "")
+                    + (" metacognition=" + (",".join(k for k, on in d["metacognition"].items() if on) or "none")
+                       if d.get("metacognition") else ""))
         case "node":
             return f"[node] {d.get('name')}"
         case "model_call":

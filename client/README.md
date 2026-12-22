@@ -26,5 +26,9 @@ The key is made on the API keys page of the UI. Its scopes decide what the clien
 model configuration. A call the key may not make raises `ApiError` with `status` 403 and the
 missing scope in `detail["scope"]`.
 
+`start_run` takes the same choices as the New run form. For example,
+`metacognition={"critic": True}` adds the critic to that run alone;
+`await agent.metacognition()` lists the features and the server's defaults.
+
 The full list of routes is the OpenAPI schema: `await agent.openapi()`, or
 `GET /api/v1/openapi.json`.

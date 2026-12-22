@@ -394,7 +394,7 @@ def model_calls(runtime: Any) -> SimpleNamespace:
         """
         from app.agents.reflection import build_reflector
 
-        if runtime.memory is None or runtime.settings.metacognition == "off" or not eventful:
+        if runtime.memory is None or not runtime.meta_for(thread_id)["lessons"] or not eventful:
             return {}
         mode = state.get("mode") or "coding"
         limits = runtime.limits_for(thread_id)

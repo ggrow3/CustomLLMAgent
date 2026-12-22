@@ -149,7 +149,9 @@ export interface ThreadDetail extends ThreadSummary {
   ladder_size: number
   reroutes: number
   weakening_detection: 'on' | 'off'
+  // The level this run's features amount to: off, light, full, or custom.
   metacognition: string
+  metacognition_features: Record<string, boolean>
   replans: number
   plan: string[]
   plan_assessment: Assessment | null
@@ -266,6 +268,16 @@ export interface ApiKey {
   created: number
   revoked: number | null
   last_used: number | null
+}
+
+// One metacognition feature a run can switch, with the server's default for it.
+export interface MetaFeature {
+  id: string
+  label: string
+  description: string
+  default: boolean
+  available: boolean // false: this server's graph cannot run it
+  extra_calls: boolean // true: it costs model calls of its own
 }
 
 // A mix a run can be started on, or forked onto.

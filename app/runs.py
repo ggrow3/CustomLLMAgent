@@ -20,6 +20,7 @@ from typing import Any, Awaitable, Callable
 
 from langgraph.types import Command
 
+from app import metacognition as meta
 from app.drafts import Drafts, word_count
 from app.graphs.common import HandoffError, read_brief
 from app.policy import custom_rules
@@ -186,8 +187,13 @@ async def run_thread(
     from_thread: str | None = None,
     mix: str | None = None,
     user_id: str | None = None,
+    metacognition: dict[str, bool] | None = None,
 ) -> dict[str, Any]:
     """Start or resume a thread and drive it until it ends or parks.
+
+    `metacognition`: the features a new run switches on or off, over the
+    defaults of the server's level (`app.metacognition.resolve`). None: the
+    defaults. A resumed thread keeps what it started with.
 
     `user_id`: whose thread a new one is (the server passes the signed-in
     user). None: the process's own user. A resumed thread keeps its owner.
@@ -201,9 +207,19 @@ async def run_thread(
         return await _run_thread(
             runtime, graph, thread_id, task=task, resume=resume, approver=approver, workspace=workspace,
             safety=safety, content_policy=content_policy, pause_requested=pause_requested, mode=mode,
-            style=style, from_thread=from_thread, mix=mix, user_id=user_id)
+            style=style, from_thread=from_thread, mix=mix, user_id=user_id, metacognition=metacognition)
     finally:
         RUN_MIXES.reset(pinned)
+
+
+def check_metacognition(runtime: Runtime, asked: Any) -> dict[str, bool] | None:
+    """What to store for a new run: None when it asked for nothing, else all four features."""
+    if asked is None:
+        return None
+    try:
+        return meta.resolve(runtime.settings.metacognition, asked)
+    except ValueError as exc:
+        raise UsageError(str(exc)) from exc
 
 
 async def _run_thread(
@@ -223,6 +239,7 @@ async def _run_thread(
     from_thread: str | None,
     mix: str | None,
     user_id: str | None = None,
+    metacognition: dict[str, bool] | None = None,
 ) -> dict[str, Any]:
     validate_id(thread_id, "thread id")
     config = thread_config(thread_id)
@@ -258,6 +275,7 @@ async def _run_thread(
             style = pick_style(runtime.settings.styles_file, style).name
         mix = mix or runtime.settings.mix
         runtime.mix(mix)  # ConfigError before anything is recorded
+        features = check_metacognition(runtime, metacognition)
         if runtime.mcp is not None:
             runtime.mcp.require(mode)  # an MCP server the mode needs must be up
         info = await runtime.threads.register(
@@ -271,6 +289,7 @@ async def _run_thread(
             style=style,
             from_thread=from_thread,
             mix=mix,
+            metacognition=features,
         )
         runtime.load_thread(info)
         # The starting point for rewind: the files as they are before the run.
@@ -300,6 +319,8 @@ async def _run_traced(runtime: Runtime, graph: Any, thread_id: str, graph_input:
          **({"trace_id": trace_id} if trace_id else {}),
          **({"style": info.style} if info is not None and info.style else {}),
          **({"mix": runtime.mix_of(thread_id)} if runtime.mix_of(thread_id) else {}),
+         # Only for a run that chose its own features; otherwise the level says it all.
+         **({"metacognition": runtime.meta_for(thread_id)} if thread_id in runtime.thread_meta else {}),
          **({"from_thread": info.from_thread} if info is not None and info.from_thread else {}),
          **({"content_policy": runtime.policy_for(thread_id)} if runtime.policy_for(thread_id) != "open" else {}),
          **({"web": "off"} if runtime.web is not None and runtime.web.no_web else {})},
@@ -427,15 +448,17 @@ class RunManager:
 
     async def start(self, thread_id: str, task: str, *, safety: str, content_policy: str,
                     mode: str = "coding", style: str | None = None, from_thread: str | None = None,
-                    mix: str | None = None, user_id: str | None = None) -> None:
+                    mix: str | None = None, user_id: str | None = None,
+                    metacognition: dict[str, bool] | None = None) -> None:
         if (await self.graph.aget_state(thread_config(thread_id))).values:
             raise UsageError(f"thread {thread_id!r} already exists")
         check_start(self.runtime, mode, content_policy, style, from_thread, user_id)
+        check_metacognition(self.runtime, metacognition)  # refused here, before a task exists
         if mix is not None:
             self.runtime.mix(mix)  # ConfigError here, before a task exists, when a guard refuses the mix
         self._spawn(thread_id, task=task, safety=safety, content_policy=content_policy, mode=mode,
                     style=style, from_thread=from_thread, mix=mix, user_id=user_id,
-                    approver=self._approver(thread_id))
+                    metacognition=metacognition, approver=self._approver(thread_id))
 
     async def revise(self, thread_id: str, content: str | None, note: str | None) -> None:
         """Start the next revision of a Writing thread from the user's edit and note."""

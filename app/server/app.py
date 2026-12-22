@@ -17,6 +17,7 @@ from typing import Any, Awaitable, Callable
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 
+from app import metacognition as meta
 from app import refusal
 from app.config import Endpoint, is_local_host, read_overrides, write_overrides
 from app.costs import CostCapExceeded, CostUnknown
@@ -384,7 +385,10 @@ def create_app(
             "ladder_size": len(runtime.ladder(roles[1], mix_name)),
             "reroutes": values.get("reroutes", 0),
             "weakening_detection": "on" if runtime.judge_model is not None else "off",
-            "metacognition": runtime.settings.metacognition,
+            # The level this run's features amount to (`custom` when they match none),
+            # and the features themselves.
+            "metacognition": meta.level_of(runtime.meta_for(thread_id)),
+            "metacognition_features": runtime.meta_for(thread_id),
             "replans": values.get("replans", 0),
             "plan": values.get("plan") or [],
             "plan_assessment": values.get("plan_assessment"),
@@ -619,7 +623,8 @@ def create_app(
         thread_id = uuid.uuid4().hex[:12]
         try:
             await manager.start(thread_id, task, safety=safety, content_policy=policy, mode=mode,
-                                style=style, from_thread=from_thread, mix=mix, user_id=me().user_id)
+                                style=style, from_thread=from_thread, mix=mix, user_id=me().user_id,
+                                metacognition=body.get("metacognition"))
         except (UsageError, ConfigError) as exc:
             raise fail(400, str(exc)) from exc
         runtime.owners[thread_id] = me().user_id
@@ -1118,8 +1123,20 @@ def create_app(
                 "custom_policy": {"rules": rules, "error": policy_error, "file": str(runtime.settings.policy_file)},
                 # Threads whose brief another run can start from. A brief is untrusted.
                 "source_threads": list(reversed(sources)),
-                # Fixed when the server starts: it decides the shape of the graph.
-                "metacognition": runtime.settings.metacognition}
+                # The level is fixed when the server starts. Its features are the
+                # defaults of a new run, which can switch each one for itself.
+                "metacognition": runtime.settings.metacognition,
+                "metacognition_features": meta.feature_list(runtime.settings.metacognition)}
+
+    @api.get("/metacognition")
+    async def metacognition_view():
+        """The metacognition features a run can switch, with the server's defaults.
+
+        Send the ones to change with a new run: `POST /threads` with
+        `"metacognition": {"critic": true}`.
+        """
+        level = runtime.settings.metacognition
+        return {"level": level, "features": meta.feature_list(level)}
 
     @api.get("/mcp")
     async def mcp_view():

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
-import { api, ApiError, type Estimate, type MixOption } from '../api'
+import { api, ApiError, type Estimate, type MetaFeature, type MixOption } from '../api'
 import { refreshThreads } from '../store'
 
 interface Option { value: string; label: string; phase: number | null }
@@ -13,6 +13,7 @@ interface Options {
   safety: Tier[]
   ceiling: string
   metacognition: string
+  metacognition_features: MetaFeature[]
   styles: { value: string; label: string; description: string }[]
   default_style: string | null
   style_error: string | null
@@ -37,6 +38,13 @@ const form = reactive({
   mix: '',
 })
 // What a run on the chosen mix is likely to cost. Asked of the server; shown as an estimate.
+// The metacognition features of this run. They start at the server level's defaults.
+const features = reactive<Record<string, boolean>>({})
+// Only what differs from the defaults is sent, so an untouched form starts a run exactly as before.
+const featureChanges = computed(() => {
+  const changed = (options.value?.metacognition_features ?? []).filter((f) => features[f.id] !== f.default)
+  return changed.length ? Object.fromEntries(changed.map((f) => [f.id, features[f.id]])) : null
+})
 const estimate = ref<Estimate | null>(null)
 const chosenMix = computed(() => options.value?.mixes.find((m) => m.value === form.mix) ?? null)
 async function loadEstimate(): Promise<void> {
@@ -94,6 +102,7 @@ async function load(): Promise<void> {
     options.value = opts
     form.style = opts.default_style ?? ''
     form.mix = opts.default_mix ?? ''
+    for (const feature of opts.metacognition_features) features[feature.id] = feature.default
     rows.value = health.rows
     // Every row a mode needs; the server lists the ones failing now.
     needs.value = Object.fromEntries(Object.entries(health.blocking).map(([mode, ids]) => [mode, ids]))
@@ -112,6 +121,7 @@ async function submit(): Promise<void> {
     const result = await api<{ thread_id: string }>('/api/threads', 'POST', {
       ...form, mix: form.mix || null, style: form.mode === 'writing' ? form.style : null,
       from_thread: takesBrief.value ? form.from_thread || null : null,
+      ...(featureChanges.value ? { metacognition: featureChanges.value } : {}),
     })
     await refreshThreads()
     await router.push(`/threads/${result.thread_id}`)
@@ -246,14 +256,24 @@ onMounted(load)
           </div>
         </div>
         <div class="field">
-          <span class="label">Metacognition</span>
-          <div>
-            <b data-testid="metacognition-level">{{ options.metacognition }}</b>
-            <small class="muted">
-              · {{ options.metacognition === 'off' ? 'no self-assessment and no monitor'
-                : 'the model reports its confidence, and a monitor replans or asks you when the run is stuck' }}.
-              Set when the server starts: <span class="mono">agent --ui --metacognition off|light</span>
-            </small>
+          <span id="meta-label" class="label">Metacognition</span>
+          <div class="hint">
+            Server level: <b data-testid="metacognition-level">{{ options.metacognition }}</b>.
+            It sets the switches below to start with; change any of them for this run.
+          </div>
+          <div class="meta-features" role="group" aria-labelledby="meta-label">
+            <div v-for="feature in options.metacognition_features" :key="feature.id" class="meta-feature"
+              :class="{ off: !feature.available }" data-testid="meta-feature" :data-value="feature.id">
+              <q-toggle v-model="features[feature.id]" :label="feature.label" :disable="!feature.available"
+                dense :data-testid="`meta-${feature.id}`" />
+              <small class="muted">
+                {{ feature.description }}
+                <span v-if="!feature.available" data-testid="meta-unavailable">
+                  Not available: this server was started with
+                  <span class="mono">--metacognition off</span>, so its graph has no monitor.
+                </span>
+              </small>
+            </div>
           </div>
         </div>
         <div v-if="options.later.length" class="field">
