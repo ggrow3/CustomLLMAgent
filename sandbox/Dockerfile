@@ -10,11 +10,16 @@
 # anything a command needs must already be in the image or in the workspace.
 FROM python:3.12-slim
 
-RUN pip install --no-cache-dir pytest==9.2.0
+# pytest for the test step. Pillow and matplotlib so a run can save pictures and
+# charts to files: the container has no screen, so nothing that opens a window
+# (turtle, tkinter, plt.show) can work here.
+RUN pip install --no-cache-dir pytest==9.2.0 pillow==13.0.0 matplotlib==3.11.2
 
 ENV HOME=/tmp \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    MPLBACKEND=Agg \
+    MPLCONFIGDIR=/tmp/matplotlib
 
 WORKDIR /workspace
