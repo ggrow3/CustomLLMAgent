@@ -170,18 +170,26 @@ can be continued with `--resume`.
 
 **One click.** Double-click `Start Agent.cmd` in the project folder. It starts Docker Desktop if it
 is not running, starts Ollama if `.env` points at it and it is not answering, starts the UI server,
-and opens the sign-in link in your browser. Keep its window open; closing it stops the agent. If the
-agent is already running, it just opens the browser.
+and opens the sign-in link in your browser. No window stays open: the agent runs in the background,
+and what it prints goes to `data\agent.log`. A problem (Docker missing, the server stopping with an
+error) is shown in a message box. If the agent is already running, it just opens the browser.
 
-For an icon on the Desktop and in the Start Menu:
+To stop it, double-click `Stop Agent.cmd`. It stops the agent only; Docker and the model server are
+left running, and waiting runs are saved.
+
+For icons on the Desktop and in the Start Menu, **Custom LLM Agent** and **Stop Custom LLM Agent**:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/install-shortcut.ps1
 ```
 
-Right-click the **Custom LLM Agent** shortcut and choose **Pin to taskbar** to start it from the
-taskbar. `-Remove` deletes the shortcuts. The launcher takes `-Port` and `-Safety safe|sandboxed`
-(`powershell -File scripts/start.ps1 -Safety safe`).
+Right-click a shortcut and choose **Pin to taskbar** to have it on the taskbar. `-Remove` deletes the
+shortcuts. To watch the output in a window instead, run the launcher yourself; it takes `-Port` and
+`-Safety safe|sandboxed`, and closing its window stops the agent:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/start.ps1 -Safety safe
+```
 
 By hand:
 
