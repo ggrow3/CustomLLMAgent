@@ -112,6 +112,7 @@ def create_app(
     security: Security,
     *,
     health: HealthFn | None = None,
+    start_docker: Callable[[], Awaitable[tuple[bool, str]]] | None = None,
     ui_dist: Path = UI_DIST,
     rebuild_model: bool = True,
     keys: auth.KeyStore | None = None,
@@ -1132,6 +1133,15 @@ def create_app(
         rows = await get_health()
         return {"rows": rows, "blocking": {mode: [r["id"] for r in health_checks.blocking(rows, mode)]
                                            for mode in health_checks.NEEDS}}
+
+    @api.post("/health/docker/start")
+    async def docker_start():
+        """Start Docker Desktop on this machine. Local mode only: the Health page's button."""
+        if remote:
+            # There the app is in a container, and the host's Docker is whoever runs the host's to start.
+            raise fail(403, "Docker is started by whoever runs the host, not through a remote server", guard="deploy")
+        started, detail = await (start_docker or health_checks.start_docker)()
+        return {"started": started, "detail": detail}
 
     def ladder_view() -> list[dict[str, Any]]:
         return [{

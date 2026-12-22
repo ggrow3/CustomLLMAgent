@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 from app.config import ConfigError, Endpoint, Settings
 from app.llm_factory import guarded_http_client
-from app.sandbox import _exec, docker_running
+from app.sandbox import SandboxError, _exec, docker_running
 
 
 def _row(id_: str, name: str, ok: bool, detail: str, fix: str = "") -> dict[str, Any]:
@@ -54,6 +54,29 @@ async def check_docker() -> dict[str, Any]:
     ok = await docker_running()
     return _row("docker", "Docker", ok, "running" if ok else "not running",
                 "Start Docker Desktop. Shell commands only run in the sandbox container.")
+
+
+async def start_docker() -> tuple[bool, str]:
+    """Ask Docker Desktop to start, without waiting for it. (started, what to tell the user)
+
+    This is the one program the server starts on the user's behalf outside a
+    run, and only when the user clicks for it on the Health page. The engine
+    takes up to a minute to come up after this returns; the Docker row says when.
+    """
+    if await docker_running():
+        return False, "Docker is already running."
+    manual = "Start Docker yourself (Docker Desktop, or the Docker service on Linux)."
+    try:
+        code, out = await _exec("docker", "desktop", "start", "--detach", timeout=60)
+    except SandboxError:
+        return False, "Docker is not installed: the `docker` command was not found."
+    except asyncio.TimeoutError:
+        return False, f"Docker Desktop did not answer the start request. {manual}"
+    if code != 0:
+        # No Docker Desktop (a plain engine), or a version without `docker desktop`.
+        last = (out.strip().splitlines() or ["no output"])[-1][:200]
+        return False, f"`docker desktop start` failed: {last}. {manual}"
+    return True, "Docker Desktop is starting. It takes up to a minute to be ready."
 
 
 async def check_image(settings: Settings, docker_ok: bool) -> dict[str, Any]:

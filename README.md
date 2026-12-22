@@ -176,6 +176,9 @@ python -m uv run agent --ui --safety sandboxed # the loosest tier the UI may use
 The server prints a link that signs the browser in. It works once; restart
 the server for a new one. The server listens on 127.0.0.1 only.
 
+- When Docker is not running, the **Health** page has a **Start Docker** button. It asks Docker
+  Desktop to start (`docker desktop start`) and the row turns green when the engine is up, usually
+  within a minute. Local mode only.
 - **New run** starts a Coding or a Research run. **Health** shows what a run depends on,
   and a run cannot start while something it needs is failing.
 - The run view has a **Timeline** with live model output and a **Graph** of
