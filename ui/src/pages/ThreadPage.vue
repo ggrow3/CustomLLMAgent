@@ -14,7 +14,7 @@ import LineageView from '../components/LineageView.vue'
 import SourcesTab from '../components/SourcesTab.vue'
 import Inspector from '../components/Inspector.vue'
 import Timeline from '../components/Timeline.vue'
-import { statusLabel } from '../api'
+import { api, statusLabel, type PathStep } from '../api'
 import { store } from '../store'
 import { current, openThread } from '../thread'
 
@@ -63,7 +63,49 @@ const traces = computed(() => {
       url: pattern.replace('{trace_id}', encodeURIComponent(e.data.trace_id)),
     }))
 })
-const visited = computed(() => view.events.filter((e) => e.type === 'node').map((e) => e.data.name as string))
+// The nodes the run entered, in order, each with the event that records it: one path per prompt.
+// A step's time runs from its node event to the next node, or to where the run stopped or parked:
+// time spent waiting for an approval or an answer is not the step's.
+const paths = computed(() => {
+  const made: PathStep[][] = [[]]
+  let open: PathStep | null = null
+  for (const e of view.events) {
+    if (open && (e.type === 'node' || e.type === 'run_end' || e.type === 'turn')) {
+      open.ms = Math.max(0, Math.round((e.ts - open.since) * 1000))
+      open = null
+    }
+    if (e.type === 'turn') made.push([])
+    else if (e.type === 'node') {
+      open = { name: e.data.name as string, id: e.id, since: e.ts, ms: null }
+      made[made.length - 1].push(open)
+    }
+  }
+  return made
+})
+// A follow-up: a new prompt for a thread that has ended. It runs in this thread.
+const followUp = ref('')
+const sending = ref(false)
+const followError = ref('')
+const earlier = computed(() => (view.detail?.turns ?? []).filter((t) => !t.current))
+async function sendFollowUp(): Promise<void> {
+  const task = followUp.value.trim()
+  if (!task || sending.value) return
+  sending.value = true
+  followError.value = ''
+  try {
+    await api(`/api/threads/${view.id}/follow-up`, 'POST', { task })
+    followUp.value = ''
+    await handle.refresh()
+  } catch (cause) {
+    followError.value = (cause as Error).message
+  } finally {
+    sending.value = false
+  }
+}
+// A step of the graph's trace opens its event in the timeline.
+function openEvent(id: number): void {
+  show('timeline', { event: String(id) })
+}
 </script>
 
 <template>
@@ -76,6 +118,10 @@ const visited = computed(() => view.events.filter((e) => e.type === 'node').map(
     <section class="runview">
       <div class="runhead">
         <div class="task" data-testid="thread-task">{{ view.detail.task }}</div>
+        <div v-if="view.detail.turn > 1" class="muted" data-testid="thread-turn">
+          prompt {{ view.detail.turn }} of {{ view.detail.turn }} on this thread ·
+          <span data-testid="thread-first-task">it began with: {{ view.detail.first_task }}</span>
+        </div>
         <div class="muted">
           <span class="mono">{{ view.id }}</span> · {{ view.detail.mode }} ·
           <span data-testid="run-status">{{ statusLabel(view.detail.status) }}</span>
@@ -115,8 +161,9 @@ const visited = computed(() => view.events.filter((e) => e.type === 'node').map(
         <!-- Research: the run as it fans out. Coding: the compiled graph. -->
         <FanOut v-if="research && graphMounted" v-show="tab === 'graph'" :view="view" @select="filterBranch"
           @node="filterNode" />
-        <GraphView v-else-if="graphMounted" v-show="tab === 'graph'" :active="view.activeNode" :visited="visited"
-          :mode="view.detail.mode" :features="view.detail.metacognition_features" @select="filterNode" />
+        <GraphView v-else-if="graphMounted" v-show="tab === 'graph'" :active="view.activeNode" :paths="paths"
+          :mode="view.detail.mode" :features="view.detail.metacognition_features" @select="filterNode"
+          @event="openEvent" />
         <SourcesTab v-if="research && tab === 'sources'" :view="view" />
         <CheckpointsTab v-if="tab === 'checkpoints'" :handle="handle" />
         <ResearchResult v-if="research && tab === 'result'" :view="view" />
@@ -125,6 +172,25 @@ const visited = computed(() => view.events.filter((e) => e.type === 'node').map(
         <LineageView v-if="tab === 'lineage'" :view="view" />
         <SandboxTab v-if="!research && !writing && tab === 'sandbox'" :view="view" />
       </div>
+      <form v-if="view.detail.can_follow_up && !writing" class="followup" data-testid="follow-up"
+        @submit.prevent="sendFollowUp">
+        <label for="follow-up-input" class="label">Follow up</label>
+        <div class="followup-row">
+          <textarea id="follow-up-input" v-model="followUp" rows="2" data-testid="follow-up-input"
+            :placeholder="research ? 'Ask a follow-up question. The sources already read are kept.'
+              : 'Ask for the next thing. The files and the conversation so far are kept.'"
+            @keydown.ctrl.enter.prevent="sendFollowUp" />
+          <q-btn type="submit" color="primary" unelevated no-caps label="Send" :loading="sending"
+            :disable="sending || !followUp.trim()" data-testid="follow-up-send" />
+        </div>
+        <p class="muted">
+          Runs in this thread with the same safety tier, model mix and metacognition switches. The step limit
+          starts again; the cost cap counts the whole thread. Ctrl+Enter sends.
+        </p>
+        <p v-if="followError" class="state error" style="padding: 0" role="alert" data-testid="follow-up-error">
+          {{ followError }}
+        </p>
+      </form>
     </section>
     <Inspector v-if="store.inspectorOpen" :handle="handle" />
   </template>

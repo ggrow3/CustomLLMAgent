@@ -132,20 +132,59 @@ pre { font-family: var(--mono); font-size: 12.5px; white-space: pre-wrap; overfl
 
 .graph { flex: 1; overflow: auto; padding: 1rem; display: flex; flex-direction: column; align-items: center;
   gap: 1rem; }
-.graph-drawing { width: 100%; display: flex; justify-content: center; }
-.graph svg { max-width: 100%; height: auto; }
-.graph .node rect, .graph .node polygon, .graph .node path { fill: var(--panel) !important;
-  stroke: var(--muted) !important; }
-.graph .node .nodeLabel, .graph .node span, .graph .node p { color: var(--fg) !important; }
-.graph .flowchart-link { stroke: var(--muted) !important; }
-.graph .edgeLabel, .graph .edgeLabel p, .graph .edgeLabel span { background: var(--ground) !important;
-  color: var(--muted) !important; }
-.graph .node.active rect, .graph .node.active polygon, .graph .node.active path {
-  fill: var(--accent) !important; stroke: var(--accent) !important; }
-.graph .node.active .nodeLabel, .graph .node.active span, .graph .node.active p {
-  color: var(--accent-fg) !important; font-weight: 650; }
-.graph .node.visited rect, .graph .node.visited polygon, .graph .node.visited path {
-  stroke: var(--accent) !important; stroke-width: 2px !important; }
+/* The run's graph: nodes that can be dragged, with the run traced on them. */
+.graph-bar { width: 100%; display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center;
+  justify-content: space-between; }
+.trace { display: flex; flex-wrap: wrap; gap: 0.3rem; align-items: center; min-width: 0; flex: 1; }
+.trace .label { margin-right: 0.3rem; }
+.trace-arrow { color: var(--muted); }
+.trace-step { font: inherit; font-size: 0.82rem; padding: 0.1rem 0.5rem; border: 1px solid var(--line);
+  border-radius: 999px; background: var(--panel); color: var(--fg); cursor: pointer; }
+.trace-step:hover { border-color: var(--accent); }
+.trace-step:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.trace-step.running, .trace-step.lit { background: var(--accent); border-color: var(--accent);
+  color: var(--accent-fg); font-weight: 600; }
+.trace-step.ahead { opacity: 0.45; }
+.graph-tools { display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; }
+.graph-hint { width: 100%; margin: 0; font-size: 0.82rem; }
+.graph-flow { width: 100%; height: 42rem; min-height: 42rem; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--ground); }
+.graph-flow .vue-flow__handle { opacity: 0; pointer-events: none; }
+.gnode { position: relative; min-width: 150px; min-height: 44px; padding: 0.45rem 0.9rem; display: flex;
+  flex-direction: column; align-items: center; justify-content: center; border: 1px solid var(--muted);
+  border-radius: 8px; background: var(--panel); color: var(--fg); font-weight: 600; cursor: grab;
+  white-space: nowrap; }
+.gnode:active { cursor: grabbing; }
+.gnode:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.gnode.visited { border-color: var(--accent); border-width: 2px; }
+.gnode.meta-added { border-style: dashed; border-width: 2px; }
+.gnode.active { background: var(--accent); border-color: var(--accent); color: var(--accent-fg);
+  animation: gnode-pulse 1.4s ease-in-out infinite; }
+.gterminal { min-width: 90px; min-height: 36px; padding: 0.35rem 0.9rem; display: grid; place-items: center; border: 1px solid var(--line);
+  border-radius: 999px; background: var(--panel); color: var(--muted); cursor: grab; }
+.gnode-state { font-weight: 500; font-size: 0.72rem; opacity: 0.9; }
+.gnode-order { position: absolute; top: -0.6rem; left: -0.6rem; min-width: 1.35rem; height: 1.35rem;
+  padding: 0 0.3rem; display: grid; place-items: center; border-radius: 999px; background: var(--fg);
+  color: var(--ground); font-size: 0.72rem; font-weight: 700; }
+@keyframes gnode-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 55%, transparent); }
+  50% { box-shadow: 0 0 0 9px color-mix(in srgb, var(--accent) 0%, transparent); }
+}
+.graph-flow .vue-flow__edge-path { stroke: var(--muted); }
+.graph-flow .vue-flow__edge.not-taken .vue-flow__edge-path { opacity: 0.35; }
+.graph-flow .vue-flow__edge.conditional.not-taken .vue-flow__edge-path { stroke-dasharray: 4 4; }
+.graph-flow .vue-flow__edge.taken .vue-flow__edge-path { stroke: var(--accent); stroke-width: 2.5; }
+.graph-flow .vue-flow__edge.animated .vue-flow__edge-path { stroke-width: 3; }
+.graph-flow .vue-flow__edge-text { fill: var(--fg); font-size: 11px; }
+.graph-flow .vue-flow__edge-textbg { fill: var(--ground); }
+.papers { display: grid; gap: 0.25rem; margin-top: 0.4rem; font-size: 0.8rem; }
+.papers-title { font-weight: 600; color: var(--muted); font-size: 0.75rem; }
+.paper a { overflow-wrap: anywhere; }
+.paper .muted { display: block; }
+@media (prefers-reduced-motion: reduce) {
+  .gnode.active { animation: none; box-shadow: 0 0 0 3px var(--accent); outline: 2px solid var(--ground); }
+  .graph-flow .vue-flow__edge.animated .vue-flow__edge-path { animation: none; }
+}
 
 .form { display: grid; gap: 1.1rem; margin-top: 1.2rem; }
 .field { display: grid; gap: 0.35rem; }
@@ -446,8 +485,6 @@ td.delta-worse { color: var(--bad); }
 .retro p { margin: 0 0 0.5rem; }
 
 /* The Graph tab: what metacognition adds, and where it comes from. */
-.graph .node.meta-added rect, .graph .node.meta-added polygon, .graph .node.meta-added path {
-  stroke-dasharray: 6 4 !important; stroke-width: 2px !important; }
 .graph-meta { width: 100%; max-width: 1100px; border-top: 1px solid var(--line); padding-top: 0.75rem; }
 .graph-meta-head { display: flex; flex-wrap: wrap; gap: 1rem; align-items: center; justify-content: space-between; }
 .graph-meta-head h2 { margin: 0; font-size: 1rem; }
@@ -463,3 +500,17 @@ td.delta-worse { color: var(--bad); }
 .graph-meta-source { font-size: 0.78rem; overflow-wrap: anywhere; }
 @media (max-width: 900px) { .graph-meta-row { grid-template-columns: 1fr; gap: 0.2rem; }
   .graph-meta-row.head { display: none; } }
+.meta-research { display: block; margin-top: 0.1rem; }
+.followup { border-top: 1px solid var(--line); padding: 0.6rem 1rem 0.5rem; display: grid; gap: 0.35rem; background: var(--panel); }
+.followup-row { display: flex; gap: 0.5rem; align-items: flex-end; }
+.followup textarea { flex: 1; min-width: 0; font: inherit; padding: 0.45rem 0.6rem; border: 1px solid var(--line);
+  border-radius: 6px; background: var(--ground); color: var(--fg); resize: vertical; }
+.followup textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.followup p { margin: 0; font-size: 0.8rem; }
+.ev.turn { border-top: 2px solid var(--accent); margin-top: 0.6rem; background: color-mix(in srgb, var(--accent) 8%, transparent); }
+.ev.turn .body > div:first-child { font-weight: 650; white-space: pre-wrap; overflow-wrap: anywhere; }
+.retro ol { margin: 0.3rem 0 0; padding-left: 1.3rem; display: grid; gap: 0.5rem; }
+.trace-turn { font: inherit; font-size: 0.82rem; padding: 0.1rem 0.3rem; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--panel); color: var(--fg); }
+.trace-time { margin-left: 0.35rem; font-size: 0.72rem; opacity: 0.75; font-variant-numeric: tabular-nums; }
+.gnode-time { font-weight: 500; font-size: 0.72rem; opacity: 0.85; font-variant-numeric: tabular-nums; }

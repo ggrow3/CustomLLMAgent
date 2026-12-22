@@ -628,10 +628,10 @@ async def test_ui_graph_marks_metacognition_and_redraws_without_it(tmp_path):
         await view.wait_status(thread_id, "done")
         await page.goto(f"{view.base}/threads/{thread_id}?tab=graph")
         graph = page.get_by_test_id("graph-svg")
-        await expect(graph.locator('g.node[data-node="Monitor"]')).to_have_class(ADDED)
-        await expect(graph.locator('g.node[data-node="Reflect"]')).to_have_class(ADDED)
-        await expect(graph.locator("g.node.meta-added")).to_have_count(2)
-        await expect(graph.locator('g.node[data-node="Execute"]')).not_to_have_class(
+        await expect(graph.locator('.gnode[data-node="Monitor"]')).to_have_class(ADDED)
+        await expect(graph.locator('.gnode[data-node="Reflect"]')).to_have_class(ADDED)
+        await expect(graph.locator(".gnode.meta-added")).to_have_count(2)
+        await expect(graph.locator('.gnode[data-node="Execute"]')).not_to_have_class(
             ADDED)
 
         rows = page.get_by_test_id("graph-meta-feature")
@@ -656,16 +656,16 @@ async def test_ui_graph_marks_metacognition_and_redraws_without_it(tmp_path):
         await page.get_by_test_id("graph-meta-toggle").click()
         await expect(graph).to_have_attribute("data-metacognition", "off")
         await expect(page.get_by_test_id("graph-meta-removed")).to_have_text("Monitor")
-        await expect(graph.locator('g.node[data-node="Monitor"]')).to_have_count(0)
-        await expect(graph.locator('g.node[data-node="Execute"]')).to_have_count(1)
+        await expect(graph.locator('.gnode[data-node="Monitor"]')).to_have_count(0)
+        await expect(graph.locator('.gnode[data-node="Execute"]')).to_have_count(1)
         await expect(rows).to_have_count(9)  # the table stays: it is how to get here
         assert await page.evaluate("() => window.__graphRenders") == 2
         await view.shot("extras", "graph-without-metacognition")
 
         await page.get_by_test_id("graph-meta-toggle").click()
-        await expect(graph.locator('g.node[data-node="Monitor"]')).to_have_count(1)
+        await expect(graph.locator('.gnode[data-node="Monitor"]')).to_have_count(1)
         # A node still filters the timeline.
-        await graph.locator('g.node[data-node="Plan"]').click()
+        await graph.locator('.gnode[data-node="Plan"]').click()
         await page.wait_for_url("**node=Plan*")
 
 

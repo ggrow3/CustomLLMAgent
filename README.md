@@ -111,6 +111,38 @@ python -m uv run agent --thread-id <id> --resume
 thread and its workspace files back to one; `--resume` then continues from
 there. What a rewind does not undo is listed under "Limits" below.
 
+#### Following up on a run that has ended
+
+A run that has ended takes a new prompt in the same thread, like the next
+message of a chat:
+
+```powershell
+python -m uv run agent --thread-id <id> --follow-up "now add a multiply function"
+```
+
+In the UI it is the "Follow up" box under a run that has ended, and over the
+API it is `POST /api/v1/threads/<id>/follow-up` with `{"task": "..."}` (scope
+`run`).
+
+- **Kept:** the workspace files, each model's conversation so far, the safety
+  tier, the content policy, the model mix, the metacognition switches, and the
+  thread's taint. In research, the sources read and the claims that held are
+  kept too, and the report is written again from all of them.
+- **Started again:** the plan, the result, the self-assessments, and the
+  counters behind `MAX_STEPS`, `MAX_REPLANS` and `MAX_TOOL_RETRIES`, which count
+  from the new prompt. `MAX_COST_USD` is not started again: it counts what the
+  whole thread has spent.
+- The new prompt reaches each model as a message of its own after its earlier
+  conversation. The system prompt at index 0 does not change.
+- The timeline shows a divider for each follow-up, the Graph tab traces the
+  current prompt (earlier ones can be chosen), and the Result tab lists the
+  earlier prompts with what each ended with. Checkpoints go back across
+  prompts: a rewind to one from before a follow-up puts the files and the
+  thread back to then.
+- A run that is paused, stopped or waiting for an approval has not ended: use
+  `--resume` or the approval panel. A Writing thread goes on by revising its
+  draft, so a follow-up there is the note of the next revision.
+
 ### 5. Qualify and swap models from the UI
 
 ```powershell
@@ -334,6 +366,30 @@ how to switch it off. The "Draw it with metacognition" switch redraws the
 graph as a server started with `--metacognition off` builds it, without the
 Monitor. `GET /graph?metacognition=off` returns that drawing, and the table
 is in the `metacognition` field of `GET /graph`.
+
+The graph can be rearranged and it shows the run as it goes:
+
+- **Drag a node** to move it. The layout is remembered in the browser, per
+  mode; "Reset layout" puts it back. "Fit" and the zoom buttons change the view.
+- **The running node** pulses and says "running", and the line the run came in
+  by moves. With reduced motion set in the system, nothing moves and the node
+  is still marked.
+- **The path so far** is a row of steps above the graph; a step opens its event
+  in the timeline. On the graph, a number on a node is the order it was first
+  reached in, "ran 3 times" counts repeats, a solid line is a path the run
+  took and a faint one a path it did not.
+- **Time per step:** each step in the row and each node shows how long it ran
+  (a node visited more than once shows its visits together), with the total
+  beside "Path so far". A step still running counts up. Time spent waiting
+  for an approval or an answer is not counted. The times are the server's
+  record of the events, not when the page received them.
+- **Replay** walks the path one step at a time, with Pause and Stop.
+
+The table also lists **related research** for each feature: the published
+work the idea is closest to, linked to the paper's own page (arXiv or the
+publisher's DOI). The same links are under each switch on the New run form
+and in `research` in `GET /metacognition`. The files-used feature has none: it
+is bookkeeping.
 
 What to expect from the extras:
 

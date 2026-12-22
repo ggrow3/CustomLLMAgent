@@ -164,6 +164,12 @@ class AgentState(TypedDict, total=False):
     # Incremented by rewind, so that a replayed step reports its events again.
     epoch: int
 
+    # Follow-ups: a new prompt on a thread that has ended. `turn` counts the
+    # prompts; `turns` keeps what each earlier one asked and how it ended.
+    turn: int
+    turns: list[dict[str, Any]]
+    round_base: int  # research: the rounds that earlier prompts used
+
     # Metacognition (`metacognition.md`). All of it stays empty with
     # --metacognition off.
     plan_assessment: dict[str, Any] | None  # confidence, assumptions, unknowns
@@ -217,6 +223,36 @@ class AgentState(TypedDict, total=False):
     user_input: dict[str, Any] | None  # the user's edit and note, on their way to the writer
 
 
+# What a follow-up counts again from zero: the limits are per prompt. The cost
+# cap is not here: it counts what the whole thread has spent.
+TURN_COUNTERS = ("step_count", "tool_retries", "replans", "reroutes", "escalations", "verify_failures",
+                 "questions_asked", "workspace_changes", "revisions")
+
+
+def follow_up_state(values: dict[str, Any], task: str, snapshot_sha: str | None) -> AgentState:
+    """What a follow-up prompt puts into a thread that has ended.
+
+    Kept: the histories (so each agent remembers the conversation), the taint,
+    the files, the ladder positions, and for research the sources and claims.
+    Started again: the plan, the result, the assessments and the counters,
+    which have reducers that add, so each is given back as a negative delta.
+    A new epoch, so the steps of this prompt report their events again.
+    """
+    turn = values.get("turn") or 1
+    done = {"turn": turn, "task": values.get("task"), "status": values.get("status"),
+            "result": values.get("result"), "steps": values.get("step_count", 0)}
+    counters: dict[str, Any] = {name: -(values.get(name) or 0) for name in TURN_COUNTERS}
+    return AgentState(  # type: ignore[typeddict-item]
+        task=task, status="running", result="", plan=[], turn=turn + 1,
+        turns=[*(values.get("turns") or []), done], epoch=(values.get("epoch") or 0) + 1,
+        snapshot_sha=snapshot_sha, round_base=values.get("research_round") or 0, queries=[], gaps=[],
+        report_body=None, plan_assessment=None, result_assessment=None, monitor_decision=None,
+        expectations=None, ledger=None, retrospective=None, plan_check=None, replan_findings=None,
+        context_note=None, question=None, pending_call=None, approval_results=None, verify_feedback=None,
+        refusal_pending=None, accepted_reply=None, resume_role=None, **counters,
+    )
+
+
 def initial_state(task: str, mode: str = "coding", snapshot_sha: str | None = None, *,
                   style: str | None = None, from_thread: str | None = None, mix: str | None = None) -> AgentState:
     return AgentState(
@@ -241,6 +277,9 @@ def initial_state(task: str, mode: str = "coding", snapshot_sha: str | None = No
         verify_feedback=None,
         verify_failures=0,
         epoch=0,
+        turn=1,
+        turns=[],
+        round_base=0,
         plan_assessment=None,
         result_assessment=None,
         monitor_decision=None,

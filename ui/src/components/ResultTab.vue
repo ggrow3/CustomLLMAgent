@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { api, apiDataUrl, type DiffFile } from '../api'
+import { api, apiDataUrl, statusLabel, type DiffFile } from '../api'
 import DiffView from './DiffView.vue'
 import type { ThreadView } from '../thread'
 
 // Coding result: one combined diff of everything the run changed.
 const props = defineProps<{ view: ThreadView }>()
+// The prompts before the current one, on a thread that has had follow-ups.
+const earlier = computed(() => (props.view.detail?.turns ?? []).filter((t) => !t.current))
 const router = useRouter()
 const files = ref<DiffFile[]>([])
 const state = ref<'loading' | 'ready' | 'error'>('loading')
@@ -89,6 +91,17 @@ function scrollTo(path: string): void {
       <p>The result could not be loaded: {{ error }}</p>
       <q-btn outline no-caps dense label="Retry" @click="load" />
     </div>
+    <section v-if="state === 'ready' && earlier.length" class="retro" aria-label="Earlier prompts"
+      data-testid="result-turns">
+      <h2>Earlier prompts on this thread</h2>
+      <p class="muted">The files below are everything the thread has changed, across all its prompts.</p>
+      <ol>
+        <li v-for="turn in earlier" :key="turn.turn" data-testid="result-turn">
+          <b>{{ turn.task }}</b> <span class="muted">· {{ statusLabel(turn.status) }}</span>
+          <pre v-if="turn.result">{{ turn.result }}</pre>
+        </li>
+      </ol>
+    </section>
     <section v-if="state === 'ready' && view.detail?.retrospective" class="retro" aria-label="Retrospective"
       data-testid="result-retrospective">
       <h2>Retrospective</h2>

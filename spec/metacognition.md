@@ -116,3 +116,23 @@ result or a page. It is shown with the result and is not stored as memory.
 **sources.** The files a run read, searched or changed, with a count of each
 and the event where each was first used, built from the run's `tool_call`
 events.
+
+### Related research
+
+G1 to G6 cite no source. The list below is the published work each feature's
+idea is closest to, so a reader can follow it up. It is kept in
+`app/metacognition.py` (`RESEARCH`) and shown next to each feature.
+
+- assess, confidence: Kadavath and others 2022, "Language Models (Mostly) Know
+  What They Know"; Xiong and others 2023, "Can LLMs Express Their
+  Uncertainty?"; Guo and others 2017, "On Calibration of Modern Neural
+  Networks".
+- monitor: Flavell 1979, "Metacognition and cognitive monitoring"; Nelson and
+  Narens 1990, "Metamemory: A Theoretical Framework and New Findings"
+  (monitoring and control as two levels).
+- critic: Madaan and others 2023, "Self-Refine".
+- lessons, retrospective: Shinn and others 2023, "Reflexion".
+- predict: Rao and Ballard 1999, "Predictive coding in the visual cortex".
+- ledger: Fourney and others 2024, "Magentic-One" (its ledger of facts and
+  guesses).
+- sources: none. It is bookkeeping.

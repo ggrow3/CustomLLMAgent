@@ -254,6 +254,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--thread-id")
     parser.add_argument("--user-id", default="local")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--follow-up", action="store_true",
+                        help="send the prompt to --thread-id, which has ended: it continues in the same "
+                             "thread, with its files, tier and switches")
     parser.add_argument("--workspace", help="work in this existing directory (one thread at a time)")
     parser.add_argument("--rewind", metavar="CHECKPOINT_ID",
                         help="put --thread-id back to a checkpoint, files included")
@@ -401,6 +404,7 @@ async def run_cli(
                 thread_id,
                 task=args.task,
                 resume=args.resume,
+                follow_up=args.follow_up,
                 approver=approver_inner,
                 workspace=Path(args.workspace) if args.workspace else None,
                 mode=args.mode,

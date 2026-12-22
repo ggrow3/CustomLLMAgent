@@ -158,6 +158,11 @@ export interface ThreadDetail extends ThreadSummary {
   ledger: LedgerEntry[] | null
   expectations: ExpectationTally | null
   retrospective: string | null
+  // Follow-ups: the prompts this thread has been given, the current one last.
+  turn: number
+  turns: ThreadTurn[]
+  first_task: string
+  can_follow_up: boolean
   result_assessment: Assessment | null
   parent: string | null
   steps: number
@@ -284,7 +289,17 @@ export interface MetaFeature {
   group: 'level' | 'extra' // level: the server's level switches it; extra: off until a run asks
   requires: string[] // features that must be on for this one to work
   source: { spec: string; code: string[] } // where it comes from in the repository
+  research: Paper[] // published work the idea is closest to
 }
+// One step of a run's path: the node entered, its event, when, and how long it ran (null: still running).
+export interface PathStep { name: string; id: number; since: number; ms: number | null }
+export function formatTook(ms: number): string {
+  if (ms < 1000) return `${Math.round(ms)} ms`
+  if (ms < 60000) return `${(ms / 1000).toFixed(1)} s`
+  return `${Math.floor(ms / 60000)} min ${Math.round((ms % 60000) / 1000)} s`
+}
+export interface ThreadTurn { turn: number; task: string; status: string; result?: string; steps?: number; current?: boolean }
+export interface Paper { title: string; authors: string; year: number; url: string }
 
 // One assumption or unknown of the plan, followed through the run.
 export interface LedgerEntry {

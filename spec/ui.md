@@ -145,9 +145,15 @@ Each item appears in the phase that introduces its feature.
 ## U11. Graph and structure views
 
 - **Static graph:** generated from the compiled graph with `get_graph()`,
-  never hand-drawn. Rendered once with Mermaid.js (`securityLevel: 'strict'`).
-  The active node is highlighted by toggling CSS classes on the rendered
-  nodes, not by re-rendering. Clicking a node filters the timeline to it.
+  never hand-drawn. Laid out once with Mermaid.js (`securityLevel: 'strict'`);
+  the nodes are then drawn with Vue Flow at those positions so they can be
+  dragged (positions kept in the browser, with a reset). The active node is
+  highlighted by toggling CSS classes on the drawn nodes, not by laying the
+  graph out again. Clicking a node filters the timeline to it. The path the
+  run has taken is shown on the graph (order, repeats, edges taken) and as a
+  row of steps, each with how long it ran, and can be replayed; motion stops
+  under `prefers-reduced-motion`. A thread with follow-ups shows one path per
+  prompt.
 - **Dynamic views** that are not part of the compiled graph (live research
   fan-out branches, the fork tree, thread lineage) use Vue Flow
   (`@vue-flow/core`). Confirm the package and pin it before use.

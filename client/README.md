@@ -33,5 +33,10 @@ where each comes from in the repository. For a run started with
 `metacognition={"sources": True}`, `await agent.files_used(thread_id)` lists
 the workspace files it read, searched or changed.
 
+`await agent.follow_up(thread_id, "now add a multiply function")` sends a new
+prompt to a run that has ended. It continues in the same thread, with the
+files and the conversation it has; `thread(thread_id)["turn"]` counts the
+prompts.
+
 The full list of routes is the OpenAPI schema: `await agent.openapi()`, or
 `GET /api/v1/openapi.json`.

@@ -68,21 +68,22 @@ async def test_p03_d05_graph_nodes_highlight_in_order_and_the_graph_is_rendered_
         thread_id = await view.start_run()
         await page.goto(f"{view.base}/threads/{thread_id}?tab=graph")
         graph = page.get_by_test_id("graph-svg")
-        await expect(graph.locator("g.node.active")).to_have_attribute("data-node", "Execute")
+        await expect(graph.locator(".gnode.active")).to_have_attribute("data-node", "Execute")
         # The nodes come from the compiled graph.
-        drawn = set(await graph.locator("g.node[data-node]").evaluate_all("els => els.map(e => e.dataset.node)"))
+        drawn = set(await graph.locator(".gnode[data-node]").evaluate_all("els => els.map(e => e.dataset.node)"))
         compiled = {n for n in view.h.graph.get_graph().nodes if not n.startswith("__")}
         assert drawn == compiled and {"RecallMemory", "Plan", "Execute", "ApprovalGate", "TestAndVerify", "Reflect"} <= drawn
-        assert await graph.locator("g.node.visited").evaluate_all("els => els.map(e => e.dataset.node)") == [
-            "RecallMemory", "Plan", "Execute"]
+        assert set(await graph.locator(".gnode.visited").evaluate_all("els => els.map(e => e.dataset.node)")) == {
+            "RecallMemory", "Plan", "Execute"}
+        assert await page.get_by_test_id("trace-name").all_inner_texts() == ["RecallMemory", "Plan", "Execute"]
 
         await page.evaluate(
             """() => {
                 const host = document.querySelector('[data-testid="graph-svg"]')
-                window.__svg = host.querySelector('svg')
+                window.__svg = host.querySelector('.vue-flow')
                 window.__seen = []
                 new MutationObserver(() => {
-                    const active = host.querySelector('g.node.active')
+                    const active = host.querySelector('.gnode.active')
                     const name = active ? active.dataset.node : null
                     if (name !== window.__seen[window.__seen.length - 1]) window.__seen.push(name)
                 }).observe(host, {subtree: true, attributes: true, attributeFilter: ['class']})
@@ -90,7 +91,7 @@ async def test_p03_d05_graph_nodes_highlight_in_order_and_the_graph_is_rendered_
         )
         gate.set()
         await view.wait_status(thread_id, "done")
-        await expect(graph.locator("g.node.active")).to_have_count(0)  # the run ended
+        await expect(graph.locator(".gnode.active")).to_have_count(0)  # the run ended
 
         order = await node_names(view, thread_id)
         assert order[:3] == ["RecallMemory", "Plan", "Execute"] and order[-1] == "Reflect"
@@ -105,7 +106,7 @@ async def test_p03_d05_graph_nodes_highlight_in_order_and_the_graph_is_rendered_
         await expect(page.get_by_test_id("timeline")).to_be_hidden()
         assert await page.evaluate("() => window.__graphRenders") == 1
         assert await page.evaluate(
-            "() => document.querySelector('[data-testid=\"graph-svg\"] svg') === window.__svg") is True
+            "() => document.querySelector('[data-testid=\"graph-svg\"] .vue-flow') === window.__svg") is True
 
 
 async def test_p03_d06_model_text_appears_before_the_call_completes_and_final_text_equals_deltas(tmp_path):

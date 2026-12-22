@@ -312,7 +312,7 @@ async def test_p04_d05_timeline_filters_by_type_node_and_text_live_in_the_url_an
 
         # Clicking a node in the graph filters the timeline to that node.
         await page.goto(f"{view.base}/threads/{thread_id}?tab=graph")
-        await page.locator('[data-testid="graph-svg"] g.node[data-node="Plan"]').click()
+        await page.locator('[data-testid="graph-svg"] .gnode[data-node="Plan"]').click()
         await expect(page.get_by_test_id("timeline")).to_be_visible()
         want = [e.id for e in events if nodes[e.id] == "Plan"]
         await expect(page.locator(EVENT)).to_have_count(len(want))

@@ -29,7 +29,7 @@ from app.redact import scrub_text
 from app.graphs.coding import RUN_MIXES, Runtime, validate_decisions
 from app.snapshots import snapshot as take_snapshot
 from app.telemetry import run_span
-from app.state import initial_state
+from app.state import follow_up_state, initial_state
 from app.workspace import validate_id
 
 # An approver receives the pending calls and returns a decision per call, or
@@ -188,8 +188,12 @@ async def run_thread(
     mix: str | None = None,
     user_id: str | None = None,
     metacognition: dict[str, bool] | None = None,
+    follow_up: bool = False,
 ) -> dict[str, Any]:
     """Start or resume a thread and drive it until it ends or parks.
+
+    `follow_up`: `task` is a new prompt for a thread that has ended. It runs
+    in the same thread, with the files, tier, mix and switches it has.
 
     `metacognition`: the features a new run switches on or off, over the
     defaults of the server's level (`app.metacognition.resolve`). None: the
@@ -207,9 +211,23 @@ async def run_thread(
         return await _run_thread(
             runtime, graph, thread_id, task=task, resume=resume, approver=approver, workspace=workspace,
             safety=safety, content_policy=content_policy, pause_requested=pause_requested, mode=mode,
-            style=style, from_thread=from_thread, mix=mix, user_id=user_id, metacognition=metacognition)
+            style=style, from_thread=from_thread, mix=mix, user_id=user_id, metacognition=metacognition,
+            follow_up=follow_up)
     finally:
         RUN_MIXES.reset(pinned)
+
+
+def check_follow_up(snapshot: Any, task: str | None, thread_id: str) -> str:
+    """Refuse a follow-up that could not start, before anything is recorded. Returns the thread's mode."""
+    values = snapshot.values
+    if not values:
+        raise UsageError(f"no thread {thread_id!r} to follow up")
+    if snapshot.next:
+        raise UsageError(f"thread {thread_id!r} has not ended (status {values.get('status')!r}); "
+                         "a follow-up is sent after the run has ended")
+    if not (task or "").strip():
+        raise UsageError("a follow-up needs a prompt")
+    return values.get("mode") or "coding"
 
 
 def check_metacognition(runtime: Runtime, asked: Any) -> dict[str, bool] | None:
@@ -240,13 +258,45 @@ async def _run_thread(
     mix: str | None,
     user_id: str | None = None,
     metacognition: dict[str, bool] | None = None,
+    follow_up: bool = False,
 ) -> dict[str, Any]:
     validate_id(thread_id, "thread id")
     config = thread_config(thread_id)
     snapshot = await graph.aget_state(config)
     exists = bool(snapshot.values)
 
-    if resume:
+    if follow_up:
+        if resume:
+            raise UsageError("--follow-up sends a new prompt; --resume continues the one that is paused")
+        thread_mode = check_follow_up(snapshot, task, thread_id)
+        if workspace is not None:
+            raise UsageError("--workspace is set when a thread starts and cannot be changed")
+        asked = (task or "").strip()
+        info = await runtime.threads.get(thread_id)
+        runtime.load_thread(info)
+        runtime.mix(runtime.mix_of(thread_id))  # the thread's mix must still pass every guard
+        if runtime.mcp is not None:
+            runtime.mcp.require(thread_mode)
+        if info is not None and info.control:
+            await _control(runtime, thread_id, None, "resumed")
+        if thread_mode == "writing":
+            # A Writing thread goes on by revising its draft: the prompt is the note.
+            await prepare_revision(runtime, graph, thread_id, None, asked)
+            snapshot = await graph.aget_state(config)
+            graph_input: Any = None
+            resume = True
+        else:
+            turn = (snapshot.values.get("turn") or 1) + 1
+            # Rewind can go back to the files as they were before this prompt.
+            baseline = await asyncio.to_thread(
+                take_snapshot, runtime.settings.data_dir, thread_id,
+                runtime.paths(thread_id).workspace, message=f"turn {turn}",
+            )
+            graph_input = follow_up_state(snapshot.values, asked, baseline)
+            await runtime.bus.emit(thread_id, "turn", {
+                "turn": turn, "task": asked,
+                **({"first_round": graph_input["round_base"] + 1} if thread_mode == "research" else {})})
+    elif resume:
         if not exists:
             raise UsageError(f"no thread {thread_id!r} to resume")
         if not snapshot.next:
@@ -256,7 +306,7 @@ async def _run_thread(
             )
         if workspace is not None:
             raise UsageError("--workspace is set when a thread starts and cannot be changed")
-        graph_input: Any = None
+        graph_input = None
         info = await runtime.threads.get(thread_id)
         runtime.load_thread(info)
         runtime.mix(runtime.mix_of(thread_id))  # the thread's mix must still pass every guard
@@ -459,6 +509,16 @@ class RunManager:
         self._spawn(thread_id, task=task, safety=safety, content_policy=content_policy, mode=mode,
                     style=style, from_thread=from_thread, mix=mix, user_id=user_id,
                     metacognition=metacognition, approver=self._approver(thread_id))
+
+    async def follow_up(self, thread_id: str, task: str) -> None:
+        """Send a new prompt to a thread that has ended. It runs in the same thread."""
+        if self.active(thread_id):
+            raise UsageError("the thread is still running; a follow-up is sent after it has ended")
+        mode = check_follow_up(await self.graph.aget_state(thread_config(thread_id)), task, thread_id)
+        if mode == "writing":
+            await self.revise(thread_id, None, task)  # refused here when there is nothing to revise
+            return
+        self._spawn(thread_id, task=task, follow_up=True, approver=self._approver(thread_id))
 
     async def revise(self, thread_id: str, content: str | None, note: str | None) -> None:
         """Start the next revision of a Writing thread from the user's edit and note."""

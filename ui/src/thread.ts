@@ -27,7 +27,7 @@ const REFRESH_ON = new Set([
   'monitor', 'ask_human', 'human_answer', 'reroute',
   'branch_start', 'branch_end', 'source', 'verify', 'round', 'report',
   'recall', 'handoff', 'draft', 'critique', 'saved', 'outline',
-  'rotation', 'escalation',
+  'rotation', 'escalation', 'turn',
 ])
 
 export function emptyCost(): Cost {
@@ -57,10 +57,26 @@ export function openThread(id: string) {
   let retry: number | undefined
   let refreshTimer: number | undefined
 
+  // The stream carries no times. An event is stamped as it arrives, and given the time the
+  // server recorded for it at the next refresh, so step durations are the server's.
+  let stampedTo = 0
+  async function stamp(): Promise<void> {
+    const upTo = view.lastId
+    if (upTo <= stampedTo) return
+    const got = await api<{ events: AgentEvent[] }>(`/api/threads/${id}/events?after=${stampedTo}`)
+    const recorded = new Map(got.events.map((e) => [e.id, e.ts]))
+    for (const event of view.events) {
+      const ts = recorded.get(event.id)
+      if (ts !== undefined) event.ts = ts
+    }
+    stampedTo = Math.max(stampedTo, upTo)
+  }
+
   async function refresh(): Promise<void> {
     try {
       view.detail = await api<ThreadDetail>(`/api/threads/${id}`)
       view.error = ''
+      await stamp()
     } catch (error) {
       view.error = (error as Error).message
     } finally {
@@ -99,7 +115,7 @@ export function openThread(id: string) {
     }
     if (!eventId || eventId <= view.lastId) return // a duplicate after a reconnect
     view.lastId = eventId
-    view.events.push({ id: eventId, type, ts: 0, data })
+    view.events.push({ id: eventId, type, ts: Date.now() / 1000, data })
     if (type === 'model_call') {
       if (view.liveCall === data.call) view.liveCall = null
       delete view.live[data.call]
@@ -134,7 +150,7 @@ export function openThread(id: string) {
     'branch_start', 'branch_end', 'search', 'source', 'verify', 'round', 'report',
     'recall', 'handoff', 'memory', 'lesson', 'outline', 'draft', 'critique', 'saved',
     'backoff', 'rotation', 'escalation', 'blocked', 'critic', 'compaction',
-    'expectation', 'ledger', 'retrospective',
+    'expectation', 'ledger', 'retrospective', 'turn',
   ]
 
   function connect(): void {

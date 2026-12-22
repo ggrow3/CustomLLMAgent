@@ -93,6 +93,8 @@ function title(event: AgentEvent): string {
       return d.why === 'plan' ? `Ledger opened: ${(d.entries ?? []).length} entry(ies)` : 'Ledger updated'
     case 'retrospective':
       return 'Retrospective written'
+    case 'turn':
+      return `Follow-up ${d.turn}: ${d.task}`
     case 'critic':
       return `Critic: ${d.verdict} · ${(d.calls ?? []).map((c: any) => c.tool).join(', ')}`
     case 'coverage':
@@ -209,7 +211,7 @@ const LABELS: Record<string, string> = {
   recall: 'memory', handoff: 'handoff', memory: 'memory', lesson: 'lesson', outline: 'outline', draft: 'draft',
   critique: 'critique', saved: 'draft',
   backoff: 'rate limit', rotation: 'rotation', escalation: 'escalation', blocked: 'blocked', critic: 'critic',
-  compaction: 'summary', expectation: 'expect', ledger: 'ledger', retrospective: 'review',
+  compaction: 'summary', expectation: 'expect', ledger: 'ledger', retrospective: 'review', turn: 'prompt',
 }
 
 // --- filters, kept in the URL ---------------------------------------------
@@ -337,7 +339,7 @@ onMounted(() => (selected.value ? reveal() : jump()))
           {{ LABELS[event.type] ?? event.type }}
         </div>
         <div class="body">
-          <div>{{ title(event) }}</div>
+          <div :data-testid="event.type === 'turn' ? 'turn-divider' : undefined">{{ title(event) }}</div>
           <div v-if="sub(event)" class="sub">{{ sub(event) }}</div>
           <pre v-if="body(event)" class="text" data-testid="event-text">{{ body(event) }}</pre>
         </div>

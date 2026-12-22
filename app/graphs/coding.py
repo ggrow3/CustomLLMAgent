@@ -430,9 +430,15 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
         # A replan: the planner sees its earlier plan and what the monitor found.
         findings = state.get("replan_findings")
         prompt, earlier = state["task"], None
+        # A follow-up: the planner keeps its conversation and is told what is new.
+        follow = (state.get("turn") or 1) > 1 and not findings
         if findings:
             prompt = meta.replan_prompt(state["task"], state.get("plan") or [], findings)
             earlier = unpack_history((state.get("histories") or {}).get("planner")) or None
+        elif follow:
+            earlier = unpack_history((state.get("histories") or {}).get("planner")) or None
+            if earlier is not None:
+                prompt = meta.follow_up_prompt(state["task"], state.get("turns") or [])
         if earlier is None:
             # Memories, lessons and a brief go in a message of their own after the system prompt (A12).
             earlier = shared.head(state, system_prompt("planner", runtime.policy_for(thread_id), assess))
@@ -512,6 +518,13 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
                 if findings:
                     # The executor learns of the new plan in a message of its own.
                     update["context_note"] = meta.revised_plan_note(steps, findings)
+                    listed = meta.ledger_note(update.get("ledger") or []) if features["ledger"] else ""
+                    if listed:
+                        update["context_note"] += "\n\n" + listed
+                elif follow and (state.get("histories") or {}).get("executor"):
+                    # The executor has a conversation already: the new request and its plan
+                    # are a message of their own, never a change to index 0.
+                    update["context_note"] = meta.follow_up_note(state["task"], steps)
                     listed = meta.ledger_note(update.get("ledger") or []) if features["ledger"] else ""
                     if listed:
                         update["context_note"] += "\n\n" + listed
@@ -1060,6 +1073,7 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
         update["verify_log"] = [{
             "signature": meta.failure_signature(result.output), "tree": tree,
             "changes": state.get("workspace_changes", 0), "replans": state.get("replans", 0),
+            "turn": state.get("turn") or 1,
         }]
         if failures + 1 > limits.max_tool_retries:
             update["status"] = "tests_failed"

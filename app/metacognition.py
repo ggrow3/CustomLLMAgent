@@ -68,6 +68,44 @@ SOURCES = {
 }
 
 
+# Published work each feature's idea is closest to. The specification's G1 to G6 did not cite
+# these; they are listed so a reader can follow the idea to its source. Each entry was checked
+# against arXiv or Crossref (title, authors, year) when it was added.
+def _paper(title: str, authors: str, year: int, url: str) -> dict[str, Any]:
+    return {"title": title, "authors": authors, "year": year, "url": url}
+
+
+_CALIBRATION = _paper("On Calibration of Modern Neural Networks", "Guo, Pleiss, Sun and Weinberger", 2017,
+                      "https://arxiv.org/abs/1706.04599")
+_KNOW = _paper("Language Models (Mostly) Know What They Know", "Kadavath and others", 2022,
+               "https://arxiv.org/abs/2207.05221")
+_UNCERTAINTY = _paper(
+    "Can LLMs Express Their Uncertainty? An Empirical Evaluation of Confidence Elicitation in LLMs",
+    "Xiong and others", 2023, "https://arxiv.org/abs/2306.13063")
+_REFLEXION = _paper("Reflexion: Language Agents with Verbal Reinforcement Learning", "Shinn and others", 2023,
+                    "https://arxiv.org/abs/2303.11366")
+RESEARCH: dict[str, tuple[dict[str, Any], ...]] = {
+    "assess": (_KNOW, _UNCERTAINTY),
+    "monitor": (
+        _paper("Metacognition and cognitive monitoring: A new area of cognitive-developmental inquiry",
+               "Flavell", 1979, "https://doi.org/10.1037/0003-066X.34.10.906"),
+        _paper("Metamemory: A Theoretical Framework and New Findings", "Nelson and Narens", 1990,
+               "https://doi.org/10.1016/S0079-7421(08)60053-5"),
+    ),
+    "critic": (_paper("Self-Refine: Iterative Refinement with Self-Feedback", "Madaan and others", 2023,
+                      "https://arxiv.org/abs/2303.17651"),),
+    "lessons": (_REFLEXION,),
+    "predict": (_paper("Predictive coding in the visual cortex: a functional interpretation of some "
+                       "extra-classical receptive-field effects", "Rao and Ballard", 1999,
+                       "https://doi.org/10.1038/4580"),),
+    "ledger": (_paper("Magentic-One: A Generalist Multi-Agent System for Solving Complex Tasks",
+                      "Fourney and others", 2024, "https://arxiv.org/abs/2411.04468"),),
+    "confidence": (_CALIBRATION, _UNCERTAINTY),
+    "retrospective": (_REFLEXION,),
+    "sources": (),  # bookkeeping: no study behind it
+}
+
+
 def defaults(level: str) -> dict[str, bool]:
     """The features a level switches on. The extras are off at every level."""
     on = level != "off"
@@ -125,7 +163,8 @@ def feature_list(level: str) -> list[dict[str, Any]]:
              "default": base[name], "available": can[name], "extra_calls": name in EXTRA_CALLS,
              "group": "level" if name in LEVEL_FEATURES else "extra",
              "requires": list(REQUIRES.get(name, ())),
-             "source": {"spec": SOURCES[name][0], "code": list(SOURCES[name][1])}}
+             "source": {"spec": SOURCES[name][0], "code": list(SOURCES[name][1])},
+             "research": [dict(paper) for paper in RESEARCH[name]]}
             for name in FEATURES]
 
 
@@ -171,6 +210,7 @@ def graph_parts(level: str, mode: str, drawn: Sequence[str]) -> list[dict[str, A
         name = feature["id"]
         parts.append({
             "id": name, "label": feature["label"], "source": feature["source"], "default": feature["default"],
+            "research": feature["research"],
             "available": feature["available"],
             "nodes": [node for node in GRAPH_NODES.get(name, ()) if node in drawn],
             "inside": [node for node in GRAPH_INSIDE.get(mode, {}).get(name, ()) if node in drawn],
@@ -344,7 +384,9 @@ def apply_ledger(entries: Sequence[dict[str, Any]], marks: dict[str, tuple[str, 
 def confidence_key(role: str, state: dict[str, Any]) -> str:
     """What a confidence was reported about: this plan, or this result. Acted on once each."""
     if role == "planner":
-        return f"planner:{state.get('replans', 0)}"
+        # Replans are counted per prompt, so a follow-up's plans get keys of their own.
+        turn = state.get("turn") or 1
+        return f"planner:{state.get('replans', 0)}" + (f":turn{turn}" if turn > 1 else "")
     return "executor:" + hashlib.sha256(str(state.get("result") or "").encode("utf-8")).hexdigest()[:12]
 
 
@@ -539,7 +581,8 @@ def signals(state: dict[str, Any], messages: Sequence[Any],
     ))
 
     replans = state.get("replans", 0)
-    runs = [entry for entry in state.get("verify_log") or [] if entry.get("replans") == replans]
+    runs = [entry for entry in state.get("verify_log") or []
+            if entry.get("replans") == replans and entry.get("turn", 1) == (state.get("turn") or 1)]
     same = 0
     for entry in reversed(runs):
         if entry["signature"] != runs[-1]["signature"] or entry["tree"] != runs[-1]["tree"]:
@@ -671,6 +714,39 @@ def replan_prompt(task: str, plan: list[str], findings: list[str]) -> str:
 #
 # New information for a running agent goes in a message of its own after the
 # conversation so far. The system prompt at index 0 is never changed.
+
+
+def earlier_requests(turns: list[dict[str, Any]]) -> str:
+    return "\n".join(f"{t.get('turn')}. {t.get('task')} (ended: {t.get('status')})" for t in turns)
+
+
+def follow_up_prompt(task: str, turns: list[dict[str, Any]]) -> str:
+    """What the planner is asked on a follow-up. It has its earlier plans in its history."""
+    return (
+        "[follow-up request]\n"
+        "The earlier work on this thread has ended, and what it wrote is still in the workspace.\n"
+        f"Earlier requests:\n{earlier_requests(turns)}\n\n"
+        f"New request:\n{task}\n\n"
+        "Plan only what the new request asks for. Do not plan work that is already done."
+    )
+
+
+def follow_up_note(task: str, plan: list[str]) -> str:
+    """What the executor is told on a follow-up, in a message of its own after its earlier conversation."""
+    steps = "\n".join(f"{i}. {step}" for i, step in enumerate(plan, start=1))
+    return (
+        "[context: a follow-up request]\n"
+        "Your earlier work on this thread has ended. Its files are still in the workspace.\n\n"
+        f"New request:\n{task}\n\nPlan:\n{steps}\n\nCarry out the plan for the new request."
+    )
+
+
+def full_question(task: str, turns: list[dict[str, Any]]) -> str:
+    """A research question with the questions asked before it on the same thread."""
+    if not turns:
+        return task
+    asked = "\n".join(f"- {t.get('task')}" for t in turns)
+    return f"Earlier questions on this thread:\n{asked}\n\nFollow-up question:\n{task}"
 
 
 def revised_plan_note(plan: list[str], findings: list[str]) -> str:

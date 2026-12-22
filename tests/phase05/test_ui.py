@@ -147,8 +147,8 @@ async def test_p05_d08_ui_shows_self_assessment_monitor_decisions_replan_counter
         await view.wait_status(thread_id, "done")
         await page.goto(f"{view.base}/threads/{thread_id}?tab=graph")
         graph = page.get_by_test_id("graph-svg")
-        await expect(graph.locator('g.node[data-node="Execute"]')).to_be_visible()
-        await expect(graph.locator('g.node[data-node="Monitor"]')).to_have_count(0)
+        await expect(graph.locator('.gnode[data-node="Execute"]')).to_be_visible()
+        await expect(graph.locator('.gnode[data-node="Monitor"]')).to_have_count(0)
         await expect(page.get_by_test_id("guard-replans")).to_have_count(0)
         await expect(page.get_by_test_id("run-replans")).to_have_count(0)
         await expect(page.get_by_test_id("assessment")).to_have_count(0)
@@ -167,7 +167,7 @@ async def test_p05_d09_screenshots_of_a_replan_and_an_ask_human_question_are_sav
         thread_id = await to_replan(view)
         # The graph shows the Monitor between Execute and what follows.
         await page.goto(f"{view.base}/threads/{thread_id}?tab=graph")
-        await expect(page.get_by_test_id("graph-svg").locator('g.node[data-node="Monitor"]')).to_be_visible()
+        await expect(page.get_by_test_id("graph-svg").locator('.gnode[data-node="Monitor"]')).to_be_visible()
 
         # A replan: the decision selected, with its signals in the inspector.
         await view.open_thread(thread_id)

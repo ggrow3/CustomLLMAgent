@@ -13,6 +13,11 @@ const emit = defineEmits<{ select: [branch: string]; node: [name: string] }>()
 
 const branches = computed<ResearchBranch[]>(() => props.view.detail?.research?.branches ?? [])
 const rounds = computed(() => [...new Set(branches.value.map((b) => b.round))].sort())
+// The round each prompt's research starts at: a follow-up question fans out from the plan again.
+const firstRounds = computed(() => new Set<number>([
+  rounds.value[0],
+  ...props.view.events.filter((e) => e.type === 'turn' && e.data.first_round).map((e) => e.data.first_round as number),
+]))
 const visited = computed(() => new Set(props.view.events.filter((e) => e.type === 'node').map((e) => e.data.name)))
 
 // Cost per branch, added up from the model calls as they arrive.
@@ -68,7 +73,7 @@ const nodes = computed<Node[]>(() => {
 const edges = computed<Edge[]>(() => {
   const made: Edge[] = [{ id: 'verify-synth', source: 'VerifyCitations', target: 'SynthesizeReport' }]
   for (const branch of branches.value) {
-    const from = branch.round === rounds.value[0] ? 'PlanQueries' : 'SynthesizeReport'
+    const from = firstRounds.value.has(branch.round) ? 'PlanQueries' : 'SynthesizeReport'
     made.push({
       id: `in-${branch.id}`, source: from, target: branch.id, animated: branch.status === 'running',
       label: from === 'SynthesizeReport' ? `round ${branch.round}` : undefined,

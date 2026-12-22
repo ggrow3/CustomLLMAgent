@@ -294,7 +294,7 @@ async def test_p03_d24_screenshots_of_run_view_new_run_form_and_health_page_are_
         await page.get_by_test_id("approve").click()
         await view.wait_status(thread_id, "done")
         await page.get_by_test_id("tab-graph").click()
-        await expect(page.locator('[data-testid="graph-svg"] g.node').first).to_be_visible()
+        await expect(page.locator('[data-testid="graph-svg"] .gnode').first).to_be_visible()
         await view.shot("phase03", "run-view-graph")
         await page.goto(view.base + "/new")
         await expect(page.get_by_test_id("start-run")).to_be_visible()

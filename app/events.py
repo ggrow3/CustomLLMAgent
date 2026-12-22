@@ -66,6 +66,8 @@ EventType = Literal[
     "expectation",
     "ledger",
     "retrospective",
+    # A follow-up: a new prompt on a thread that has ended.
+    "turn",
     # Transient (never persisted, id 0): live model output.
     "model_start",
     "model_delta",
@@ -417,6 +419,8 @@ def format_event(event: Event) -> str:
                 f"{e.get('id')} {e.get('status')}" for e in d.get("entries") or [])
         case "retrospective":
             return f"[retrospective] {d.get('text')}"
+        case "turn":
+            return f"[follow-up {d.get('turn')}] {d.get('task')}"
         case "lesson":
             if d.get("rejected"):
                 return f"[lesson] rejected: {d.get('text')} ({d.get('reason')})"

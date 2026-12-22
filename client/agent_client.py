@@ -207,6 +207,13 @@ class AgentClient:
     async def result(self, thread_id: str) -> dict[str, Any]:
         return await self._call("GET", f"/threads/{thread_id}/result")
 
+    async def follow_up(self, thread_id: str, task: str) -> None:
+        """Send a new prompt to a thread that has ended. Needs `run`.
+
+        It runs in the same thread, with the files, conversation, tier and switches it has.
+        Wait for it with `wait()`; the thread's `turn` goes up by one."""
+        await self._call("POST", f"/threads/{thread_id}/follow-up", json={"task": task})
+
     async def files_used(self, thread_id: str) -> list[dict[str, Any]]:
         """The workspace files the run read, searched or changed: `path`, `reads`, `searches`,
         `writes` and `first_event`. Empty unless the run switched `sources` on."""

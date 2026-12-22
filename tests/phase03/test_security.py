@@ -169,7 +169,7 @@ async def test_p03_d18_untrusted_content_with_script_tags_is_rendered_as_text_an
         gate.set()
         await view.wait_status(live, "done")
         await page.get_by_test_id("tab-graph").click()
-        await expect(page.locator('[data-testid="graph-svg"] g.node').first).to_be_visible()
+        await expect(page.locator('[data-testid="graph-svg"] .gnode').first).to_be_visible()
         assert await page.evaluate("() => window.__pwned") is None
 
         # Defence in depth: the page may only run scripts from this server.

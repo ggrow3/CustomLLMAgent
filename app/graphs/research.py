@@ -23,6 +23,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Send
 from pydantic_ai import capture_run_messages
 
+from app import metacognition as meta
 from app import refusal
 from app.agents.research import (
     build_brief,
@@ -102,8 +103,10 @@ def build_research_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | N
         most = max(1, web_settings.max_branches)
         budgets: list[Budget] = []
         box: dict[str, Any] = {}
-        update: dict[str, Any] = {"research_round": 1}
-        prompt = f"{state['task']}\n\n(Give at most {most} sub-questions.)"
+        # A follow-up question goes on from the rounds the earlier ones used, so no branch id is reused.
+        first = (state.get("round_base") or 0) + 1
+        update: dict[str, Any] = {"research_round": first}
+        prompt = f"{meta.full_question(state['task'], state.get('turns') or [])}\n\n(Give at most {most} sub-questions.)"
         try:
             plan, refused = await run_role(
                 state, thread_id, "planner",
@@ -125,7 +128,8 @@ def build_research_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | N
                     "detail": f"kept the first {most} of {len(questions)}; left for the gap check: "
                               + "; ".join(questions[most:])})
                 questions = questions[:most]
-            update["queries"] = [{"id": f"r1-b{n}", "question": q, "round": 1} for n, q in enumerate(questions, 1)]
+            update["queries"] = [{"id": f"r{first}-b{n}", "question": q, "round": first}
+                                 for n, q in enumerate(questions, 1)]
             update["plan"] = questions
             if box["messages"]:
                 update["histories"] = calls.next_history(state, "planner", box["messages"])
@@ -135,7 +139,7 @@ def build_research_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | N
                 raise
             update |= {"status": status, "result": str(exc)}
         update |= calls.spend(budgets) | moved(state, "planner", box)
-        runtime.peers.pop((thread_id, state.get("epoch", 0), 1), None)
+        runtime.peers.pop((thread_id, state.get("epoch", 0), first), None)
         return update
 
     def fan_out(state: AgentState) -> Any:
@@ -312,7 +316,8 @@ def build_research_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | N
                 output, refused = await run_role(
                     state, thread_id, "synthesiser",
                     lambda model: build_synthesizer(model, runtime.policy_for(thread_id), limits.max_tool_retries),
-                    synthesis_prompt(state["task"], kept, open_now, no_web), budgets=budgets, box=box)
+                    synthesis_prompt(meta.full_question(state["task"], state.get("turns") or []), kept, open_now,
+                                     no_web), budgets=budgets, box=box)
                 if refused is not None:
                     # The claims are not lost because no model would summarise them.
                     body = ("No model would write the summary. The last reply, exactly as it was given "
@@ -332,7 +337,7 @@ def build_research_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | N
         update |= calls.spend(budgets) | moved(state, "synthesiser", box)
 
         gaps = unique([*open_now, *unknowns])
-        if gaps and round_ < MAX_ROUNDS and not no_web:
+        if gaps and round_ - (state.get("round_base") or 0) < MAX_ROUNDS and not no_web:
             # One more round, for what is still unanswered. There is never a third.
             again = gaps[: max(1, web_settings.max_branches)]
             queries = [{"id": f"r{round_ + 1}-b{n}", "question": q, "round": round_ + 1}

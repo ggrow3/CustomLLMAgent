@@ -377,6 +377,14 @@ def create_app(
             "next": list(snapshot.next),
             "pending": [c for c in (calls or []) if c.get("needs_approval", True)],
             "parent": info.parent,
+            # Follow-ups: the prompt that is current, and the ones before it with how each ended.
+            "task": values.get("task") or row["task"],
+            "first_task": row["task"],
+            "turn": values.get("turn") or 1,
+            "turns": [*(values.get("turns") or []),
+                      {"turn": values.get("turn") or 1, "task": values.get("task") or row["task"],
+                       "status": row["status"], "current": True}],
+            "can_follow_up": bool(values) and not snapshot.next and not manager.active(thread_id),
             "parked_at_gate": bool(values.get("pending_call")) and not manager.active(thread_id),
             "limits": {"max_steps": limits.max_steps, "max_tool_retries": limits.max_tool_retries,
                        "max_cost_usd": limits.max_cost_usd, "max_replans": limits.max_replans,
@@ -593,6 +601,27 @@ def create_app(
         limit = 200_000
         return {"url": event.data["url"], "text": (text or "")[:limit], "available": text is not None,
                 "truncated": bool(text) and len(text) > limit, "chars": len(text or "")}
+
+    @api.post("/threads/{thread_id}/follow-up")
+    async def follow_up(thread_id: str, request: Request):
+        """A new prompt for a thread that has ended. It runs in the same thread: same files,
+        conversation, tier, mix and switches. A Writing thread takes it as the note of its next revision."""
+        info = await find(thread_id)
+        body = await request.json()
+        task = str(body.get("task") or "").strip() if isinstance(body, dict) else ""
+        if not task:
+            raise fail(400, "a prompt is required")
+        failing = health_checks.blocking(await get_health(), info.mode)
+        if failing:
+            names = ", ".join(row["name"] for row in failing)
+            raise fail(409, f"cannot start: {names} failing", failing=failing)
+        try:
+            await manager.follow_up(thread_id, task)
+        except UsageError as exc:
+            raise fail(409, str(exc)) from exc
+        except ConfigError as exc:
+            raise fail(400, str(exc)) from exc
+        return {"ok": True, "thread_id": thread_id}
 
     @api.post("/threads")
     async def start(request: Request):
@@ -1111,7 +1140,9 @@ def create_app(
         nodes = names(drawn)
         # LangGraph wraps the start and end labels in <p>; they are plain text here.
         source = drawn.draw_mermaid().replace("<p>", "").replace("</p>", "")
-        return {"mermaid": source, "nodes": nodes, "metacognition": {
+        edges = [{"source": edge.source, "target": edge.target, "conditional": bool(edge.conditional)}
+                 for edge in drawn.edges]
+        return {"mermaid": source, "nodes": nodes, "edges": edges, "metacognition": {
             "level": level, "shown": metacognition == "on",
             # False: this server's graph already has no Monitor, so there is nothing to take out.
             "removable": level != "off",

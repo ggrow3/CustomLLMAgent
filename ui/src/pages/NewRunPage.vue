@@ -301,6 +301,14 @@ onMounted(load)
                     :title="`Defined in ${feature.source.spec}; implemented in ${feature.source.code.join(', ')}`">
                     {{ feature.source.spec }} · {{ feature.source.code.join(', ') }}
                   </span>
+                  <span v-if="feature.research.length" class="meta-research" data-testid="meta-research">
+                    Related research:
+                    <template v-for="(paper, index) in feature.research" :key="paper.url">
+                      <template v-if="index">; </template>
+                      <a :href="paper.url" target="_blank" rel="noopener noreferrer"
+                        :title="`${paper.title} (${paper.authors}, ${paper.year})`">{{ paper.authors }} {{ paper.year }}</a>
+                    </template>
+                  </span>
                 </small>
               </div>
             </template>
