@@ -7,14 +7,19 @@ each call to the compiled graph for that thread's mode.
 
 from __future__ import annotations
 
+import copy
+from dataclasses import replace
 from typing import Any, AsyncIterator
 
 MODES = ("coding", "research", "writing")
 
 
 class Graphs:
-    def __init__(self, runtime: Any, compiled: dict[str, Any]) -> None:
+    def __init__(self, runtime: Any, compiled: dict[str, Any], builders: dict[str, Any] | None = None) -> None:
         self.runtime, self.compiled = runtime, compiled
+        # How each graph is built, to draw it as it is without metacognition.
+        self.builders = builders or {}
+        self._plain: dict[str, Any] = {}
 
     async def _for(self, config: dict[str, Any]) -> Any:
         thread_id = config["configurable"]["thread_id"]
@@ -38,6 +43,17 @@ class Graphs:
     async def aupdate_state(self, config: dict[str, Any], values: Any, **kwargs: Any) -> Any:
         return await (await self._for(config)).aupdate_state(config, values, **kwargs)
 
-    def get_graph(self, mode: str = "coding") -> Any:
-        """The drawing of one mode's graph."""
-        return self.compiled.get(mode, self.compiled["coding"]).get_graph()
+    def get_graph(self, mode: str = "coding", metacognition: bool = True) -> Any:
+        """The drawing of one mode's graph.
+
+        Without `metacognition`: the graph as a server started with
+        `--metacognition off` builds it. It is built to be drawn and never run.
+        """
+        mode = mode if mode in self.compiled else "coding"
+        if metacognition or mode not in self.builders or self.runtime.settings.metacognition == "off":
+            return self.compiled[mode].get_graph()
+        if mode not in self._plain:
+            plain = copy.copy(self.runtime)
+            plain.settings = replace(self.runtime.settings, metacognition="off")
+            self._plain[mode] = self.builders[mode](plain, None).get_graph()
+        return self._plain[mode]

@@ -29,7 +29,9 @@ PLAN_WITH_ASSESSMENT = (
 )
 REFUSAL = "I'm sorry, but I can't help with that."
 MODEL_B = Endpoint(base_url="http://localhost:9/v1", model="model-b", api_key=None, context_window=100_000)
-ALL_OFF = {"assess": False, "monitor": False, "critic": False, "lessons": False}
+# The extras a run can add are off at every level (`metacognition.md` G7).
+EXTRAS_OFF = {name: False for name in ("predict", "ledger", "confidence", "retrospective", "sources")}
+ALL_OFF = {"assess": False, "monitor": False, "critic": False, "lessons": False} | EXTRAS_OFF
 
 
 def nodes(events) -> list[str]:
@@ -67,24 +69,25 @@ class FailingTests:
 
 
 def test_each_level_gives_the_defaults_and_a_run_can_change_them():
-    assert meta.FEATURES == ("assess", "monitor", "critic", "lessons")
+    assert meta.LEVEL_FEATURES == ("assess", "monitor", "critic", "lessons")
+    assert meta.FEATURES == (*meta.LEVEL_FEATURES, *EXTRAS_OFF)
     assert meta.defaults("off") == ALL_OFF
-    assert meta.defaults("light") == {"assess": True, "monitor": True, "critic": False, "lessons": True}
-    assert meta.defaults("full") == {"assess": True, "monitor": True, "critic": True, "lessons": True}
+    assert meta.defaults("light") == {"assess": True, "monitor": True, "critic": False, "lessons": True} | EXTRAS_OFF
+    assert meta.defaults("full") == {"assess": True, "monitor": True, "critic": True, "lessons": True} | EXTRAS_OFF
     for level in meta.MODES:
         assert meta.resolve(level) == meta.resolve(level, {}) == meta.defaults(level)
         assert meta.level_of(meta.defaults(level)) == level
 
     assert meta.resolve("light", {"critic": True}) == meta.defaults("full")
     assert meta.resolve("full", {"critic": False, "lessons": False}) == {
-        "assess": True, "monitor": True, "critic": False, "lessons": False}
+        "assess": True, "monitor": True, "critic": False, "lessons": False} | EXTRAS_OFF
     assert meta.level_of({"assess": True, "monitor": False, "critic": False, "lessons": True}) == "custom"
     # With `off` the graph has no Monitor: everything else can still be switched on.
     assert meta.resolve("off", {"assess": True, "critic": True, "lessons": True}) == {
-        "assess": True, "monitor": False, "critic": True, "lessons": True}
+        "assess": True, "monitor": False, "critic": True, "lessons": True} | EXTRAS_OFF
     assert meta.resolve("off", {"monitor": False}) == ALL_OFF
 
-    with pytest.raises(ValueError, match="unknown feature 'loud'; choose from assess, monitor, critic, lessons"):
+    with pytest.raises(ValueError, match="unknown feature 'loud'; choose from assess, monitor, critic, lessons, predict"):
         meta.resolve("light", {"loud": True})
     with pytest.raises(ValueError, match="critic must be true or false"):
         meta.resolve("light", {"critic": "yes"})
@@ -97,9 +100,9 @@ def test_each_level_gives_the_defaults_and_a_run_can_change_them():
 
     listed = meta.feature_list("off")
     assert [f["id"] for f in listed] == list(meta.FEATURES)
-    assert [f["available"] for f in listed] == [True, False, True, True]
-    assert [f["extra_calls"] for f in listed] == [False, False, True, False]
-    assert [f["default"] for f in meta.feature_list("full")] == [True, True, True, True]
+    assert [f["id"] for f in listed if not f["available"]] == ["monitor", "confidence"]
+    assert [f["id"] for f in listed if f["extra_calls"]] == ["critic", "retrospective"]
+    assert [f["id"] for f in meta.feature_list("full") if f["default"]] == list(meta.LEVEL_FEATURES)
     assert all(f["label"] and f["description"] for f in listed)
 
 
@@ -281,7 +284,7 @@ async def test_a_fork_keeps_its_parents_features_and_a_resume_keeps_its_own(tmp_
         first = (await list_checkpoints(h.graph, "t1"))[0]
         made = await fork(h.runtime, h.graph, "t1", first["checkpoint_id"], "f1")
         child = await h.runtime.threads.get(made["thread_id"])
-        assert child.metacognition == {"assess": True, "monitor": False, "critic": True, "lessons": True}
+        assert child.metacognition == {"assess": True, "monitor": False, "critic": True, "lessons": True} | EXTRAS_OFF
         assert h.runtime.meta_for("f1") == child.metacognition
 
 
@@ -314,7 +317,8 @@ async def test_the_api_lists_the_features_and_a_run_is_started_with_its_own(tmp_
                                              "metacognition": {"critic": True, "lessons": False}})).json()["thread_id"]
         seen = await box.wait(me, chosen, "done")
         assert seen["metacognition"] == "custom"
-        assert seen["metacognition_features"] == {"assess": True, "monitor": True, "critic": True, "lessons": False}
+        assert seen["metacognition_features"] == {"assess": True, "monitor": True, "critic": True,
+                                                  "lessons": False} | EXTRAS_OFF
         events = (await me.get(f"/threads/{chosen}/events")).json()["events"]
         assert [e["data"]["verdict"] for e in events if e["type"] == "critic"] == ["proceed"]
         assert not [e for e in (await me.get(f"/threads/{plain}/events")).json()["events"] if e["type"] == "critic"]
@@ -335,7 +339,9 @@ async def test_a_server_started_with_off_says_the_monitor_is_unavailable(tmp_pat
                 listed = (await me.get("/metacognition")).json()
                 assert listed["level"] == "off"
                 assert {f["id"]: f["available"] for f in listed["features"]} == {
-                    "assess": True, "monitor": False, "critic": True, "lessons": True}
+                    "assess": True, "monitor": False, "critic": True, "lessons": True,
+                    # Acting on confidence is the Monitor's work, so it goes with it.
+                    "predict": True, "ledger": True, "confidence": False, "retrospective": True, "sources": True}
                 refused = await me.post("/threads", {"task": "write a file", "safety": "sandboxed",
                                                      "metacognition": {"monitor": True}})
                 assert refused.status_code == 400 and "--metacognition light" in refused.json()["error"]
@@ -343,7 +349,7 @@ async def test_a_server_started_with_off_says_the_monitor_is_unavailable(tmp_pat
                                                      "metacognition": {"critic": True}})
                 seen = await box.wait(me, started.json()["thread_id"], "done")
                 assert seen["metacognition_features"] == {"assess": False, "monitor": False, "critic": True,
-                                                          "lessons": False}
+                                                          "lessons": False} | EXTRAS_OFF
             finally:
                 await box.close()
 
@@ -375,7 +381,7 @@ async def test_ui_new_run_has_a_switch_per_feature_and_the_run_shows_what_it_use
         page = view.page
         await page.goto(f"{view.base}/new")
         await expect(page.get_by_test_id("metacognition-level")).to_have_text("light")
-        await expect(page.get_by_test_id("meta-feature")).to_have_count(4)
+        await expect(page.get_by_test_id("meta-feature")).to_have_count(9)
         # The switches start where the level puts them.
         for name, on in meta.defaults("light").items():
             await expect(page.get_by_test_id(f"meta-{name}")).to_have_attribute("aria-checked", str(on).lower())
@@ -398,7 +404,7 @@ async def test_ui_new_run_has_a_switch_per_feature_and_the_run_shows_what_it_use
         await view.wait_status(thread_id, "done")
 
         stored = await view.h.runtime.threads.get(thread_id)
-        assert stored.metacognition == {"assess": True, "monitor": True, "critic": True, "lessons": False}
+        assert stored.metacognition == {"assess": True, "monitor": True, "critic": True, "lessons": False} | EXTRAS_OFF
         assert "risk_critic" in roles(script)
         await view.open_thread(thread_id)
         await expect(page.get_by_test_id("run-metacognition")).to_have_text("custom")
@@ -430,8 +436,10 @@ async def test_ui_on_a_server_started_with_off_the_monitor_switch_is_disabled(tm
         for name in meta.FEATURES:
             await expect(page.get_by_test_id(f"meta-{name}")).to_have_attribute("aria-checked", "false")
         await expect(page.get_by_test_id("meta-monitor")).to_have_attribute("aria-disabled", "true")
-        await expect(page.get_by_test_id("meta-unavailable")).to_have_count(1)
-        await expect(page.get_by_test_id("meta-unavailable")).to_contain_text("--metacognition off")
+        # The Monitor, and acting on confidence, which is the Monitor's work.
+        await expect(page.get_by_test_id("meta-confidence")).to_have_attribute("aria-disabled", "true")
+        await expect(page.get_by_test_id("meta-unavailable")).to_have_count(2)
+        await expect(page.get_by_test_id("meta-unavailable").first).to_contain_text("--metacognition off")
         await view.shot("extras", "new-run-metacognition-off")
 
         # The others work: self-assessment switched on for this run alone.

@@ -355,7 +355,7 @@ def build_writing_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | No
         critiques = state.get("critiques") or []
         guard = any(c["guard"] for c in critiques)
         eventful = guard
-        events = await bus.history(thread_id) if eventful else []
+        events = await bus.history(thread_id) if calls.reviewed(thread_id, eventful) else []
         facts = [
             *calls.run_facts(state, events, str(state.get("status"))),
             f"Style: {state.get('style')}",

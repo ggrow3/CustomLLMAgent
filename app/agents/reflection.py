@@ -13,5 +13,10 @@ def build_risk_critic(model: Model, policy: str, retries: int) -> Agent[None, st
     return Agent(model, output_type=str, system_prompt=system_prompt("risk_critic", policy), retries=retries)
 
 
+def build_retrospector(model: Model, policy: str, retries: int) -> Agent[None, str]:
+    """The end-of-run review (`metacognition.md` G7): no tools, one reply."""
+    return Agent(model, output_type=str, system_prompt=system_prompt("retrospector", policy), retries=retries)
+
+
 def build_reflector(model: Model, policy: str, retries: int) -> Agent[None, str]:
     return Agent(model, output_type=str, system_prompt=system_prompt("reflector", policy), retries=retries)

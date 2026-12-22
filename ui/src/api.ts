@@ -155,6 +155,9 @@ export interface ThreadDetail extends ThreadSummary {
   replans: number
   plan: string[]
   plan_assessment: Assessment | null
+  ledger: LedgerEntry[] | null
+  expectations: ExpectationTally | null
+  retrospective: string | null
   result_assessment: Assessment | null
   parent: string | null
   steps: number
@@ -278,7 +281,35 @@ export interface MetaFeature {
   default: boolean
   available: boolean // false: this server's graph cannot run it
   extra_calls: boolean // true: it costs model calls of its own
+  group: 'level' | 'extra' // level: the server's level switches it; extra: off until a run asks
+  requires: string[] // features that must be on for this one to work
+  source: { spec: string; code: string[] } // where it comes from in the repository
 }
+
+// One assumption or unknown of the plan, followed through the run.
+export interface LedgerEntry {
+  id: string
+  kind: 'assumption' | 'unknown'
+  text: string
+  status: 'open' | 'confirmed' | 'contradicted' | 'resolved'
+  note: string
+}
+// What the executor expected of a tool call, and how the result compared. null: not stated.
+export interface Expectation {
+  expect: string | null
+  tools: string[]
+  outcome: 'as expected' | 'surprised' | null
+  why: string
+}
+export interface ExpectationTally {
+  calls: number
+  stated: number
+  as_expected: number
+  surprised: number
+  items: Expectation[]
+}
+// A workspace file the run used, and the event where it first did.
+export interface FileUsed { path: string; reads: number; searches: number; writes: number; first_event: number }
 
 // A mix a run can be started on, or forked onto.
 export interface MixOption {

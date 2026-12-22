@@ -68,3 +68,51 @@ ignored.
 Refusal detection and rerouting are not part of metacognition. With `off`
 they still run, inline in the node. All metacognition calls count toward the
 step and cost limits.
+
+## G7. Per-run features
+
+Each part of metacognition is a feature that one run can switch on or off.
+The server's mode (G6) gives the defaults; a run that sends nothing gets
+exactly the mode. The choice is stored with the thread and inherited by a fork.
+
+| Feature | Default | Needs | Extra model calls |
+|---|---|---|---|
+| `assess` (G1) | on in `light` and `full` | | none |
+| `monitor` (G2, G3) | on in `light` and `full` | a server not started with `off` | none |
+| `critic` (G6) | on in `full` | | one before each risky step |
+| `lessons` (G4) | on in `light` and `full` | | one after an eventful run |
+| `predict` | off | | none |
+| `ledger` | off | `assess` | none |
+| `confidence` | off | `assess`, `monitor` | none |
+| `retrospective` | off | | one per run |
+| `sources` | off | | none |
+
+A request that switches a feature on without what it needs is refused with a
+message that names what is missing. Every feature reports where it comes from:
+the section of this file that defines it and the code files that implement it.
+
+**predict.** The executor is asked to write `Expect: ...` with each tool call
+and to begin its next reply with `Outcome: as expected` or `Outcome: surprised
+- why`. The pairs are recorded as `expectation` events. Two surprises in a row
+under the same plan is a Monitor signal, `surprises`, handled as in G3. A line
+the model leaves out is recorded as not stated; nothing is inferred.
+
+**ledger.** Each assumption and unknown the planner lists (G1) gets an id (A1,
+U1, ...) and starts `open`. The executor is given the open entries in a
+message of its own, never at index 0, and ends with `Ledger: A1 confirmed; A2
+contradicted - why; U1 resolved - answer`. An entry it does not mention stays
+open. A replan adds the new plan's entries and keeps the old ones.
+
+**confidence.** The Monitor acts on reported confidence. A confidence below
+`CONFIDENCE_THRESHOLD` (default 0.5) fires the `planner_confidence` or
+`executor_confidence` signal, once per plan and once per result. It is not
+acted on for a model that G5 flags as not tracking its outcomes.
+
+**retrospective.** After every run that reaches Reflect, one call to a role
+with no tools writes what worked, what did not and what to do differently.
+Like the lessons of G4 it is given run metadata only, never the task, a tool
+result or a page. It is shown with the result and is not stored as memory.
+
+**sources.** The files a run read, searched or changed, with a count of each
+and the event where each was first used, built from the run's `tool_call`
+events.

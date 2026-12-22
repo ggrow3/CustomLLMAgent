@@ -303,7 +303,8 @@ process started with `off`.
 ### Switching the parts for one run
 
 The level is four features, and each run can switch them for itself. The
-level gives the starting position:
+level gives the starting position. Five more are extras: off at every level
+until a run switches them on.
 
 | Feature | What it does | `off` | `light` | `full` |
 |---|---|---|---|---|
@@ -311,14 +312,53 @@ level gives the starting position:
 | `monitor` | the Monitor above: replan, escalate, or ask you when the run is stuck | off | on | on |
 | `critic` | a second look at each risky step before it runs; one extra model call per risky step | off | off | on |
 | `lessons` | after an eventful run, a reflection writes a lesson to memory | off | on | on |
+| `predict` | the executor writes what it expects before a tool call and whether the result matched; two surprises in a row send the work back to the planner (with `monitor` on) | off | off | off |
+| `ledger` | each assumption and unknown of the plan gets an id and is followed through the run: confirmed, contradicted, resolved or still open. Needs `assess` | off | off | off |
+| `confidence` | the Monitor acts on reported confidence: below `CONFIDENCE_THRESHOLD` (default 0.5, in `.env`) it replans, then asks you. Needs `assess` and `monitor` | off | off | off |
+| `retrospective` | after the run, a short review of what worked, what did not and what to do differently; one extra model call per run | off | off | off |
+| `sources` | lists every workspace file the run read, searched or changed, each linked to the event where it was first used | off | off | off |
 
-In the UI they are four switches on the New run form, and the Inspector shows
-what a run used. Through the API, send only the ones to change:
+In the UI they are nine switches on the New run form, in two groups. Under
+each switch is where it comes from in this repository: the section of
+`spec/metacognition.md` that defines it and the code files that implement it.
+`GET /metacognition` returns the same as `source` for each feature, and a test
+checks that every file and section named there exists. The Inspector shows
+what a run used: its ledger, its predictions, its files and its retrospective.
+The retrospective is also at the top of the Result tab.
+
+The Graph tab of a run shows the same thing on the graph itself. A node with a
+dashed outline exists for metacognition. Under the drawing, a table lists for
+each feature what it adds to the graph or which nodes it works inside, where
+it comes from (spec section and code files), whether this run has it on, and
+how to switch it off. The "Draw it with metacognition" switch redraws the
+graph as a server started with `--metacognition off` builds it, without the
+Monitor. `GET /graph?metacognition=off` returns that drawing, and the table
+is in the `metacognition` field of `GET /graph`.
+
+What to expect from the extras:
+
+- `predict` and `ledger` depend on the model writing the lines it is asked
+  for (`Expect:`, `Outcome:`, `Ledger:`). A small model may leave them out.
+  Then the expectation reads "not stated" and the ledger entry stays open.
+  Nothing is filled in on the model's behalf.
+- `confidence` acts once on each plan and once on each result. A plan its
+  author doubts is replanned before anything is run. It is not acted on for a
+  model whose confidence the calibration chart on the Evals page flags as
+  not tracking its results.
+- The retrospective is written from counts and decisions only, never from the
+  task, a file or a tool result, and it is not saved to memory.
+- A feature switched on without what it needs is refused with a 400 that
+  names what is missing.
+
+Through the API, send only the ones to change:
 
 ```powershell
 Invoke-RestMethod -Uri http://127.0.0.1:8787/api/v1/metacognition -Headers $h
 Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8787/api/v1/threads -Headers $h `
   -ContentType application/json -Body '{"task": "add a test", "metacognition": {"critic": true, "lessons": false}}'
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8787/api/v1/threads -Headers $h `
+  -ContentType application/json -Body '{"task": "add a test", "metacognition": {"ledger": true, "sources": true}}'
+Invoke-RestMethod -Uri http://127.0.0.1:8787/api/v1/threads/THREAD_ID/files-used -Headers $h
 ```
 
 (`$h` holds an API key, as in the "API" section.) `GET /metacognition` lists
@@ -326,8 +366,8 @@ the features with the server's defaults and whether each is available. A run
 keeps its choice for its whole life, a fork inherits its parent's, and a run
 that sends nothing behaves exactly as the level says. One limit: a server
 started with `--metacognition off` has no Monitor in its graph, so `monitor`
-cannot be switched on there (the request is refused with a 400); the other
-three can. A run from the command line uses the level as it is.
+cannot be switched on there, and neither can `confidence`, which is the
+Monitor's work (the request is refused with a 400); the others can. A run from the command line uses the level as it is.
 
 ## When a model refuses
 

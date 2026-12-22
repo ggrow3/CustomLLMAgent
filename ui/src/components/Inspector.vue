@@ -4,7 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import {
   api, apiText, backendText, claimState, confidenceText, formatCallCost, gateReason, sourceHow, sourceStatus, verdictLabel,
   weakeningLabel,
-  type AgentEvent, type Classification,
+  type AgentEvent, type Classification, type FileUsed,
 } from '../api'
 import type { ThreadHandle } from '../thread'
 
@@ -13,6 +13,32 @@ const route = useRoute()
 const router = useRouter()
 const view = props.handle.view
 const detail = computed(() => view.detail)
+
+// --- the files the run used (a per-run metacognition extra) ------------------
+const filesUsed = ref<FileUsed[]>([])
+const toolCalls = computed(() => view.events.filter((e) => e.type === 'tool_call').length)
+watch([() => view.id, () => detail.value?.metacognition_features.sources, toolCalls], async ([id, on]) => {
+  if (!on) {
+    filesUsed.value = []
+    return
+  }
+  try {
+    const found = await api<{ files: FileUsed[] }>(`/api/threads/${id}/files-used`)
+    if (id === view.id) filesUsed.value = found.files
+  } catch {
+    // The list is an aid; the timeline still shows every call.
+  }
+}, { immediate: true })
+function useText(file: FileUsed): string {
+  const parts = [[file.reads, 'read'], [file.searches, 'search'], [file.writes, 'write']] as const
+  return parts.filter(([n]) => n).map(([n, word]) => `${n} ${word}${n === 1 ? '' : word === 'search' ? 'es' : 's'}`).join(', ')
+}
+function openEvent(id: number): void {
+  void router.replace({ query: { ...route.query, event: String(id) } })
+}
+const LEDGER_ICON: Record<string, string> = {
+  open: 'radio_button_unchecked', confirmed: 'check_circle', contradicted: 'cancel', resolved: 'task_alt',
+}
 
 // --- the selected event ----------------------------------------------------
 const selectedId = computed(() => Number(route.query.event) || 0)
@@ -592,6 +618,49 @@ async function lower(): Promise<void> {
           </template>
         </dl>
       </div>
+    </template>
+    <template v-if="detail?.ledger?.length">
+      <h2>Assumption ledger</h2>
+      <p class="muted" style="margin-top: 0">From the plan. The status is what the model reported; open means it did not say.</p>
+      <ul class="ledger" data-testid="ledger">
+        <li v-for="entry in detail.ledger" :key="entry.id" data-testid="ledger-entry" :data-id="entry.id"
+          :data-status="entry.status">
+          <span class="mono">{{ entry.id }}</span>
+          <span>
+            {{ entry.text }}
+            <small v-if="entry.note" class="muted" data-testid="ledger-note">{{ entry.note }}</small>
+          </span>
+          <span class="ledger-status" :class="entry.status">
+            <q-icon :name="LEDGER_ICON[entry.status]" size="16px" aria-hidden="true" /> {{ entry.status }}
+          </span>
+        </li>
+      </ul>
+    </template>
+    <template v-if="detail?.expectations">
+      <h2>Predictions</h2>
+      <dl data-testid="expectations">
+        <dt>Tool calls</dt><dd data-testid="expectations-calls">{{ detail.expectations.calls }}</dd>
+        <dt>Expectation stated</dt><dd data-testid="expectations-stated">{{ detail.expectations.stated }}</dd>
+        <dt>As expected</dt><dd data-testid="expectations-met">{{ detail.expectations.as_expected }}</dd>
+        <dt>Surprised</dt><dd data-testid="expectations-surprised">{{ detail.expectations.surprised }}</dd>
+      </dl>
+    </template>
+    <template v-if="detail?.metacognition_features.sources">
+      <h2>Files used</h2>
+      <p v-if="!filesUsed.length" class="muted" style="margin-top: 0" data-testid="files-used-empty">
+        The run has not read, searched or changed a workspace file yet.
+      </p>
+      <ul v-else class="files-used" data-testid="files-used">
+        <li v-for="file in filesUsed" :key="file.path" data-testid="file-used" :data-path="file.path">
+          <a href="#" class="mono" :title="`Show where ${file.path} was first used`"
+            @click.prevent="openEvent(file.first_event)">{{ file.path }}</a>
+          <small class="muted" data-testid="file-used-counts">{{ useText(file) }}</small>
+        </li>
+      </ul>
+    </template>
+    <template v-if="detail?.retrospective">
+      <h2>Retrospective</h2>
+      <pre class="retrospective" data-testid="retrospective">{{ detail.retrospective }}</pre>
     </template>
     <h2>Limits for this run</h2>
     <p class="muted" style="margin-top: 0">They can be lowered here, not raised.</p>

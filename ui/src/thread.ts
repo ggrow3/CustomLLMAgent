@@ -134,6 +134,7 @@ export function openThread(id: string) {
     'branch_start', 'branch_end', 'search', 'source', 'verify', 'round', 'report',
     'recall', 'handoff', 'memory', 'lesson', 'outline', 'draft', 'critique', 'saved',
     'backoff', 'rotation', 'escalation', 'blocked', 'critic', 'compaction',
+    'expectation', 'ledger', 'retrospective',
   ]
 
   function connect(): void {

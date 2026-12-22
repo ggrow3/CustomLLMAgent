@@ -28,6 +28,7 @@ SLOTS = ("planner", "executor", "writer")
 # Which of the three configured roles serves each role the graphs use.
 ROLE_SLOT = {
     "planner": "planner", "outliner": "planner", "reflector": "planner", "risk_critic": "planner",
+    "retrospector": "planner",
     "executor": "executor", "researcher": "executor",
     "writer": "writer", "synthesiser": "writer", "critic": "writer",
 }

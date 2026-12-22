@@ -110,6 +110,8 @@ class Limits:
     max_reroutes: int = 3
     # How many times the Monitor may move a stalled role to a stronger model (G3).
     max_escalations: int = 2
+    # Below this, a reported confidence is acted on by a run with `confidence` on (`metacognition.md` G7).
+    confidence_threshold: float = 0.5
     # Writing: how many times the critic may send a draft back (`phase-08.md`).
     max_revisions: int = 2
 
@@ -214,6 +216,13 @@ class Settings:
 
     def tolerance_for(self, role: str) -> float:
         return self.soft_tolerance_by_role.get(role, self.soft_tolerance)
+
+
+def _threshold(env: dict[str, str], default: float) -> float:
+    value = _num(env, "CONFIDENCE_THRESHOLD", float, default)
+    if value > 1:
+        raise ConfigError(f"CONFIDENCE_THRESHOLD must be between 0 and 1, got {value:g}")
+    return value
 
 
 def _num(env: dict[str, str], name: str, kind: type, default=None):
@@ -501,6 +510,7 @@ def load_settings(
         max_reroutes=_num(env, "MAX_REROUTES", int, defaults.max_reroutes),
         max_revisions=_num(env, "MAX_REVISIONS", int, defaults.max_revisions),
         max_escalations=_num(env, "MAX_ESCALATIONS", int, defaults.max_escalations),
+        confidence_threshold=_threshold(env, defaults.confidence_threshold),
     )
     by_role = {}
     for role in TOLERANCE_ROLES:

@@ -207,6 +207,11 @@ class AgentClient:
     async def result(self, thread_id: str) -> dict[str, Any]:
         return await self._call("GET", f"/threads/{thread_id}/result")
 
+    async def files_used(self, thread_id: str) -> list[dict[str, Any]]:
+        """The workspace files the run read, searched or changed: `path`, `reads`, `searches`,
+        `writes` and `first_event`. Empty unless the run switched `sources` on."""
+        return (await self._call("GET", f"/threads/{thread_id}/files-used"))["files"]
+
     async def artifacts(self, thread_id: str) -> list[dict[str, Any]]:
         """The thread's files: `kind` (artifacts, drafts or workspace), `path` and `size`."""
         return (await self._call("GET", f"/threads/{thread_id}/artifacts"))["artifacts"]

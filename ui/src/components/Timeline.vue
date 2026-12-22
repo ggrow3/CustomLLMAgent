@@ -85,6 +85,14 @@ function title(event: AgentEvent): string {
         : `Older turns were not summarised: ${d.reason}`
     case 'blocked':
       return `Blocked by ${d.guard}: request to ${d.host}`
+    case 'expectation':
+      return d.phase === 'expect'
+        ? `Expects of ${(d.tools ?? []).join(', ')}: ${d.expect ?? 'not stated'}`
+        : `Outcome: ${d.outcome ?? 'not stated'}`
+    case 'ledger':
+      return d.why === 'plan' ? `Ledger opened: ${(d.entries ?? []).length} entry(ies)` : 'Ledger updated'
+    case 'retrospective':
+      return 'Retrospective written'
     case 'critic':
       return `Critic: ${d.verdict} · ${(d.calls ?? []).map((c: any) => c.tool).join(', ')}`
     case 'coverage':
@@ -159,6 +167,13 @@ function sub(event: AgentEvent): string {
   if (event.type === 'handoff') return `${d.claims} claim(s) · ${d.gaps} gap(s) · untrusted`
   if (event.type === 'memory') return d.tainted ? `${d.id} · tainted` : d.id ?? ''
   if (event.type === 'lesson') return d.rejected ? d.reason : `${d.mode} · ${d.model}`
+  if (event.type === 'expectation') {
+    return d.phase === 'expect' ? '' : [d.expect ? `expected: ${d.expect}` : '', d.why ?? ''].filter(Boolean).join(' · ')
+  }
+  if (event.type === 'ledger') {
+    return (d.entries ?? []).map((e: any) => `${e.id} ${e.status}`).join(' · ')
+  }
+  if (event.type === 'retrospective') return d.text ?? ''
   if (event.type === 'outline') return (d.points ?? []).join('; ')
   if (event.type === 'draft') return `${d.words} words · ${d.reason}${d.note ? ': ' + d.note : ''}`
   if (event.type === 'critique') {
@@ -194,7 +209,7 @@ const LABELS: Record<string, string> = {
   recall: 'memory', handoff: 'handoff', memory: 'memory', lesson: 'lesson', outline: 'outline', draft: 'draft',
   critique: 'critique', saved: 'draft',
   backoff: 'rate limit', rotation: 'rotation', escalation: 'escalation', blocked: 'blocked', critic: 'critic',
-  compaction: 'summary',
+  compaction: 'summary', expectation: 'expect', ledger: 'ledger', retrospective: 'review',
 }
 
 // --- filters, kept in the URL ---------------------------------------------

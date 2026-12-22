@@ -16,6 +16,7 @@ from typing import Any
 from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, SystemPromptPart, UserPromptPart
 
 from app import memory, refusal
+from app import metacognition as meta
 from app.tools.files import wrap_untrusted
 from app.llm_factory import Budget, model_judge
 from app.state import AgentState, empty_cost, history_revision, pack_history, sum_cost
@@ -384,21 +385,96 @@ def model_calls(runtime: Any) -> SimpleNamespace:
 
     # --- Reflect: process lessons from run metadata only (G4) -----------------
 
+    def reviewed(thread_id: str, eventful: bool) -> bool:
+        """Will anything look back at this run? Lessons do after an eventful one; a retrospective always does."""
+        return eventful or runtime.meta_for(thread_id)["retrospective"]
+
     async def reflect(state: AgentState, thread_id: str, facts: list[str], eventful: bool, model_role: str,
                       ) -> dict[str, Any]:
-        """Ask for process lessons after a run that did not go straight through.
+        """Look back at a run: lessons after one that did not go straight through (G4),
+        and a retrospective after any run that asked for one (G7).
 
-        The reflection agent is given `facts`: counts, statuses and the
-        Monitor's decisions. It is never given the task, a tool result, a
-        page, a brief or a draft, so a lesson cannot carry untrusted content.
+        Both agents are given `facts`: counts, statuses and the Monitor's
+        decisions. Neither is given the task, a tool result, a page, a brief
+        or a draft, so neither can carry untrusted content.
         """
+        features = runtime.meta_for(thread_id)
+        budgets: list[Budget] = []
+        # Two calls in one node are counted together against the limits.
+        together: list[Budget] | None = [] if features["retrospective"] else None
+        update: dict[str, Any] = {}
+
+        def take(changes: dict[str, Any]) -> None:
+            if "reroutes" in changes:
+                changes["reroutes"] += update.get("reroutes", 0)
+            if "ladder_position" in changes:
+                changes["ladder_position"] = {**update.get("ladder_position", {}), **changes["ladder_position"]}
+            update.update(changes)
+
+        if runtime.memory is not None and features["lessons"] and eventful:
+            take(await write_lessons(state, thread_id, facts, model_role, budgets, together))
+        if features["retrospective"]:
+            take(await retrospect({**state, **update}, thread_id, facts, budgets, together))
+        if budgets:
+            update |= spend(budgets)
+        return update
+
+    async def retrospect(state: AgentState, thread_id: str, facts: list[str], budgets: list[Budget],
+                         together: list[Budget] | None) -> dict[str, Any]:
+        """One call: what worked, what did not, what to do differently. Shown with the result, not stored as memory."""
+        from app.agents.reflection import build_retrospector
+
+        limits = runtime.limits_for(thread_id)
+        box: dict[str, Any] = {}
+        prompt = "\n".join([*facts, *extra_facts(state)])
+        try:
+            output, refused = await run_role(
+                state, thread_id, "retrospector",
+                lambda model: build_retrospector(model, runtime.policy_for(thread_id), limits.max_tool_retries),
+                prompt, budgets=budgets, box=box, peers=together)
+        except Exception as exc:  # noqa: BLE001 - a limit means no retrospective; anything else goes up
+            if limit_status(exc) is None:
+                raise
+            await bus.emit(thread_id, "control", {"action": "retrospective skipped", "detail": str(exc)})
+            return {}
+        update = moved(state, "retrospector", box)
+        if refused is not None:
+            await bus.emit(thread_id, "control", {
+                "action": "retrospective skipped", "detail": f"the model {refused['model']} declined to review"})
+            return update
+        said = str(output).strip()[:meta.RETROSPECTIVE_LIMIT]
+        if said:
+            update["retrospective"] = said
+            await bus.emit(thread_id, "retrospective", {"text": said, "model": budgets[-1].endpoint.model})
+        return update
+
+    def extra_facts(state: AgentState) -> list[str]:
+        """What the per-run extras recorded, as counts only: the entries' own words are left out."""
+        facts: list[str] = []
+        for kind, label in (("assumption", "Assumptions"), ("unknown", "Unknowns")):
+            entries = [entry for entry in state.get("ledger") or [] if entry["kind"] == kind]
+            if entries:
+                tally: dict[str, int] = {}
+                for entry in entries:
+                    tally[entry["status"]] = tally.get(entry["status"], 0) + 1
+                facts.append(f"{label} in the plan: " + ", ".join(f"{n} {status}" for status, n in sorted(tally.items())))
+        if state.get("expectations"):
+            tally = meta.expectation_tally(state["expectations"])
+            if tally["stated"] or tally["as_expected"] or tally["surprised"]:
+                facts.append(f"Expectations stated before tool calls: {tally['stated']} of {tally['calls']}; "
+                             f"results as expected: {tally['as_expected']}; surprises: {tally['surprised']}")
+            else:
+                # Not a failure of the work: there is nothing to compare.
+                facts.append("Expectations: the executor was asked to state what it expected of each tool call "
+                             "and did not, so no result could be compared with one")
+        return facts
+
+    async def write_lessons(state: AgentState, thread_id: str, facts: list[str], model_role: str,
+                            budgets: list[Budget], together: list[Budget] | None) -> dict[str, Any]:
         from app.agents.reflection import build_reflector
 
-        if runtime.memory is None or not runtime.meta_for(thread_id)["lessons"] or not eventful:
-            return {}
         mode = state.get("mode") or "coding"
         limits = runtime.limits_for(thread_id)
-        budgets: list[Budget] = []
         box: dict[str, Any] = {}
         update: dict[str, Any] = {}
         prompt = "\n".join(facts)
@@ -406,13 +482,13 @@ def model_calls(runtime: Any) -> SimpleNamespace:
             output, refused = await run_role(
                 state, thread_id, "reflector",
                 lambda model: build_reflector(model, runtime.policy_for(thread_id), limits.max_tool_retries),
-                prompt, budgets=budgets, box=box)
+                prompt, budgets=budgets, box=box, peers=together)
         except Exception as exc:  # noqa: BLE001 - a limit means no reflection; anything else goes up
             if limit_status(exc) is None:
                 raise
             await bus.emit(thread_id, "control", {"action": "reflection skipped", "detail": str(exc)})
-            return spend(budgets)
-        update |= spend(budgets) | moved(state, "reflector", box)
+            return {}
+        update |= moved(state, "reflector", box)
         if refused is not None:
             await bus.emit(thread_id, "control", {
                 "action": "reflection skipped", "detail": f"the model {refused['model']} declined to reflect"})
@@ -470,7 +546,8 @@ def model_calls(runtime: Any) -> SimpleNamespace:
     return SimpleNamespace(position=position, detector_for=detector_for, budget_for=budget_for,
                            ladder=ladder, rotate=rotate, compactor=compactor,
                            next_history=next_history, spend=spend, run_role=run_role, moved=moved,
-                           recall=recall, head=head, reflect=reflect, run_facts=run_facts)
+                           recall=recall, head=head, reflect=reflect, run_facts=run_facts,
+                           reviewed=reviewed)
 
 
 class HandoffError(Exception):

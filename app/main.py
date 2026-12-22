@@ -124,11 +124,13 @@ async def open_runtime(
         if tracing is not None:
             tracing.start()
         try:
+            builders = {"coding": build_coding_graph, "research": build_research_graph,
+                        "writing": build_writing_graph}
             yield runtime, Graphs(runtime, {
                 "coding": build_coding_graph(runtime, saver),
                 "research": build_research_graph(runtime, saver),
                 "writing": build_writing_graph(runtime, saver),
-            })
+            }, builders)
         finally:
             if tracing is not None:
                 await asyncio.to_thread(tracing.stop)  # sends what is still queued

@@ -393,6 +393,11 @@ def create_app(
             "plan": values.get("plan") or [],
             "plan_assessment": values.get("plan_assessment"),
             "result_assessment": values.get("result_assessment"),
+            # What the per-run extras recorded (`metacognition.md` G7). None: not switched on, or nothing yet.
+            "ledger": values.get("ledger"),
+            "expectations": (meta.expectation_tally(values["expectations"]) | {"items": values["expectations"]}
+                             if values.get("expectations") else None),
+            "retrospective": values.get("retrospective"),
             "steps": values.get("step_count", 0),
             "result": values.get("result"),
             "error": manager.errors.get(thread_id),
@@ -1090,12 +1095,29 @@ def create_app(
     # --- graph, health, settings -------------------------------------------
 
     @api.get("/graph")
-    async def graph_view(mode: str = "coding"):
-        drawn = graph.get_graph(mode if mode in MODES else "coding")
-        nodes = [name for name in drawn.nodes if not name.startswith("__")]
+    async def graph_view(mode: str = "coding", metacognition: str = "on"):
+        """The graph of one mode, with what metacognition adds to it.
+
+        `metacognition=off` draws it as a server started with `--metacognition off`
+        builds it: the same graph without the nodes that exist for metacognition's Monitor.
+        """
+        mode = mode if mode in MODES else "coding"
+        if metacognition not in ("on", "off"):
+            raise fail(400, "metacognition: choose on or off")
+        level = runtime.settings.metacognition
+        full = graph.get_graph(mode)
+        drawn = full if metacognition == "on" else graph.get_graph(mode, metacognition=False)
+        names = lambda g: [name for name in g.nodes if not name.startswith("__")]  # noqa: E731
+        nodes = names(drawn)
         # LangGraph wraps the start and end labels in <p>; they are plain text here.
         source = drawn.draw_mermaid().replace("<p>", "").replace("</p>", "")
-        return {"mermaid": source, "nodes": nodes}
+        return {"mermaid": source, "nodes": nodes, "metacognition": {
+            "level": level, "shown": metacognition == "on",
+            # False: this server's graph already has no Monitor, so there is nothing to take out.
+            "removable": level != "off",
+            "removed": [name for name in names(full) if name not in nodes],
+            "features": meta.graph_parts(level, mode, names(full)),
+        }}
 
     @api.get("/options")
     async def options():
@@ -1550,6 +1572,18 @@ def create_app(
                     rows.append({"kind": kind, "path": target.relative_to(root).as_posix(),
                                  "size": target.stat().st_size})
         return rows, False
+
+    @api.get("/threads/{thread_id}/files-used")
+    async def files_used(thread_id: str):
+        """The workspace files this run read, searched or changed, with the event where each was first used.
+
+        Listed only for a run that switched `sources` on (`metacognition.md` G7).
+        """
+        info = await find(thread_id)
+        runtime.load_thread(info) if thread_id not in runtime.thread_safety else None
+        if not runtime.meta_for(thread_id)["sources"]:
+            return {"enabled": False, "files": []}
+        return {"enabled": True, "files": meta.files_used(await runtime.bus.history(thread_id))}
 
     @api.get("/threads/{thread_id}/artifacts")
     async def artifacts(thread_id: str):

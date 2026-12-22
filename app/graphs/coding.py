@@ -357,6 +357,21 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
             update["refusal_pending"] = info
         return update
 
+    async def monitor_checks(state: AgentState, thread_id: str) -> dict[str, Any]:
+        """What this run's extras add to the Monitor's signals (`metacognition.md` G7)."""
+        features = runtime.meta_for(thread_id)
+        checks: dict[str, Any] = {
+            "predict": features["predict"], "confidence": features["confidence"],
+            "threshold": runtime.limits_for(thread_id).confidence_threshold, "flagged": {},
+        }
+        if features["confidence"] and runtime.calibration is not None:
+            # A model whose confidence has not tracked its results is not acted on (G5).
+            known = {(row["model"], row["host"]): row["flagged"] for row in await runtime.calibration.summary()}
+            for role in ("planner", "executor"):
+                endpoint = shared.ladder(state, role)[position(state, role)][0]
+                checks["flagged"][role] = bool(known.get((endpoint.model, endpoint.host)))
+        return checks
+
     async def handle_refusal(
         thread_id: str, state: AgentState, info: dict[str, Any], update: dict[str, Any],
         refused: Any = None,
@@ -486,11 +501,25 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
             if steps is not None:
                 update["plan"] = steps
                 update["replan_findings"] = None
+                features = runtime.meta_for(thread_id)
                 if isinstance(output, Assessed):
                     update["plan_assessment"] = output.assessment()
+                    if features["ledger"]:
+                        # A replan adds the new plan's entries and keeps the old ones (G7).
+                        update["ledger"] = meta.ledger_entries(
+                            update["plan_assessment"], state.get("ledger") or [], state.get("replans", 0))
+                        await bus.emit(thread_id, "ledger", {"entries": update["ledger"], "why": "plan"})
                 if findings:
                     # The executor learns of the new plan in a message of its own.
                     update["context_note"] = meta.revised_plan_note(steps, findings)
+                    listed = meta.ledger_note(update.get("ledger") or []) if features["ledger"] else ""
+                    if listed:
+                        update["context_note"] += "\n\n" + listed
+                if features["confidence"]:
+                    # A plan its own author doubts is looked at before anything is run.
+                    seen = {**state, **update}
+                    low = meta.signals(seen, [], await monitor_checks(state, thread_id))
+                    update["plan_check"] = any(s.name == "planner_confidence" and s.fired for s in low) or None
         except Exception as exc:  # noqa: BLE001 - mapped to a status or re-raised
             update["status"] = _status_or_raise(exc)
             update["result"] = str(exc)
@@ -503,6 +532,7 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
         assess = features["assess"]
         # The critic looks at each risky step before it runs. One more model call per step.
         full = features["critic"]
+        extras = meta.executor_extras(features)
         await bus.emit(thread_id, "node", {"name": "Execute"})
         check_history_schema(state.get("history_schema"))
         paths = runtime.paths(thread_id)
@@ -573,7 +603,7 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
         results: DeferredToolResults | None = None
         if pending and decisions is not None:
             results = _to_tool_results(pending["calls"], decisions)
-        elif note:
+        elif note and history:
             # A revised plan or the user's answer. Calls the monitor stopped
             # are closed first, so the conversation stays well-formed.
             history = _close_open_calls(history)
@@ -582,6 +612,12 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
             prompt = feedback
         elif not history:
             prompt = executor_prompt(state["task"], state.get("plan") or [])
+            listed = meta.ledger_note(state.get("ledger") or []) if features["ledger"] else ""
+            if listed:
+                prompt += "\n\n" + listed
+            if note:
+                # The plan was revised, or a question answered, before the first step.
+                prompt += "\n\n" + note
 
         def take_output(output: Any) -> None:
             if isinstance(output, Assessed):
@@ -589,11 +625,15 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
                 update["result_assessment"] = output.assessment()
             else:
                 update["result"] = output
+            if extras and isinstance(update["result"], str):
+                # The Expect, Outcome and Ledger lines are records, not the result.
+                update["result"] = meta.strip_extras(update["result"])
 
         messages = history
         if not history:
             # The first executor message is preceded by the context message (A12).
-            messages = shared.head(state, system_prompt("executor", runtime.policy_for(thread_id), assess)) or []
+            messages = shared.head(
+                state, system_prompt("executor", runtime.policy_for(thread_id), assess, extras)) or []
         compact = shared.compactor(state, thread_id, budgets, len(history), peers=together)
         track = compact.track
         try:
@@ -617,7 +657,7 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
                     limits.max_tool_retries,
                     [*shell_tools(), *memory_tools(), *runtime.extra_tools,
                      *(runtime.mcp.coding_tools() if runtime.mcp is not None else [])],
-                    assess,
+                    assess, extras,
                 )
                 try:
                     with capture_run_messages() as captured:
@@ -685,6 +725,25 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
             for part in message.parts:
                 if part.part_kind == "retry-prompt" or getattr(part, "retry", None):
                     note_tool_retry(getattr(part, "tool_name", None), str(getattr(part, "content", "")))
+        if extras:
+            replies = [
+                ("\n".join(part.content for part in message.parts if part.part_kind == "text"),
+                 [part.tool_name for part in message.parts if part.part_kind == "tool-call"])
+                for message in track.new(messages) if message.kind == "response"
+            ]
+            if features["predict"] and replies:
+                update["expectations"], told = meta.record_expectations(
+                    state.get("expectations") or [], replies, state.get("replans", 0))
+                for event in told:
+                    await bus.emit(thread_id, "expectation", event)
+            if features["ledger"] and state.get("ledger"):
+                marks: dict[str, tuple[str, str]] = {}
+                for said, _ in replies:
+                    marks |= meta.parse_ledger(said)
+                entries = meta.apply_ledger(state["ledger"], marks)
+                if entries != state["ledger"]:
+                    update["ledger"] = entries
+                    await bus.emit(thread_id, "ledger", {"entries": entries, "why": "report"})
         update |= spend(budgets)
         if deps.taint_sources:
             update["tainted_by_untrusted"] = True
@@ -710,8 +769,15 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
             "none_why": (f"mix {active.name} has no stronger model for the executor" if active is not None
                          else "no mix is active, so there is no stronger model to move to"),
         }
-        verdict = meta.decide(dict(state), messages, limits.max_replans, escalation)
+        before_first_step = bool(state.get("plan_check"))
+        verdict = meta.decide(dict(state), messages, limits.max_replans, escalation,
+                              await monitor_checks(state, thread_id))
         verdict |= {"escalations": escalations, "max_escalations": limits.max_escalations}
+        if before_first_step and verdict["decision"] == meta.CONTINUE:
+            verdict["decision"] = meta.PROCEED
+        # A low confidence is acted on once for the plan or result it was reported about.
+        acted = [meta.confidence_key(signal["name"].split("_")[0], dict(state))
+                 for signal in verdict["signals"] if signal["name"].endswith("_confidence") and signal["fired"]]
         reroutes = state.get("reroutes", 0)
         verdict |= {"reroutes": reroutes, "max_reroutes": limits.max_reroutes}
 
@@ -740,13 +806,16 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
                             "reason": f"a reply was classified as a refusal and {step['why']}"}
                 update = {"monitor_decision": meta.ASK_HUMAN, "resume_role": role,
                           **ask_update(state, step["question"])}
+            update["plan_check"] = None
             await bus.emit(thread_id, "monitor", verdict)
             if step["action"] == "reroute":
                 await bus.emit(thread_id, "reroute", step["event"])  # after the decision that caused it
             return update
 
         decision = verdict["decision"]
-        update = {"monitor_decision": decision}
+        update = {"monitor_decision": decision, "plan_check": None}
+        if acted:
+            update["confidence_acted"] = acted
         if decision == meta.REPLAN:
             verdict["replans"] += 1
             # The step that got stuck is dropped, including a call it proposed.
@@ -1013,7 +1082,7 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
         failures = state.get("verify_failures", 0)
         # A reroute alone is routine and already on record per model; it is not a reason to reflect.
         eventful = bool(outcome != "done" or state.get("replans", 0) or failures)
-        events = await bus.history(thread_id) if eventful else []
+        events = await bus.history(thread_id) if shared.reviewed(thread_id, eventful) else []
         facts = [*shared.run_facts(state, events, outcome), f"Failed test runs: {failures}"]
         update = await shared.reflect(state, thread_id, facts, eventful, "executor")
         if status == RUNNING:
@@ -1030,6 +1099,8 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
             return "AskHuman"
         if state.get("refusal_pending"):
             return "Monitor"  # only set for a thread that runs with the Monitor
+        if state.get("plan_check") and state.get("status") == RUNNING:
+            return "Monitor"  # only set for a run that acts on confidence, which needs the Monitor
         return "Execute" if state.get("status") == RUNNING else END
 
     def after_execute(state: AgentState) -> str:
@@ -1055,7 +1126,7 @@ def build_coding_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | Non
             return "AskHuman"
         if decision == meta.REROUTE:
             return role_node(state)
-        if decision == meta.ESCALATE:
+        if decision in (meta.ESCALATE, meta.PROCEED):
             return "Execute"
         return after_execute(state)
 

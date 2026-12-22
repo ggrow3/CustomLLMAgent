@@ -116,7 +116,7 @@ const visited = computed(() => view.events.filter((e) => e.type === 'node').map(
         <FanOut v-if="research && graphMounted" v-show="tab === 'graph'" :view="view" @select="filterBranch"
           @node="filterNode" />
         <GraphView v-else-if="graphMounted" v-show="tab === 'graph'" :active="view.activeNode" :visited="visited"
-          :mode="view.detail.mode" @select="filterNode" />
+          :mode="view.detail.mode" :features="view.detail.metacognition_features" @select="filterNode" />
         <SourcesTab v-if="research && tab === 'sources'" :view="view" />
         <CheckpointsTab v-if="tab === 'checkpoints'" :handle="handle" />
         <ResearchResult v-if="research && tab === 'result'" :view="view" />

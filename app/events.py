@@ -62,6 +62,10 @@ EventType = Literal[
     "compaction",
     "blocked",
     "critic",
+    # Per-run metacognition extras (`metacognition.md` G7).
+    "expectation",
+    "ledger",
+    "retrospective",
     # Transient (never persisted, id 0): live model output.
     "model_start",
     "model_delta",
@@ -403,6 +407,16 @@ def format_event(event: Event) -> str:
         case "memory":
             tainted = " (tainted)" if d.get("tainted") else ""
             return f"[memory] {d.get('action')} {d.get('id')}{tainted}" + (f": {d.get('text')}" if d.get("text") else "")
+        case "expectation":
+            if d.get("phase") == "expect":
+                return f"[expect] {', '.join(d.get('tools') or [])}: {d.get('expect') or 'not stated'}"
+            return (f"[outcome] {d.get('outcome') or 'not stated'}"
+                    + (f": {d.get('why')}" if d.get("why") else ""))
+        case "ledger":
+            return "[ledger] " + "; ".join(
+                f"{e.get('id')} {e.get('status')}" for e in d.get("entries") or [])
+        case "retrospective":
+            return f"[retrospective] {d.get('text')}"
         case "lesson":
             if d.get("rejected"):
                 return f"[lesson] rejected: {d.get('text')} ({d.get('reason')})"

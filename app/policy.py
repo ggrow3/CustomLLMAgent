@@ -89,6 +89,13 @@ ROLE_INSTRUCTIONS: dict[str, str] = {
         "was about. Reply with one line per lesson, each starting with LESSON:. If the facts "
         "show nothing worth keeping, reply with LESSON: none"
     ),
+    "retrospector": (
+        "You write the retrospective of one run of an agent system. You are given facts about "
+        "the run: its mode, its outcome, counts, and the decisions its monitor made. Reply with "
+        "exactly three lines: WORKED: what went well, DID NOT WORK: what went badly, and "
+        "NEXT TIME: what to do differently. Base every line on the facts you are given. Where "
+        "the facts show nothing for a line, write none. Do not guess what the task was about."
+    ),
     "outliner": (
         "You plan a piece of writing. Read the brief and reply with the outline: a numbered "
         "list of the sections or points the piece will have, in order, one per line, and "
@@ -146,11 +153,13 @@ def custom_rules() -> tuple[str, ...]:
 RULES_HEADING = "Rules set by the user:"
 
 
-def system_prompt(role: str, policy: str = "open", assess: bool = False) -> str:
+def system_prompt(role: str, policy: str = "open", assess: bool = False, extras: str = "") -> str:
     """The static index-0 system prompt for a role.
 
     With `assess`, the role is also asked for its self-assessment lines
-    (`metacognition.md` G1). That is an output format, not a content rule.
+    (`metacognition.md` G1). `extras` is what a run's other metacognition
+    features add (G7). Both are output formats, not content rules, and both
+    are fixed for the life of a run.
     """
     if policy not in POLICIES:
         raise ValueError(f"unknown content policy: {policy!r}")
@@ -158,6 +167,7 @@ def system_prompt(role: str, policy: str = "open", assess: bool = False) -> str:
     if assess:
         text = text.removesuffix(", and nothing else.") + ("." if text.endswith(", and nothing else.") else "")
         text += ASSESSMENT_INSTRUCTIONS
+    text += extras
     if policy == "custom":
         # The user's rules, as written in policy.yaml, and nothing else (M1).
         rules = custom_rules()

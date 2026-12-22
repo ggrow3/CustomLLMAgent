@@ -16,8 +16,12 @@ from typing import Any, Sequence
 
 MODES = ("off", "light", "full")
 
-# What a level is made of. Each can be switched per run; the level gives the defaults (G6).
-FEATURES = ("assess", "monitor", "critic", "lessons")
+# What a level is made of, and what a run can add. Each can be switched per run;
+# the level gives the defaults (G6, G7).
+FEATURES = ("assess", "monitor", "critic", "lessons",
+            "predict", "ledger", "confidence", "retrospective", "sources")
+# The ones a level switches on. The rest are extras: off at every level until a run asks.
+LEVEL_FEATURES = ("assess", "monitor", "critic", "lessons")
 FEATURE_TEXT = {
     "assess": ("Self-assessment",
                "The planner and executor report confidence, assumptions and unknowns."),
@@ -28,20 +32,55 @@ FEATURE_TEXT = {
                "One extra model call before each risky step."),
     "lessons": ("Lessons",
                 "After an eventful run, a reflection writes what failed and what fixed it to memory."),
+    "predict": ("Predict, then compare",
+                "The executor says what it expects before a tool call and whether the result matched. "
+                "Two surprises in a row send the work back to the planner."),
+    "ledger": ("Assumption ledger",
+               "Each assumption and unknown from the plan is tracked through the run and marked "
+               "confirmed, contradicted, resolved or still open."),
+    "confidence": ("Act on low confidence",
+                   "When reported confidence is below the threshold, the Monitor replans, then asks you. "
+                   "Skipped for a model whose confidence does not track its results."),
+    "retrospective": ("Retrospective",
+                      "After the run, a short review: what worked, what did not, what to do differently. "
+                      "One extra model call per run."),
+    "sources": ("Files used",
+                "Lists every workspace file the run read, searched or changed, with a link to where."),
 }
-# The one feature that costs model calls of its own.
-EXTRA_CALLS = ("critic",)
+# The features that cost model calls of their own.
+EXTRA_CALLS = ("critic", "retrospective")
+# A feature that only works with another one on.
+REQUIRES = {"ledger": ("assess",), "confidence": ("assess", "monitor")}
+# Where each feature comes from in this repository: the section of the
+# specification that defines it and the files that implement it.
+# tests/extras/test_metacognition_extras.py checks that every one exists.
+_SPEC = "spec/metacognition.md"
+SOURCES = {
+    "assess": (f"{_SPEC} G1", ("app/metacognition.py", "app/agents/coding.py", "app/policy.py")),
+    "monitor": (f"{_SPEC} G2, G3", ("app/metacognition.py", "app/graphs/coding.py")),
+    "critic": (f"{_SPEC} G6", ("app/agents/reflection.py", "app/graphs/coding.py")),
+    "lessons": (f"{_SPEC} G4", ("app/graphs/common.py", "app/memory.py")),
+    "predict": (f"{_SPEC} G7", ("app/metacognition.py", "app/graphs/coding.py")),
+    "ledger": (f"{_SPEC} G7", ("app/metacognition.py", "app/graphs/coding.py")),
+    "confidence": (f"{_SPEC} G5, G7", ("app/metacognition.py", "app/calibration.py", "app/graphs/coding.py")),
+    "retrospective": (f"{_SPEC} G7", ("app/agents/reflection.py", "app/graphs/common.py")),
+    "sources": (f"{_SPEC} G7", ("app/metacognition.py", "app/server/app.py")),
+}
 
 
 def defaults(level: str) -> dict[str, bool]:
-    """The features a level switches on."""
+    """The features a level switches on. The extras are off at every level."""
     on = level != "off"
-    return {"assess": on, "monitor": on, "critic": level == "full", "lessons": on}
+    chosen = {name: False for name in FEATURES}
+    return chosen | {"assess": on, "monitor": on, "critic": level == "full", "lessons": on}
 
 
 def available(level: str) -> dict[str, bool]:
-    """Which features a run can switch on. With `off` the graph has no Monitor node (G6)."""
-    return {name: name != "monitor" or level != "off" for name in FEATURES}
+    """Which features a run can switch on. With `off` the graph has no Monitor node (G6),
+    so neither it nor a feature that needs it can run."""
+    no_monitor = level == "off"
+    return {name: not (no_monitor and (name == "monitor" or "monitor" in REQUIRES.get(name, ())))
+            for name in FEATURES}
 
 
 def resolve(level: str, asked: Any = None) -> dict[str, bool]:
@@ -64,6 +103,10 @@ def resolve(level: str, asked: Any = None) -> dict[str, bool]:
         raise ValueError(
             "metacognition: the monitor is not in the graph of a server started with "
             "--metacognition off; start it with --metacognition light")
+    for name, needs in REQUIRES.items():
+        missing = [need for need in needs if chosen[name] and not chosen[need]]
+        if missing:
+            raise ValueError(f"metacognition: {name} needs {' and '.join(missing)} to be on")
     return chosen
 
 
@@ -79,8 +122,259 @@ def feature_list(level: str) -> list[dict[str, Any]]:
     """The features with their texts, for the API and the New run form."""
     base, can = defaults(level), available(level)
     return [{"id": name, "label": FEATURE_TEXT[name][0], "description": FEATURE_TEXT[name][1],
-             "default": base[name], "available": can[name], "extra_calls": name in EXTRA_CALLS}
+             "default": base[name], "available": can[name], "extra_calls": name in EXTRA_CALLS,
+             "group": "level" if name in LEVEL_FEATURES else "extra",
+             "requires": list(REQUIRES.get(name, ())),
+             "source": {"spec": SOURCES[name][0], "code": list(SOURCES[name][1])}}
             for name in FEATURES]
+
+
+# --- where each feature is in the graph ----------------------------------------
+
+# The nodes that exist for a feature, and the nodes of each mode it works inside.
+GRAPH_NODES = {"monitor": ("Monitor",), "lessons": ("Reflect",), "retrospective": ("Reflect",)}
+GRAPH_INSIDE = {
+    "coding": {
+        "assess": ("Plan", "Execute"), "critic": ("Execute",), "predict": ("Execute", "Monitor"),
+        "ledger": ("Plan", "Execute"), "confidence": ("Plan", "Monitor"),
+    },
+}
+GRAPH_NOTES = {
+    "confidence": "Adds the path from Plan to Monitor: a doubted plan is looked at before the first step.",
+    "sources": "Not in the graph: it is read from the run's tool calls afterwards.",
+    "lessons": "With lessons and the retrospective both off, Reflect is passed through and calls no model.",
+    "retrospective": "With lessons and the retrospective both off, Reflect is passed through and calls no model.",
+}
+
+
+def how_to_switch_off(name: str, level: str) -> str:
+    """What a person does to run without this feature."""
+    one_run = (f'For one run: its switch on the New run form, or "metacognition": {{"{name}": false}} '
+               "when starting the run through the API.")
+    if not defaults(level)[name]:
+        why = ("an extra: it is off until a run switches it on" if name not in LEVEL_FEATURES else
+               f"off at this server's level ({level})")
+        return f"Already off unless a run switches it on ({why}). A run keeps its choice; start a new run without it."
+    every = "For every run: start the server with --metacognition off."
+    if name == "monitor":
+        every += " That also takes the Monitor node out of the graph."
+    return f"{one_run} {every} A run that has started keeps its choice."
+
+
+def graph_parts(level: str, mode: str, drawn: Sequence[str]) -> list[dict[str, Any]]:
+    """For each feature: what it adds to this mode's graph, where it comes from, and how to switch it off.
+
+    `drawn`: the nodes of the graph as this server builds it.
+    """
+    parts = []
+    for feature in feature_list(level):
+        name = feature["id"]
+        parts.append({
+            "id": name, "label": feature["label"], "source": feature["source"], "default": feature["default"],
+            "available": feature["available"],
+            "nodes": [node for node in GRAPH_NODES.get(name, ()) if node in drawn],
+            "inside": [node for node in GRAPH_INSIDE.get(mode, {}).get(name, ()) if node in drawn],
+            "note": GRAPH_NOTES.get(name, ""),
+            "how_off": how_to_switch_off(name, level),
+        })
+    return parts
+
+
+# --- predict, then compare (G7) ------------------------------------------------
+
+# Two surprises in a row mean the model's picture of the work is wrong.
+SURPRISE_LIMIT = 2
+
+PREDICT_INSTRUCTIONS = (
+    " With each tool call, also write one line `Expect: <what you expect the call to show or change>`."
+    " After a tool result, begin your next reply with one line: `Outcome: as expected` or"
+    " `Outcome: surprised - <what was different>`."
+)
+LEDGER_INSTRUCTIONS = (
+    " You may be given a list of assumptions and unknowns with ids such as A1 and U1. Check them as"
+    " you work. In your final reply, add one line `Ledger: <id> <status>; <id> <status> - <note>; ...`"
+    " where the status of an assumption is confirmed or contradicted and the status of an unknown is"
+    " resolved, with the answer as the note. Leave out an id you could not check. If you were given"
+    " no such list, write no Ledger line."
+)
+
+_MARK = r"^[ \t]*(?:[-*\u2022][ \t]*)?\**[ \t]*"
+_EXPECT = re.compile(_MARK + r"expect(?:ation|ed|s)?[ \t]*\**[ \t]*[:=][ \t]*\**[ \t]*(.+?)[ \t]*$", re.I | re.M)
+_OUTCOME = re.compile(
+    _MARK + r"outcome[ \t]*\**[ \t]*[:=][ \t]*\**[ \t]*(as[ \t]+expected|surprised)\b\**[ \t]*[-:,.\u2013\u2014]*[ \t]*(.*?)[ \t]*$",
+    re.I | re.M)
+_LEDGER = re.compile(_MARK + r"ledger[ \t]*\**[ \t]*[:=][ \t]*(.*?)[ \t]*$", re.I | re.M)
+_LEDGER_ENTRY = re.compile(
+    r"^\**\(?([AU]\d+)\)?\**[ \t]*[:=]?[ \t]*(confirmed|contradicted|resolved)\b[ \t]*[-:,.\u2013\u2014]*[ \t]*(.*)$", re.I)
+AS_EXPECTED, SURPRISED = "as expected", "surprised"
+
+
+def executor_extras(features: dict[str, bool]) -> str:
+    """What a run's extras add to the executor's instructions. Fixed for the life of the run."""
+    return (PREDICT_INSTRUCTIONS if features.get("predict") else "") + (
+        LEDGER_INSTRUCTIONS if features.get("ledger") else "")
+
+
+def strip_extras(text: str) -> str:
+    """A reply without its Expect, Outcome and Ledger lines. They are records, not the result."""
+    kept = [line for line in text.splitlines()
+            if not (_EXPECT.match(line) or _OUTCOME.match(line) or _LEDGER.match(line))]
+    cleaned = "\n".join(kept).strip()
+    return cleaned or text.strip()
+
+
+def read_expectation(text: str) -> dict[str, Any]:
+    """The Expect and Outcome lines of one reply. A line the model left out is None: nothing is inferred."""
+    expect = _EXPECT.search(text)
+    outcome = _OUTCOME.search(text)
+    said = None
+    if outcome:
+        said = AS_EXPECTED if outcome.group(1).lower().startswith("as") else SURPRISED
+    return {"expect": expect.group(1).strip() if expect else None, "outcome": said,
+            "why": outcome.group(2).strip() if outcome else ""}
+
+
+def record_expectations(records: list[dict[str, Any]], replies: Sequence[tuple[str, list[str]]],
+                        replans: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Add what a step's replies said to the run's expectations.
+
+    `replies`: (text, names of the tools called) for each model reply, oldest
+    first. An Outcome line closes the newest expectation still open. Returns
+    the new list and the events to report.
+    """
+    records = [dict(record) for record in records]
+    events: list[dict[str, Any]] = []
+    for text, tools in replies:
+        said = read_expectation(text)
+        waiting = next((r for r in reversed(records) if r["outcome"] is None and not r.get("closed")), None)
+        if waiting is not None:
+            # The reply after a tool result: it says how the result compared, or it does not.
+            waiting["outcome"] = said["outcome"]
+            waiting["why"] = said["why"]
+            waiting["closed"] = True
+            events.append({"phase": "outcome", **{k: waiting[k] for k in ("expect", "tools", "outcome", "why")}})
+        if tools:
+            made = {"expect": said["expect"], "tools": list(tools), "outcome": None, "why": "",
+                    "closed": False, "replans": replans}
+            records.append(made)
+            events.append({"phase": "expect", "expect": made["expect"], "tools": made["tools"]})
+    return records, events
+
+
+def surprise_streak(records: Sequence[dict[str, Any]], replans: int) -> int:
+    """How many stated outcomes in a row, up to the newest, were surprises under the current plan."""
+    streak = 0
+    for record in reversed(records):
+        if record.get("replans") != replans or record.get("outcome") is None:
+            if record.get("replans") != replans:
+                break
+            continue
+        if record["outcome"] != SURPRISED:
+            break
+        streak += 1
+    return streak
+
+
+def expectation_tally(records: Sequence[dict[str, Any]]) -> dict[str, int]:
+    stated = [r for r in records if r.get("expect")]
+    return {"calls": len(records), "stated": len(stated),
+            "as_expected": sum(1 for r in records if r.get("outcome") == AS_EXPECTED),
+            "surprised": sum(1 for r in records if r.get("outcome") == SURPRISED)}
+
+
+# --- the assumption ledger (G7) ------------------------------------------------
+
+OPEN = "open"
+
+
+def ledger_entries(assessment: dict[str, Any] | None, existing: Sequence[dict[str, Any]],
+                   replans: int) -> list[dict[str, Any]]:
+    """The ledger with a plan's assumptions (A1, A2, ...) and unknowns (U1, ...) added."""
+    entries = [dict(entry) for entry in existing]
+    known = {(entry["kind"], entry["text"]) for entry in entries}
+    for kind, letter, key in (("assumption", "A", "assumptions"), ("unknown", "U", "unknowns")):
+        count = sum(1 for entry in entries if entry["kind"] == kind)
+        for item in (assessment or {}).get(key) or []:
+            if (kind, item) in known:
+                continue
+            count += 1
+            known.add((kind, item))
+            entries.append({"id": f"{letter}{count}", "kind": kind, "text": item, "status": OPEN,
+                            "note": "", "replans": replans})
+    return entries
+
+
+def ledger_note(entries: Sequence[dict[str, Any]]) -> str:
+    """The open entries, for the executor. It goes in a message of its own, never at index 0."""
+    waiting = [entry for entry in entries if entry["status"] == OPEN]
+    if not waiting:
+        return ""
+    lines = "\n".join(f"{entry['id']} ({entry['kind']}): {entry['text']}" for entry in waiting)
+    return "Assumptions and unknowns to check as you work:\n" + lines
+
+
+def parse_ledger(text: str) -> dict[str, tuple[str, str]]:
+    """id -> (status, note) from a reply's Ledger line. An entry that cannot be read is left out."""
+    marks: dict[str, tuple[str, str]] = {}
+    for line in _LEDGER.finditer(text):
+        for piece in line.group(1).split(";"):
+            entry = _LEDGER_ENTRY.match(piece.strip())
+            if entry:
+                marks[entry.group(1).upper()] = (entry.group(2).lower(), entry.group(3).strip())
+    return marks
+
+
+def apply_ledger(entries: Sequence[dict[str, Any]], marks: dict[str, tuple[str, str]]) -> list[dict[str, Any]]:
+    """The ledger with the model's marks taken in. An unknown is resolved; an assumption is
+    confirmed or contradicted. A mark of the wrong kind, or for no entry, is ignored."""
+    allowed = {"assumption": ("confirmed", "contradicted"), "unknown": ("resolved",)}
+    updated = []
+    for entry in entries:
+        entry = dict(entry)
+        status, note = marks.get(entry["id"], (None, ""))
+        if status in allowed[entry["kind"]]:
+            entry["status"], entry["note"] = status, note
+        updated.append(entry)
+    return updated
+
+
+# --- acting on confidence (G5, G7) ---------------------------------------------
+
+
+def confidence_key(role: str, state: dict[str, Any]) -> str:
+    """What a confidence was reported about: this plan, or this result. Acted on once each."""
+    if role == "planner":
+        return f"planner:{state.get('replans', 0)}"
+    return "executor:" + hashlib.sha256(str(state.get("result") or "").encode("utf-8")).hexdigest()[:12]
+
+
+# The longest retrospective that is kept.
+RETROSPECTIVE_LIMIT = 2000
+
+
+# --- files used (G7) -----------------------------------------------------------
+
+_FILE_TOOLS = {"read_file": "reads", "search": "searches", "write_file": "writes", "apply_patch": "writes"}
+
+
+def files_used(events: Sequence[Any]) -> list[dict[str, Any]]:
+    """The workspace files a run read, searched or changed, from its tool calls, in first-use order.
+
+    `events`: objects with `id`, `type` and `data`. A search is counted against the path it was
+    given (a directory, or `.` for the whole workspace).
+    """
+    rows: dict[str, dict[str, Any]] = {}
+    for event in events:
+        if event.type != "tool_call":
+            continue
+        column = _FILE_TOOLS.get(event.data.get("tool"))
+        path = (event.data.get("args") or {}).get("path")
+        if column is None or not isinstance(path, str) or not path:
+            continue
+        row = rows.setdefault(path, {"path": path, "reads": 0, "searches": 0, "writes": 0,
+                                     "first_event": event.id})
+        row[column] += 1
+    return list(rows.values())
 
 # The same tool call this many times in a row means the model is looping.
 REPEAT_LIMIT = 3
@@ -90,6 +384,7 @@ NO_PROGRESS_STEPS = 2
 
 CONTINUE, REPLAN, ASK_HUMAN, STOP = "continue", "replan", "ask_human", "stop"
 ESCALATE = "escalate_model"  # move a stalled role to a stronger model of the mix (G3)
+PROCEED = "proceed"  # the Monitor looked at a plan before any step and found nothing: carry it out
 REROUTE = "reroute_model"  # issued for a refusal (`models-and-content.md` M5)
 QUESTION_TOOL = "ask_human"
 MONITOR_STOP = "monitor_stop"
@@ -224,8 +519,15 @@ def failure_signature(output: str) -> str:
     return hashlib.sha256(steady.strip().encode("utf-8", "replace")).hexdigest()[:16]
 
 
-def signals(state: dict[str, Any], messages: Sequence[Any]) -> list[Signal]:
-    """Every signal the Monitor looks at, fired or not, with its value."""
+def signals(state: dict[str, Any], messages: Sequence[Any],
+            checks: dict[str, Any] | None = None) -> list[Signal]:
+    """Every signal the Monitor looks at, fired or not, with its value.
+
+    `checks`: what this run's extras add (G7). `predict`: count surprises.
+    `confidence`: act on a confidence below `threshold`, unless the role's
+    model is in `flagged` (its confidence does not track outcomes, G5).
+    """
+    checks = checks or {}
     found: list[Signal] = []
 
     count, last = repeated_call(messages)
@@ -258,12 +560,39 @@ def signals(state: dict[str, Any], messages: Sequence[Any]) -> list[Signal]:
         f"{retries} tool retries in {steps} model steps (reported, not acted on in this phase)",
     ))
 
+    acting = bool(checks.get("confidence"))
+    threshold = checks.get("threshold")
     for role, key in (("planner", "plan_assessment"), ("executor", "result_assessment")):
         confidence = (state.get(key) or {}).get("confidence")
+        if not acting:
+            found.append(Signal(
+                f"{role}_confidence", False, confidence, None,
+                "self-reported; reported, not acted on until thresholds are calibrated"
+                if confidence is not None else "the model reported no confidence",
+            ))
+            continue
+        fired, detail = False, "the model reported no confidence"
+        if confidence is not None:
+            if (checks.get("flagged") or {}).get(role):
+                detail = ("not acted on: this model's confidence has not tracked its results "
+                          "(see the calibration chart)")
+            elif confidence >= threshold:
+                detail = f"at or above the threshold ({threshold:g})"
+            elif confidence_key(role, state) in (state.get("confidence_acted") or []):
+                detail = f"below the threshold ({threshold:g}); already acted on"
+            else:
+                fired = True
+                what = "its plan" if role == "planner" else "its result"
+                detail = (f"the {role} reported confidence {confidence:g} in {what}, "
+                          f"below the threshold ({threshold:g})")
+        found.append(Signal(f"{role}_confidence", fired, confidence, threshold, detail))
+
+    if checks.get("predict"):
+        streak = surprise_streak(state.get("expectations") or [], replans)
         found.append(Signal(
-            f"{role}_confidence", False, confidence, None,
-            "self-reported; reported, not acted on until thresholds are calibrated"
-            if confidence is not None else "the model reported no confidence",
+            "surprises", streak >= SURPRISE_LIMIT, streak, SURPRISE_LIMIT,
+            f"the last {streak} tool results were not what the executor said it expected" if streak else
+            "no result surprised the executor",
         ))
     return found
 
@@ -272,7 +601,7 @@ def signals(state: dict[str, Any], messages: Sequence[Any]) -> list[Signal]:
 
 
 def decide(state: dict[str, Any], messages: Sequence[Any], max_replans: int,
-           escalation: dict[str, Any] | None = None) -> dict[str, Any]:
+           escalation: dict[str, Any] | None = None, checks: dict[str, Any] | None = None) -> dict[str, Any]:
     """The Monitor's decision for the step that just ended.
 
     A stuck step is first sent back to the planner. When the replans are used
@@ -280,7 +609,7 @@ def decide(state: dict[str, Any], messages: Sequence[Any], max_replans: int,
     one and the escalation limit allows it (`escalation`: target, count, max,
     none_why). Otherwise the human is asked.
     """
-    found = signals(state, messages)
+    found = signals(state, messages, checks)
     fired = [signal for signal in found if signal.fired]
     replans = state.get("replans", 0)
     decision = CONTINUE

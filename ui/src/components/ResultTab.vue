@@ -89,10 +89,16 @@ function scrollTo(path: string): void {
       <p>The result could not be loaded: {{ error }}</p>
       <q-btn outline no-caps dense label="Retry" @click="load" />
     </div>
-    <div v-else-if="!files.length && !pictures.length" class="state" data-testid="result-empty">
+    <section v-if="state === 'ready' && view.detail?.retrospective" class="retro" aria-label="Retrospective"
+      data-testid="result-retrospective">
+      <h2>Retrospective</h2>
+      <p class="muted">Written by the model from the run's counts and decisions, after the run ended.</p>
+      <pre>{{ view.detail.retrospective }}</pre>
+    </section>
+    <div v-if="state === 'ready' && !files.length && !pictures.length" class="state" data-testid="result-empty">
       The run has not changed any file in its workspace.
     </div>
-    <template v-else>
+    <template v-else-if="state === 'ready'">
       <section v-if="pictures.length" class="pictures" data-testid="result-pictures" aria-label="Pictures">
         <h2>Pictures</h2>
         <p class="muted" style="margin-top: 0">

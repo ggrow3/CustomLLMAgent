@@ -85,13 +85,14 @@ def build_executor(
     retries: int,
     extra_tools: Sequence[Tool[ToolDeps]] = (),
     assess: bool = False,
+    extras: str = "",
 ) -> Agent[ToolDeps, Any]:
     tools = [*file_tools(), *extra_tools]
     agent: Agent[ToolDeps, Any] = Agent(
         model,
         deps_type=ToolDeps,
         output_type=[TextOutput(parse_report) if assess else str, DeferredToolRequests],
-        system_prompt=system_prompt("executor", policy, assess),
+        system_prompt=system_prompt("executor", policy, assess, extras),
         tools=tools,
         retries=retries,
     )

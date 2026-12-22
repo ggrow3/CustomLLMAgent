@@ -365,7 +365,7 @@ def build_research_graph(runtime: Runtime, checkpointer: BaseCheckpointSaver | N
         unfinished = [b for b in branches if b["status"] != "done"]
         gaps = state.get("gaps") or []
         eventful = bool(unfinished)
-        events = await bus.history(thread_id) if eventful else []
+        events = await bus.history(thread_id) if calls.reviewed(thread_id, eventful) else []
         facts = [
             *calls.run_facts(state, events, str(state.get("status"))),
             f"Research branches: {len(branches)} in {state.get('research_round', 1)} round(s); "

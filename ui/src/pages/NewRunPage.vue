@@ -41,6 +41,26 @@ const form = reactive({
 // The metacognition features of this run. They start at the server level's defaults.
 const features = reactive<Record<string, boolean>>({})
 // Only what differs from the defaults is sent, so an untouched form starts a run exactly as before.
+// A feature that needs another one is switched off with it.
+function missing(feature: MetaFeature): MetaFeature[] {
+  const all = options.value?.metacognition_features ?? []
+  return all.filter((other) => feature.requires.includes(other.id) && !features[other.id])
+}
+function usable(feature: MetaFeature): boolean {
+  return feature.available && !missing(feature).length
+}
+watch(features, () => {
+  for (const feature of options.value?.metacognition_features ?? []) {
+    if (features[feature.id] && missing(feature).length) features[feature.id] = false
+  }
+})
+const featureGroups = computed(() => {
+  const all = options.value?.metacognition_features ?? []
+  return [
+    { id: 'level', title: 'Set by the server level', items: all.filter((f) => f.group === 'level') },
+    { id: 'extra', title: 'Extras, off until you switch them on', items: all.filter((f) => f.group === 'extra') },
+  ].filter((group) => group.items.length)
+})
 const featureChanges = computed(() => {
   const changed = (options.value?.metacognition_features ?? []).filter((f) => features[f.id] !== f.default)
   return changed.length ? Object.fromEntries(changed.map((f) => [f.id, features[f.id]])) : null
@@ -262,18 +282,28 @@ onMounted(load)
             It sets the switches below to start with; change any of them for this run.
           </div>
           <div class="meta-features" role="group" aria-labelledby="meta-label">
-            <div v-for="feature in options.metacognition_features" :key="feature.id" class="meta-feature"
-              :class="{ off: !feature.available }" data-testid="meta-feature" :data-value="feature.id">
-              <q-toggle v-model="features[feature.id]" :label="feature.label" :disable="!feature.available"
-                dense :data-testid="`meta-${feature.id}`" />
-              <small class="muted">
-                {{ feature.description }}
-                <span v-if="!feature.available" data-testid="meta-unavailable">
-                  Not available: this server was started with
-                  <span class="mono">--metacognition off</span>, so its graph has no monitor.
-                </span>
-              </small>
-            </div>
+            <template v-for="group in featureGroups" :key="group.id">
+              <div class="meta-group" :data-testid="`meta-group-${group.id}`">{{ group.title }}</div>
+              <div v-for="feature in group.items" :key="feature.id" class="meta-feature"
+                :class="{ off: !usable(feature) }" data-testid="meta-feature" :data-value="feature.id">
+                <q-toggle v-model="features[feature.id]" :label="feature.label" :disable="!usable(feature)"
+                  dense :data-testid="`meta-${feature.id}`" />
+                <small class="muted">
+                  {{ feature.description }}
+                  <span v-if="!feature.available" data-testid="meta-unavailable">
+                    Not available: this server was started with
+                    <span class="mono">--metacognition off</span>, so its graph has no monitor.
+                  </span>
+                  <span v-else-if="missing(feature).length" data-testid="meta-needs">
+                    Needs {{ missing(feature).map((f) => f.label).join(' and ') }} switched on.
+                  </span>
+                  <span class="meta-source mono" data-testid="meta-source"
+                    :title="`Defined in ${feature.source.spec}; implemented in ${feature.source.code.join(', ')}`">
+                    {{ feature.source.spec }} · {{ feature.source.code.join(', ') }}
+                  </span>
+                </small>
+              </div>
+            </template>
           </div>
         </div>
         <div v-if="options.later.length" class="field">

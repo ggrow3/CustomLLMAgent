@@ -169,6 +169,12 @@ class AgentState(TypedDict, total=False):
     plan_assessment: dict[str, Any] | None  # confidence, assumptions, unknowns
     result_assessment: dict[str, Any] | None
     monitor_decision: str | None  # the Monitor's last decision; read by routing
+    # Per-run extras (`metacognition.md` G7).
+    expectations: list[dict[str, Any]] | None  # what the executor expected of each call, and how it went
+    ledger: list[dict[str, Any]] | None  # the plan's assumptions and unknowns, with their status
+    confidence_acted: Annotated[list[str], operator.add]  # plans and results a low confidence was acted on for
+    retrospective: str | None
+    plan_check: bool | None  # the plan's confidence is low: the Monitor looks before the first step
     replan_findings: list[str] | None  # on its way to the planner
     context_note: str | None  # on its way to the executor, as a message of its own
     question: dict[str, Any] | None  # an ask_human question waiting for its answer

@@ -28,7 +28,10 @@ missing scope in `detail["scope"]`.
 
 `start_run` takes the same choices as the New run form. For example,
 `metacognition={"critic": True}` adds the critic to that run alone;
-`await agent.metacognition()` lists the features and the server's defaults.
+`await agent.metacognition()` lists the features, the server's defaults and
+where each comes from in the repository. For a run started with
+`metacognition={"sources": True}`, `await agent.files_used(thread_id)` lists
+the workspace files it read, searched or changed.
 
 The full list of routes is the OpenAPI schema: `await agent.openapi()`, or
 `GET /api/v1/openapi.json`.

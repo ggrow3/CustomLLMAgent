@@ -130,7 +130,9 @@ pre { font-family: var(--mono); font-size: 12.5px; white-space: pre-wrap; overfl
 .approval textarea { font-family: var(--mono); font-size: 12.5px; }
 .approval .q-field { margin-top: 0.4rem; }
 
-.graph { flex: 1; overflow: auto; padding: 1rem; display: flex; justify-content: center; }
+.graph { flex: 1; overflow: auto; padding: 1rem; display: flex; flex-direction: column; align-items: center;
+  gap: 1rem; }
+.graph-drawing { width: 100%; display: flex; justify-content: center; }
 .graph svg { max-width: 100%; height: auto; }
 .graph .node rect, .graph .node polygon, .graph .node path { fill: var(--panel) !important;
   stroke: var(--muted) !important; }
@@ -428,3 +430,36 @@ td.delta-worse { color: var(--bad); }
   border-radius: 4px; overflow-wrap: anywhere; user-select: all; }
 .scopes { display: flex; flex-wrap: wrap; gap: 0.3rem 1.2rem; margin: 0.4rem 0 0.7rem; }
 .scopes label { display: flex; align-items: baseline; gap: 0.35rem; }
+
+/* Per-run metacognition extras. */
+.meta-group { font-size: 0.8rem; font-weight: 600; color: var(--muted); margin-top: 0.35rem; }
+.meta-source { display: block; margin-top: 0.15rem; font-size: 0.78rem; overflow-wrap: anywhere; }
+.ledger, .files-used { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.4rem; }
+.ledger li { display: grid; grid-template-columns: 2.2rem minmax(0, 1fr) auto; gap: 0.5rem; align-items: start; }
+.ledger small { display: block; }
+.ledger-status { white-space: nowrap; font-size: 0.85rem; display: inline-flex; align-items: center; gap: 0.2rem; }
+.files-used li { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: baseline; }
+.files-used a { overflow-wrap: anywhere; }
+.retrospective { margin: 0; }
+.retro { padding: 0.9rem 1rem; border-bottom: 1px solid var(--line); }
+.retro h2 { margin: 0 0 0.2rem; font-size: 1rem; }
+.retro p { margin: 0 0 0.5rem; }
+
+/* The Graph tab: what metacognition adds, and where it comes from. */
+.graph .node.meta-added rect, .graph .node.meta-added polygon, .graph .node.meta-added path {
+  stroke-dasharray: 6 4 !important; stroke-width: 2px !important; }
+.graph-meta { width: 100%; max-width: 1100px; border-top: 1px solid var(--line); padding-top: 0.75rem; }
+.graph-meta-head { display: flex; flex-wrap: wrap; gap: 1rem; align-items: center; justify-content: space-between; }
+.graph-meta-head h2 { margin: 0; font-size: 1rem; }
+.graph-meta p { margin: 0.4rem 0 0.6rem; }
+.graph-meta-table { border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+.graph-meta-row { display: grid; grid-template-columns: 11rem minmax(0, 1fr) minmax(0, 1.1fr) minmax(0, 1.4fr);
+  gap: 0.75rem; padding: 0.55rem 0.75rem; border-bottom: 1px solid var(--line); font-size: 0.86rem;
+  align-items: start; }
+.graph-meta-row:last-child { border-bottom: 0; }
+.graph-meta-row.head { font-weight: 600; color: var(--muted); font-size: 0.8rem; }
+.graph-meta-row small { display: block; }
+.graph-meta-state { display: flex !important; align-items: center; gap: 0.2rem; color: var(--muted); }
+.graph-meta-source { font-size: 0.78rem; overflow-wrap: anywhere; }
+@media (max-width: 900px) { .graph-meta-row { grid-template-columns: 1fr; gap: 0.2rem; }
+  .graph-meta-row.head { display: none; } }
