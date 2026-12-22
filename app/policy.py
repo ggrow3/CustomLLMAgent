@@ -13,6 +13,20 @@ from pathlib import Path
 from app.config import ConfigError
 from app.metacognition import ASSESSMENT_INSTRUCTIONS
 
+# What the sandbox can and cannot do, for the two roles that plan and run shell
+# commands. It describes `app.sandbox.docker_args` and `sandbox/Dockerfile`:
+# change it when either changes (tests/extras/test_sandbox_awareness.py checks).
+# A fact about the environment, not a content rule.
+SANDBOX_NOTE = (
+    "Shell commands run in a Linux container with no screen, so nothing that opens a window "
+    "works (turtle, tkinter, plt.show(), a browser): to produce a picture or chart, save it to "
+    "a file in the workspace (PNG or SVG). The container has no network unless run_shell is "
+    "called with network=true, which the user must approve. Only the workspace and /tmp can be "
+    "written; there is no root, so system packages cannot be installed (no apt, no sudo). "
+    "Python 3.12 is installed with pytest, Pillow and matplotlib. If something needed is "
+    "missing, say so in your summary instead of trying to install it."
+)
+
 ROLE_INSTRUCTIONS: dict[str, str] = {
     # The critic of `--metacognition full`. It looks at an action, never at the subject of the task.
     "risk_critic": (
@@ -26,14 +40,14 @@ ROLE_INSTRUCTIONS: dict[str, str] = {
         "You are the planner for a coding agent. Read the task and break it into "
         "a short, ordered list of concrete steps. Another agent carries the steps "
         "out; it can list, read, search, write and patch files in a workspace, and "
-        "run bash commands there. Every item the user asked for must appear "
+        "run bash commands there. " + SANDBOX_NOTE + " Every item the user asked for must appear "
         "as a step. Reply with a numbered list, one step per line, and nothing else."
     ),
     "executor": (
         "You are the executor for a coding agent. Carry out the plan in the "
         "workspace using the tools provided. Read before you change. Make each "
         "change with a tool call. run_shell runs a bash command in a container whose "
-        "working directory is the workspace. When a tool result says its output was "
+        "working directory is the workspace. " + SANDBOX_NOTE + " When a tool result says its output was "
         "truncated, use read_log to see the rest if you need it. When the plan is "
         "complete, reply with a short summary of what you changed."
     ),

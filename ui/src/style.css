@@ -150,6 +150,11 @@ pre { font-family: var(--mono); font-size: 12.5px; white-space: pre-wrap; overfl
 .field > label, .field > .label { font-weight: 600; }
 .field .hint { color: var(--muted); font-size: 12.5px; }
 .choices { display: flex; gap: 0.5rem; flex-wrap: wrap; }
+.picture-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 0.75rem; }
+.picture { margin: 0; border: 1px solid var(--line); border-radius: 6px; padding: 0.5rem; background: var(--panel); }
+.picture img { display: block; max-width: 100%; max-height: 320px; margin: 0 auto 0.4rem; background: #fff; }
+.picture figcaption { font-size: 12.5px; overflow-wrap: anywhere; }
+.pictures { margin-bottom: 1rem; }
 .meta-features { display: grid; gap: 0.5rem; }
 .meta-feature { display: grid; grid-template-columns: 11rem 1fr; gap: 0.75rem; align-items: start; }
 .meta-feature.off { opacity: 0.7; }

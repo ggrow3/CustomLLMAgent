@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { api, type DiffFile } from '../api'
+import { api, apiDataUrl, type DiffFile } from '../api'
 import DiffView from './DiffView.vue'
 import type { ThreadView } from '../thread'
 
@@ -12,6 +12,42 @@ const files = ref<DiffFile[]>([])
 const state = ref<'loading' | 'ready' | 'error'>('loading')
 const error = ref('')
 
+// Pictures the run saved in its workspace. The sandbox has no screen, so a file is how a
+// run shows a drawing or a chart.
+interface Picture { path: string; size: number; url: string; href: string }
+const IMAGE_TYPES: Record<string, string> = {
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
+  svg: 'image/svg+xml',
+}
+const MAX_PICTURES = 12
+const MAX_PICTURE_BYTES = 5 * 1024 * 1024
+const pictures = ref<Picture[]>([])
+const skipped = ref(0) // pictures not shown: over the count or the size
+function sizeText(bytes: number): string {
+  return bytes < 1024 ? `${bytes} B` : bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KB`
+    : `${(bytes / 1024 / 1024).toFixed(1)} MB`
+}
+async function loadPictures(mine: number): Promise<void> {
+  try {
+    const listed = await api<{ artifacts: { kind: string; path: string; size: number }[] }>(
+      `/api/threads/${props.view.id}/artifacts`)
+    const images = listed.artifacts.filter((file) => file.kind === 'workspace'
+      && (file.path.split('.').pop() ?? '').toLowerCase() in IMAGE_TYPES)
+    const shown = images.filter((file) => file.size <= MAX_PICTURE_BYTES).slice(0, MAX_PICTURES)
+    const found: Picture[] = []
+    for (const file of shown) {
+      const href = `/api/threads/${props.view.id}/artifacts/workspace/${file.path.split('/').map(encodeURIComponent).join('/')}`
+      const type = IMAGE_TYPES[(file.path.split('.').pop() ?? '').toLowerCase()]
+      found.push({ path: file.path, size: file.size, url: await apiDataUrl(href, type), href: href.replace('/api/', '/api/v1/') })
+    }
+    if (mine !== asked) return
+    pictures.value = found
+    skipped.value = images.length - found.length
+  } catch {
+    if (mine === asked) pictures.value = [] // the diff is still worth showing
+  }
+}
+
 let asked = 0
 async function load(): Promise<void> {
   const mine = ++asked
@@ -19,6 +55,8 @@ async function load(): Promise<void> {
     const result = await api<{ files: DiffFile[] }>(`/api/threads/${props.view.id}/result`)
     if (mine !== asked) return // a newer request is on its way
     files.value = result.files
+    await loadPictures(mine)
+    if (mine !== asked) return
     state.value = 'ready'
   } catch (cause) {
     if (mine !== asked) return
@@ -51,16 +89,36 @@ function scrollTo(path: string): void {
       <p>The result could not be loaded: {{ error }}</p>
       <q-btn outline no-caps dense label="Retry" @click="load" />
     </div>
-    <div v-else-if="!files.length" class="state" data-testid="result-empty">
+    <div v-else-if="!files.length && !pictures.length" class="state" data-testid="result-empty">
       The run has not changed any file in its workspace.
     </div>
     <template v-else>
-      <p data-testid="result-summary">
+      <section v-if="pictures.length" class="pictures" data-testid="result-pictures" aria-label="Pictures">
+        <h2>Pictures</h2>
+        <p class="muted" style="margin-top: 0">
+          Image files in the run's workspace.
+          <span v-if="skipped" data-testid="pictures-skipped">
+            {{ skipped }} more not shown (over {{ MAX_PICTURES }} files or {{ sizeText(MAX_PICTURE_BYTES) }} each).
+          </span>
+        </p>
+        <div class="picture-grid">
+          <figure v-for="picture in pictures" :key="picture.path" class="picture" data-testid="result-picture"
+            :data-path="picture.path">
+            <img :src="picture.url" :alt="`${picture.path}, an image the run saved`" />
+            <figcaption>
+              <span class="mono">{{ picture.path }}</span>
+              <span class="muted"> · {{ sizeText(picture.size) }} · </span>
+              <a :href="picture.href" :download="picture.path.split('/').pop()">Download</a>
+            </figcaption>
+          </figure>
+        </div>
+      </section>
+      <p v-if="files.length" data-testid="result-summary">
         <b>{{ files.length }} file{{ files.length === 1 ? '' : 's' }} changed</b>
         <span class="add"> +{{ totals.added }}</span> <span class="del">−{{ totals.removed }}</span>
         <span class="muted"> · from the run's first snapshot to its latest</span>
       </p>
-      <q-list dense bordered class="file-list" data-testid="result-files">
+      <q-list v-if="files.length" dense bordered class="file-list" data-testid="result-files">
         <q-item v-for="file in files" :key="file.path" clickable data-testid="result-file" @click="scrollTo(file.path)">
           <q-item-section class="mono">{{ file.path }}</q-item-section>
           <q-item-section side>
@@ -69,7 +127,7 @@ function scrollTo(path: string): void {
           </q-item-section>
         </q-item>
       </q-list>
-      <DiffView :files="files" link-events @open="openEvent" />
+      <DiffView v-if="files.length" :files="files" link-events @open="openEvent" />
     </template>
   </div>
 </template>

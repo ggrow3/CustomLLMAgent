@@ -10,6 +10,9 @@
 # anything a command needs must already be in the image or in the workspace.
 FROM python:3.12-slim
 
+# The planner and executor are told what is installed here: when you add or
+# remove something, update SANDBOX_NOTE in app/policy.py to match.
+#
 # pytest for the test step. Pillow and matplotlib so a run can save pictures and
 # charts to files: the container has no screen, so nothing that opens a window
 # (turtle, tkinter, plt.show) can work here.

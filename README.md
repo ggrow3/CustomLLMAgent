@@ -262,6 +262,15 @@ network, a read-only root filesystem and only the thread's workspace mounted.
 A command that asks for network access is always put to you in `safe` and
 `sandboxed`, and what it prints is treated as untrusted.
 
+The planner and executor are told what that container can do, so they plan
+around it: it has no screen (nothing that opens a window works, so a drawing
+or chart has to be saved as a file), no network unless a command asks and you
+approve, no root and no way to install system packages, and Python 3.12 with
+pytest, Pillow and matplotlib. Image files a run saves in its workspace are
+shown under **Pictures** in the Result tab. To add a library, edit
+`sandbox/Dockerfile`, rebuild it (`docker build -t agent-sandbox:latest sandbox`)
+and update `SANDBOX_NOTE` in `app/policy.py` so the model is told.
+
 The gates restrict actions (files, commands, network, spend). The system adds
 no restrictions of its own on what the model may say.
 

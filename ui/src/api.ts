@@ -443,6 +443,21 @@ export function gateReason(reasons: string[] | null | undefined, source: TaintSo
   return text
 }
 
+// A file as a data: URL, for an <img>. The server sends files as downloads only, and the
+// page's content policy allows images from data: URLs, so a picture is shown without the
+// file ever being served as a page.
+export async function apiDataUrl(path: string, type: string): Promise<string> {
+  const response = await fetch(versioned(path), { credentials: 'same-origin' })
+  if (!response.ok) throw new ApiError(`The request failed (HTTP ${response.status}).`, response.status)
+  const blob = new Blob([await response.arrayBuffer()], { type })
+  return await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result))
+    reader.onerror = () => reject(new Error('The file could not be read.'))
+    reader.readAsDataURL(blob)
+  })
+}
+
 export async function apiText(path: string): Promise<string> {
   const response = await fetch(versioned(path), { credentials: 'same-origin' })
   const text = await response.text()
