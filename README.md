@@ -168,6 +168,23 @@ can be continued with `--resume`.
 
 ## The UI
 
+**One click.** Double-click `Start Agent.cmd` in the project folder. It starts Docker Desktop if it
+is not running, starts Ollama if `.env` points at it and it is not answering, starts the UI server,
+and opens the sign-in link in your browser. Keep its window open; closing it stops the agent. If the
+agent is already running, it just opens the browser.
+
+For an icon on the Desktop and in the Start Menu:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/install-shortcut.ps1
+```
+
+Right-click the **Custom LLM Agent** shortcut and choose **Pin to taskbar** to start it from the
+taskbar. `-Remove` deletes the shortcuts. The launcher takes `-Port` and `-Safety safe|sandboxed`
+(`powershell -File scripts/start.ps1 -Safety safe`).
+
+By hand:
+
 ```powershell
 python -m uv run agent --ui                    # port 8787; --port to change it
 python -m uv run agent --ui --safety sandboxed # the loosest tier the UI may use
